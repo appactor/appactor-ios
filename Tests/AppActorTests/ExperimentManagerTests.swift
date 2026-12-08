@@ -20,29 +20,34 @@ final class ExperimentManagerTests: XCTestCase {
         )
     }
 
-    private func assignmentDTO(
+    private func evaluateResponseDTO(
+        key: String = "paywall_copy",
         variantKey: String,
         payload: AppActorConfigValue = .string("payload")
-    ) -> AppActorExperimentAssignmentDTO {
-        AppActorExperimentAssignmentDTO(
-            inExperiment: true,
-            reason: nil,
-            experiment: AppActorExperimentAssignmentDTO.ExperimentRef(id: "exp_\(variantKey)", key: "paywall_copy"),
-            variant: AppActorExperimentAssignmentDTO.VariantRef(
-                id: "var_\(variantKey)",
-                key: variantKey,
-                valueType: "string",
-                payload: payload
-            ),
-            assignedAt: "2026-03-14T12:00:00Z"
+    ) -> AppActorExperimentsEvaluateResponseDTO {
+        AppActorExperimentsEvaluateResponseDTO(
+            assignments: [
+                key: AppActorExperimentEvaluationEntryDTO(
+                    inExperiment: true,
+                    reason: nil,
+                    experiment: .init(id: "exp_\(variantKey)", key: key),
+                    variant: .init(
+                        id: "var_\(variantKey)",
+                        key: variantKey,
+                        valueType: "string",
+                        payload: payload
+                    ),
+                    assignedAt: "2026-03-14T12:00:00Z"
+                )
+            ]
         )
     }
 
     func testAppVersionChangeBypassesFreshAssignmentCache() async throws {
-        client.postExperimentAssignmentHandler = { [weak self] _, _, appVersion, _ in
+        client.evaluateExperimentsHandler = { [weak self] _, appVersion, _ in
             guard let self else { throw AppActorError.notConfigured }
             let variant = appVersion == "2.0.0" ? "variant_v2" : "variant_v1"
-            return .success(self.assignmentDTO(variantKey: variant), requestId: "req_\(variant)", signatureVerified: false)
+            return .success(self.evaluateResponseDTO(variantKey: variant), requestId: "req_\(variant)", signatureVerified: false)
         }
 
         let first = try await manager.getAssignment(
@@ -62,15 +67,15 @@ final class ExperimentManagerTests: XCTestCase {
             country: "TR"
         )
         XCTAssertEqual(second?.variantKey, "variant_v2")
-        XCTAssertEqual(client.postExperimentAssignmentCalls.count, 2)
+        XCTAssertEqual(client.evaluateExperimentsCalls.count, 2)
     }
 
     func testInFlightDoesNotCoalesceDifferentTargetingContexts() async throws {
-        client.postExperimentAssignmentHandler = { [weak self] _, _, appVersion, _ in
+        client.evaluateExperimentsHandler = { [weak self] _, appVersion, _ in
             guard let self else { throw AppActorError.notConfigured }
             try await Task.sleep(nanoseconds: 50_000_000)
             let variant = appVersion == "2.0.0" ? "variant_v2" : "variant_v1"
-            return .success(self.assignmentDTO(variantKey: variant), requestId: "req_\(variant)", signatureVerified: false)
+            return .success(self.evaluateResponseDTO(variantKey: variant), requestId: "req_\(variant)", signatureVerified: false)
         }
 
         async let first = manager.getAssignment(
@@ -89,37 +94,37 @@ final class ExperimentManagerTests: XCTestCase {
         let results = try await [first, second]
         XCTAssertEqual(results[0]?.variantKey, "variant_v1")
         XCTAssertEqual(results[1]?.variantKey, "variant_v2")
-        XCTAssertEqual(client.postExperimentAssignmentCalls.count, 2)
+        XCTAssertEqual(client.evaluateExperimentsCalls.count, 2)
     }
 
     func testClearCacheRemovesAllContextVariantsForUser() async throws {
-        client.postExperimentAssignmentHandler = { [weak self] _, _, appVersion, _ in
+        client.evaluateExperimentsHandler = { [weak self] _, appVersion, _ in
             guard let self else { throw AppActorError.notConfigured }
             let variant = appVersion == "2.0.0" ? "variant_v2" : "variant_v1"
-            return .success(self.assignmentDTO(variantKey: variant), requestId: "req_\(variant)", signatureVerified: false)
+            return .success(self.evaluateResponseDTO(variantKey: variant), requestId: "req_\(variant)", signatureVerified: false)
         }
 
         _ = try await manager.getAssignment(experimentKey: "paywall_copy", appUserId: "user_A", appVersion: "1.0.0", country: "TR")
         _ = try await manager.getAssignment(experimentKey: "paywall_copy", appUserId: "user_A", appVersion: "2.0.0", country: "TR")
-        XCTAssertEqual(client.postExperimentAssignmentCalls.count, 2)
+        XCTAssertEqual(client.evaluateExperimentsCalls.count, 2)
 
         await manager.clearCache(appUserId: "user_A")
 
         currentDate = currentDate.addingTimeInterval(120)
         let refetched = try await manager.getAssignment(experimentKey: "paywall_copy", appUserId: "user_A", appVersion: "1.0.0", country: "TR")
         XCTAssertEqual(refetched?.variantKey, "variant_v1")
-        XCTAssertEqual(client.postExperimentAssignmentCalls.count, 3)
+        XCTAssertEqual(client.evaluateExperimentsCalls.count, 3)
     }
 
     func testClearCacheCancelsInFlightAndPreventsStaleAssignmentWrite() async throws {
-        client.postExperimentAssignmentHandler = { [weak self] _, _, _, _ in
+        client.evaluateExperimentsHandler = { [weak self] _, _, _ in
             guard let self else { throw AppActorError.notConfigured }
             do {
                 try await Task.sleep(nanoseconds: 100_000_000)
             } catch {
                 // Simulate a transport layer that still returns after cancellation.
             }
-            return .success(self.assignmentDTO(variantKey: "stale"), requestId: "req_stale", signatureVerified: false)
+            return .success(self.evaluateResponseDTO(variantKey: "stale"), requestId: "req_stale", signatureVerified: false)
         }
 
         let fetchTask = Task<AppActorExperimentAssignment?, Error> {
@@ -144,9 +149,9 @@ final class ExperimentManagerTests: XCTestCase {
         let cachedAfterClear = await manager.cached(experimentKey: "paywall_copy")
         XCTAssertNil(cachedAfterClear)
 
-        client.postExperimentAssignmentHandler = { [weak self] _, _, _, _ in
+        client.evaluateExperimentsHandler = { [weak self] _, _, _ in
             guard let self else { throw AppActorError.notConfigured }
-            return .success(self.assignmentDTO(variantKey: "fresh"), requestId: "req_fresh", signatureVerified: false)
+            return .success(self.evaluateResponseDTO(variantKey: "fresh"), requestId: "req_fresh", signatureVerified: false)
         }
 
         let refetched = try await manager.getAssignment(
@@ -156,24 +161,14 @@ final class ExperimentManagerTests: XCTestCase {
             country: "TR"
         )
         XCTAssertEqual(refetched?.variantKey, "fresh")
-        XCTAssertEqual(client.postExperimentAssignmentCalls.count, 2)
+        XCTAssertEqual(client.evaluateExperimentsCalls.count, 2)
     }
 
     func testDiskFallbackDoesNotLeakAnotherUsersExperimentCache() async throws {
-        client.postExperimentAssignmentHandler = { _, _, _, _ in
-            .success(
-                AppActorExperimentAssignmentDTO(
-                    inExperiment: true,
-                    reason: nil,
-                    experiment: AppActorExperimentAssignmentDTO.ExperimentRef(id: "exp_A", key: "paywall_copy"),
-                    variant: AppActorExperimentAssignmentDTO.VariantRef(
-                        id: "var_A",
-                        key: "variant_A",
-                        valueType: "string",
-                        payload: AppActorConfigValue.string("copy_A")
-                    ),
-                    assignedAt: "2026-03-14T12:00:00Z"
-                ),
+        client.evaluateExperimentsHandler = { [weak self] _, _, _ in
+            guard let self else { throw AppActorError.notConfigured }
+            return .success(
+                self.evaluateResponseDTO(variantKey: "variant_A", payload: .string("copy_A")),
                 requestId: "req_exp_seed",
                 signatureVerified: false
             )
@@ -187,7 +182,7 @@ final class ExperimentManagerTests: XCTestCase {
         )
 
         let secondClient = MockPaymentClient()
-        secondClient.postExperimentAssignmentHandler = { _, _, _, _ in
+        secondClient.evaluateExperimentsHandler = { _, _, _ in
             throw AppActorError.networkError(URLError(.notConnectedToInternet))
         }
         let secondManager = AppActorExperimentManager(

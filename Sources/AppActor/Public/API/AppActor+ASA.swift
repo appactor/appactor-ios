@@ -9,7 +9,7 @@ extension AppActor {
     /// Enables Apple Search Ads attribution tracking.
     ///
     /// Must be called **after** `configure()` has returned. Calling before
-    /// configuration or during bootstrap throws ``AppActorError/notConfigured``.
+    /// configuration throws ``AppActorError/notConfigured``.
     /// Attribution uses the current local app user ID immediately.
     /// Calling more than once is a no-op.
     ///
@@ -21,9 +21,9 @@ extension AppActor {
     /// ```
     ///
     /// - Parameter options: ASA configuration. Default values enable auto-tracking.
-    /// - Throws: ``AppActorError/notConfigured`` if the SDK is not fully configured.
+    /// - Throws: ``AppActorError/notConfigured`` if the SDK is not configured.
     public func enableAppleSearchAdsTracking(options: AppActorASAOptions = .init()) throws {
-        guard paymentLifecycle == .configured, isBootstrapComplete,
+        guard paymentLifecycle == .configured,
               let client = paymentClient, let storage = paymentStorage else {
             throw AppActorError.notConfigured
         }

@@ -1,4 +1,122 @@
 import Foundation
+import StoreKit
+
+/// Billing cycle length for an auto-renewable subscription package.
+public struct AppActorSubscriptionPeriod: Sendable, Codable, Hashable {
+
+    /// Calendar unit of the subscription period.
+    public enum Unit: String, Sendable, Codable, Hashable {
+        case day
+        case week
+        case month
+        case year
+    }
+
+    /// Number of ``unit`` intervals per renewal cycle.
+    public let value: Int
+
+    /// Calendar unit of the renewal interval.
+    public let unit: Unit
+
+    public init(value: Int, unit: Unit) {
+        self.value = value
+        self.unit = unit
+    }
+
+    init(storeKitPeriod period: Product.SubscriptionPeriod) {
+        self.value = period.value
+        switch period.unit {
+        case .day: self.unit = .day
+        case .week: self.unit = .week
+        case .month: self.unit = .month
+        case .year: self.unit = .year
+        @unknown default: self.unit = .month
+        }
+    }
+}
+
+/// Introductory or promotional StoreKit offer attached to a subscription package.
+public struct AppActorSubscriptionOffer: Sendable, Codable, Hashable {
+
+    /// Classification of a StoreKit subscription offer.
+    public enum OfferType: String, Sendable, Codable, Hashable {
+        case introductory
+        case promotional
+        case winBack
+    }
+
+    /// How the discounted or trial offer is billed.
+    public enum PaymentMode: String, Sendable, Codable, Hashable {
+        case freeTrial
+        case payAsYouGo
+        case payUpFront
+    }
+
+    /// Offer identifier (`nil` for introductory offers; required for promotional/win-back offers).
+    public let id: String?
+
+    /// Offer classification.
+    public let type: OfferType
+
+    /// Offer billing structure.
+    public let paymentMode: PaymentMode
+
+    /// Offer price as a `Decimal`. `0` for `.freeTrial`.
+    public let price: Decimal
+
+    /// Localized offer price string formatted by StoreKit (e.g. `"$0.00"` or `"$1.99"`).
+    public let localizedPriceString: String
+
+    /// Duration of a single offer billing period.
+    public let period: AppActorSubscriptionPeriod
+
+    /// Number of offer billing periods included in the offer.
+    public let periodCount: Int
+
+    public init(
+        id: String? = nil,
+        type: OfferType,
+        paymentMode: PaymentMode,
+        price: Decimal,
+        localizedPriceString: String,
+        period: AppActorSubscriptionPeriod,
+        periodCount: Int
+    ) {
+        self.id = id
+        self.type = type
+        self.paymentMode = paymentMode
+        self.price = price
+        self.localizedPriceString = localizedPriceString
+        self.period = period
+        self.periodCount = periodCount
+    }
+
+    init(storeKitOffer offer: Product.SubscriptionOffer) {
+        self.id = offer.id
+        switch offer.type {
+        case .introductory:
+            self.type = .introductory
+        case .promotional:
+            self.type = .promotional
+        default:
+            self.type = .winBack
+        }
+        switch offer.paymentMode {
+        case .freeTrial:
+            self.paymentMode = .freeTrial
+        case .payAsYouGo:
+            self.paymentMode = .payAsYouGo
+        case .payUpFront:
+            self.paymentMode = .payUpFront
+        default:
+            self.paymentMode = .payAsYouGo
+        }
+        self.price = offer.price
+        self.localizedPriceString = offer.displayPrice
+        self.period = AppActorSubscriptionPeriod(storeKitPeriod: offer.period)
+        self.periodCount = offer.periodCount
+    }
+}
 
 /// A package representing a single purchasable product within an offering.
 ///
@@ -82,6 +200,24 @@ public struct AppActorPackage: Sendable, Identifiable, Hashable, Codable {
     /// The subscription group identifier from StoreKit. `nil` for non-subscription products or in local mode.
     public let subscriptionGroupId: String?
 
+    /// Renewal cycle duration for auto-renewable subscriptions (e.g. `1 month`, `1 year`).
+    /// `nil` for non-subscriptions or when StoreKit product metadata is unavailable.
+    public let subscriptionPeriod: AppActorSubscriptionPeriod?
+
+    /// StoreKit introductory offer (free trial, pay-as-you-go, or pay-up-front), if configured.
+    public let introductoryOffer: AppActorSubscriptionOffer?
+
+    /// Whether the current StoreKit user is eligible for ``introductoryOffer``.
+    /// Always `false` for non-subscriptions, cached/un-enriched payloads, or ineligible users.
+    public let isEligibleForIntroOffer: Bool
+
+    /// StoreKit promotional offers configured on the subscription product.
+    public let promotionalOffers: [AppActorSubscriptionOffer]
+
+    /// Backing StoreKit 2 `Product` instance resolved during offering enrichment.
+    /// Transient: excluded from `Codable` cache encoding and `Equatable`/`Hashable` identity.
+    public let storeProduct: Product?
+
     // MARK: - CodingKeys
 
     private enum CodingKeys: String, CodingKey {
@@ -107,6 +243,10 @@ public struct AppActorPackage: Sendable, Identifiable, Hashable, Codable {
         case productName
         case productDescription
         case subscriptionGroupId
+        case subscriptionPeriod
+        case introductoryOffer
+        case isEligibleForIntroOffer
+        case promotionalOffers
     }
 
     // MARK: - Normalization
@@ -157,6 +297,11 @@ public struct AppActorPackage: Sendable, Identifiable, Hashable, Codable {
         productName = try container.decodeIfPresent(String.self, forKey: .productName)
         productDescription = try container.decodeIfPresent(String.self, forKey: .productDescription)
         subscriptionGroupId = try container.decodeIfPresent(String.self, forKey: .subscriptionGroupId)
+        subscriptionPeriod = try container.decodeIfPresent(AppActorSubscriptionPeriod.self, forKey: .subscriptionPeriod)
+        introductoryOffer = try container.decodeIfPresent(AppActorSubscriptionOffer.self, forKey: .introductoryOffer)
+        isEligibleForIntroOffer = (try container.decodeIfPresent(Bool.self, forKey: .isEligibleForIntroOffer)) ?? false
+        promotionalOffers = (try container.decodeIfPresent([AppActorSubscriptionOffer].self, forKey: .promotionalOffers)) ?? []
+        storeProduct = nil
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -182,6 +327,10 @@ public struct AppActorPackage: Sendable, Identifiable, Hashable, Codable {
         try container.encodeIfPresent(productName, forKey: .productName)
         try container.encodeIfPresent(productDescription, forKey: .productDescription)
         try container.encodeIfPresent(subscriptionGroupId, forKey: .subscriptionGroupId)
+        try container.encodeIfPresent(subscriptionPeriod, forKey: .subscriptionPeriod)
+        try container.encodeIfPresent(introductoryOffer, forKey: .introductoryOffer)
+        try container.encode(isEligibleForIntroOffer, forKey: .isEligibleForIntroOffer)
+        try container.encode(promotionalOffers, forKey: .promotionalOffers)
     }
 
     // MARK: - Hashable / Equatable
@@ -217,7 +366,12 @@ public struct AppActorPackage: Sendable, Identifiable, Hashable, Codable {
         productType: String?,
         productName: String?,
         productDescription: String?,
-        subscriptionGroupId: String? = nil
+        subscriptionGroupId: String? = nil,
+        subscriptionPeriod: AppActorSubscriptionPeriod? = nil,
+        introductoryOffer: AppActorSubscriptionOffer? = nil,
+        isEligibleForIntroOffer: Bool = false,
+        promotionalOffers: [AppActorSubscriptionOffer] = [],
+        storeProduct: Product? = nil
     ) {
         self.id = id
         self.lookupKey = Self.normalizeLookupKey(lookupKey)
@@ -240,6 +394,11 @@ public struct AppActorPackage: Sendable, Identifiable, Hashable, Codable {
         self.productName = productName
         self.productDescription = productDescription
         self.subscriptionGroupId = subscriptionGroupId
+        self.subscriptionPeriod = subscriptionPeriod
+        self.introductoryOffer = introductoryOffer
+        self.isEligibleForIntroOffer = isEligibleForIntroOffer
+        self.promotionalOffers = promotionalOffers
+        self.storeProduct = storeProduct
     }
 
     init(
@@ -249,7 +408,6 @@ public struct AppActorPackage: Sendable, Identifiable, Hashable, Codable {
         customTypeIdentifier: String?,
         productId: String,
         localizedPriceString: String,
-        product: Any? = nil,
         displayName: String?,
         metadata: [String: String]?,
         tokenAmount: Int? = nil,
@@ -259,14 +417,12 @@ public struct AppActorPackage: Sendable, Identifiable, Hashable, Codable {
         productType: String?,
         productName: String?,
         productDescription: String?,
-        subscriptionPeriod: Any? = nil,
-        introductoryOffer: Any? = nil,
-        storeProduct: Any? = nil
+        subscriptionPeriod: AppActorSubscriptionPeriod? = nil,
+        introductoryOffer: AppActorSubscriptionOffer? = nil,
+        isEligibleForIntroOffer: Bool = false,
+        promotionalOffers: [AppActorSubscriptionOffer] = [],
+        storeProduct: Product? = nil
     ) {
-        _ = product
-        _ = subscriptionPeriod
-        _ = introductoryOffer
-        _ = storeProduct
         self.init(
             id: id,
             lookupKey: lookupKey,
@@ -284,7 +440,12 @@ public struct AppActorPackage: Sendable, Identifiable, Hashable, Codable {
             currencyCode: currencyCode,
             productType: productType,
             productName: productName,
-            productDescription: productDescription
+            productDescription: productDescription,
+            subscriptionPeriod: subscriptionPeriod,
+            introductoryOffer: introductoryOffer,
+            isEligibleForIntroOffer: isEligibleForIntroOffer,
+            promotionalOffers: promotionalOffers,
+            storeProduct: storeProduct
         )
     }
 }

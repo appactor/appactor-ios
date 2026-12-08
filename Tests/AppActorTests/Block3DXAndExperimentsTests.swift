@@ -1,0 +1,470 @@
+import XCTest
+@testable import AppActor
+
+@MainActor
+final class Block3DXAndExperimentsTests: XCTestCase {
+
+    private var appactor: AppActor!
+    private var mockClient: MockPaymentClient!
+    private var storage: InMemoryPaymentStorage!
+    private var cacheDir: URL!
+    private var etagManager: AppActorETagManager!
+
+    override func setUp() async throws {
+        try await super.setUp()
+        appactor = AppActor.shared
+        mockClient = MockPaymentClient()
+        storage = InMemoryPaymentStorage()
+        cacheDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("Block3DXTests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+        etagManager = AppActorETagManager(diskStore: AppActorCacheDiskStore(directory: cacheDir))
+
+        let config = AppActorPaymentConfiguration(
+            apiKey: "pk_test_block3",
+            baseURL: URL(string: "https://api.test.appactor.com")!
+        )
+        appactor.configureForTesting(
+            config: config,
+            client: mockClient,
+            storage: storage,
+            etagManager: etagManager
+        )
+    }
+
+    override func tearDown() async throws {
+        await appactor.reset()
+        if let cacheDir {
+            try? FileManager.default.removeItem(at: cacheDir)
+        }
+        try await super.tearDown()
+    }
+
+    // MARK: - Item 9: Apple 3.1.2 Package Subscription Period, Offers & Transient StoreProduct
+
+    func testPackageExposes312PeriodAndOffersThroughBuildOfferingsAndCodable() throws {
+        let period = AppActorSubscriptionPeriod(value: 1, unit: .year)
+        let intro = AppActorSubscriptionOffer(
+            id: nil,
+            type: .introductory,
+            paymentMode: .freeTrial,
+            price: 0,
+            localizedPriceString: "$0.00",
+            period: AppActorSubscriptionPeriod(value: 7, unit: .day),
+            periodCount: 1
+        )
+        let promo = AppActorSubscriptionOffer(
+            id: "promo_winback_50",
+            type: .promotional,
+            paymentMode: .payUpFront,
+            price: Decimal(string: "19.99")!,
+            localizedPriceString: "$19.99",
+            period: AppActorSubscriptionPeriod(value: 6, unit: .month),
+            periodCount: 1
+        )
+
+        let productDTO = AppActorProductRefDTO(
+            id: nil,
+            storeProductId: "com.app.pro.annual",
+            productType: "auto_renewable",
+            displayName: "Pro Annual"
+        )
+        let packageDTO = AppActorPackageDTO(
+            id: "pkg_annual_uuid",
+            packageType: "annual",
+            displayName: "Annual Plan",
+            position: 0,
+            isActive: true,
+            metadata: nil,
+            products: [productDTO]
+        )
+        let offeringDTO = AppActorOfferingDTO(
+            id: "off_uuid_main",
+            lookupKey: "main_paywall",
+            displayName: "Main Paywall",
+            isCurrent: true,
+            metadata: nil,
+            packages: [packageDTO]
+        )
+        let dto = AppActorOfferingsResponseDTO(currentOffering: offeringDTO, offerings: [offeringDTO])
+
+        let enriched = AppActorOfferingsManager.EnrichedProductInfo(
+            displayPrice: "$39.99",
+            price: Decimal(string: "39.99")!,
+            currencyCode: "USD",
+            displayName: "Pro Annual",
+            description: "Full annual access",
+            subscriptionGroupId: "grp_pro",
+            subscriptionPeriod: period,
+            introductoryOffer: intro,
+            isEligibleForIntroOffer: true,
+            promotionalOffers: [promo],
+            storeProduct: nil
+        )
+
+        let offerings = AppActorOfferingsManager.buildOfferings(
+            from: dto,
+            products: ["com.app.pro.annual": enriched]
+        )
+
+        let package = try XCTUnwrap(offerings.current?.annual)
+        XCTAssertEqual(package.subscriptionGroupId, "grp_pro")
+        XCTAssertEqual(package.subscriptionPeriod, period)
+        XCTAssertEqual(package.introductoryOffer, intro)
+        XCTAssertTrue(package.isEligibleForIntroOffer)
+        XCTAssertEqual(package.promotionalOffers, [promo])
+        XCTAssertNil(package.storeProduct)
+
+        // Codable round-trip preserves 3.1.2 metadata while keeping storeProduct transient.
+        let data = try JSONEncoder().encode(package)
+        let decoded = try JSONDecoder().decode(AppActorPackage.self, from: data)
+        XCTAssertEqual(decoded.subscriptionPeriod, period)
+        XCTAssertEqual(decoded.introductoryOffer, intro)
+        XCTAssertTrue(decoded.isEligibleForIntroOffer)
+        XCTAssertEqual(decoded.promotionalOffers, [promo])
+        XCTAssertNil(decoded.storeProduct)
+
+        let rawJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        XCTAssertFalse(rawJSON.keys.contains("storeProduct"))
+    }
+
+    // MARK: - Item 11: offerings.all Keyed by offeringKey
+
+    func testOfferingsAllIsKeyedByOfferingKeyNotServerUUID() {
+        let pkgA = AppActorPackageDTO(
+            id: "pkg_a", packageType: "monthly", displayName: "Monthly", position: 0, isActive: true,
+            metadata: nil, products: [AppActorProductRefDTO(id: nil, storeProductId: "com.app.monthly", productType: "auto_renewable", displayName: nil)]
+        )
+        let pkgB = AppActorPackageDTO(
+            id: "pkg_b", packageType: "annual", displayName: "Annual", position: 0, isActive: true,
+            metadata: nil, products: [AppActorProductRefDTO(id: nil, storeProductId: "com.app.annual", productType: "auto_renewable", displayName: nil)]
+        )
+        let offA = AppActorOfferingDTO(id: "uuid_default_111", lookupKey: "default", displayName: "Default", isCurrent: true, metadata: nil, packages: [pkgA])
+        let offB = AppActorOfferingDTO(id: "uuid_onboarding_222", lookupKey: "onboarding", displayName: "Onboarding", isCurrent: false, metadata: nil, packages: [pkgB])
+        let dto = AppActorOfferingsResponseDTO(currentOffering: offA, offerings: [offA, offB])
+
+        let skInfo = AppActorOfferingsManager.EnrichedProductInfo(
+            displayPrice: "$9.99", price: 9.99, currencyCode: "USD", displayName: "Sub", description: "Desc"
+        )
+        let offerings = AppActorOfferingsManager.buildOfferings(
+            from: dto,
+            products: ["com.app.monthly": skInfo, "com.app.annual": skInfo]
+        )
+
+        XCTAssertNotNil(offerings.all["default"])
+        XCTAssertNotNil(offerings.all["onboarding"])
+        XCTAssertNil(offerings.all["uuid_default_111"])
+        XCTAssertNil(offerings.all["uuid_onboarding_222"])
+        XCTAssertEqual(offerings["onboarding"]?.id, "uuid_onboarding_222")
+        XCTAssertEqual(offerings.all["onboarding"]?.id, "uuid_onboarding_222")
+        XCTAssertEqual(offerings.offering(id: "uuid_onboarding_222")?.offeringKey, "onboarding")
+    }
+
+    // MARK: - Item 10: Non-Blocking configure() & Consistent Invalid Config Error
+
+    func testConfigureReturnsImmediatelyWhenNetworkIsStalledAndSecondConfigureDoesNotBlock() async throws {
+        await appactor.reset()
+
+        let stalledClient = MockPaymentClient()
+        let fetchStarted = expectation(description: "background customer fetch started")
+        fetchStarted.assertForOverFulfill = false
+        stalledClient.getCustomerHandler = { appUserId, _ in
+            fetchStarted.fulfill()
+            try await Task.sleep(nanoseconds: 20_000_000_000)
+            return .fresh(AppActorCustomerInfo(appUserId: appUserId), eTag: nil, requestId: nil, signatureVerified: false)
+        }
+        let config = AppActorPaymentConfiguration(
+            apiKey: "pk_test_nonblocking",
+            baseURL: URL(string: "https://api.test.appactor.com")!
+        )
+
+        let start = Date()
+        await appactor.configureAndStart(config, testClient: stalledClient)
+        let elapsed = Date().timeIntervalSince(start)
+
+        XCTAssertLessThan(elapsed, 1.0, "configure() must return immediately without awaiting stalled network fetches")
+        XCTAssertEqual(appactor.paymentLifecycle, .configured)
+        XCTAssertNotNil(appactor.appUserId)
+
+        // Ensure background bootstrap actually started cleanly
+        await fulfillment(of: [fetchStarted], timeout: 2.0)
+
+        // Calling configureAndStart while healthy background startup is still in flight must NOT block.
+        let secondStart = Date()
+        await appactor.configureAndStart(config, testClient: stalledClient)
+        let secondElapsed = Date().timeIntervalSince(secondStart)
+        XCTAssertLessThan(secondElapsed, 0.5, "Duplicate configure() must immediately hit .configured guard without awaiting background startup")
+
+        await appactor.reset()
+    }
+
+    func testInvalidConfigurationExposesConfigurationErrorConsistentlyWithoutCrashing() async {
+        await appactor.reset()
+
+        let badConfig = AppActorPaymentConfiguration(
+            apiKey: "   ",
+            baseURL: URL(string: "https://api.test.appactor.com")!
+        )
+        let configured = appactor.configureInternal(badConfig)
+
+        XCTAssertFalse(configured)
+        XCTAssertEqual(appactor.paymentLifecycle, .idle)
+        XCTAssertEqual(appactor.configurationError?.kind, .validation)
+        XCTAssertNotNil(appactor.configurationError?.errorDescription)
+    }
+
+    // MARK: - Item 12: Batch Evaluate, Sync Cache, Explicit Exposures & Offering Override
+
+    func testBatchEvaluateAndCachedExperimentAndDedupedExplicitExposure() async throws {
+        storage.setAppUserId("user_exp_1")
+        mockClient.evaluateExperimentsHandler = { _, _, _ in
+            .success(
+                AppActorExperimentsEvaluateResponseDTO(assignments: [
+                    "onboarding_v2": AppActorExperimentEvaluationEntryDTO(
+                        inExperiment: true,
+                        reason: nil,
+                        experiment: .init(id: "11111111-1111-1111-1111-111111111111", key: "onboarding_v2", exposureMode: "explicit", shouldReportExposure: true),
+                        variant: .init(id: "22222222-2222-2222-2222-222222222222", key: "variant_b", valueType: "json", payload: .dictionary(["headline": .string("Try Pro")]), target: nil, isHoldout: false),
+                        assignedAt: "2026-12-01T00:00:00.000Z"
+                    ),
+                    "holdout_test": AppActorExperimentEvaluationEntryDTO(
+                        inExperiment: true,
+                        reason: nil,
+                        experiment: .init(id: "33333333-3333-3333-3333-333333333333", key: "holdout_test", exposureMode: "explicit", shouldReportExposure: false),
+                        variant: .init(id: "44444444-4444-4444-4444-444444444444", key: "holdout", valueType: "boolean", payload: .bool(false), target: nil, isHoldout: true),
+                        assignedAt: "2026-12-01T00:00:00.000Z"
+                    ),
+                    "not_enrolled": AppActorExperimentEvaluationEntryDTO(
+                        inExperiment: false,
+                        reason: "not_targeted",
+                        experiment: nil,
+                        variant: nil,
+                        assignedAt: nil
+                    )
+                ]),
+                requestId: "req_eval_batch",
+                signatureVerified: true
+            )
+        }
+
+        // Before refresh, sync cachedExperiment is un-enrolled
+        XCTAssertFalse(appactor.cachedExperiment("onboarding_v2").isEnrolled)
+
+        // refreshExperiments evaluates once and does NOT emit exposures automatically
+        try await appactor.refreshExperiments()
+        XCTAssertEqual(mockClient.evaluateExperimentsCalls.count, 1)
+        try await Task.sleep(nanoseconds: 30_000_000)
+        XCTAssertEqual(mockClient.postExperimentExposureCalls.count, 0, "refreshExperiments() must not fire exposures by itself")
+
+        // Synchronous getter reflects cached enrollment without additional evaluate calls
+        let syncExp = appactor.cachedExperiment("onboarding_v2")
+        XCTAssertTrue(syncExp.isEnrolled)
+        XCTAssertEqual(syncExp.variantKey, "variant_b")
+        XCTAssertEqual(syncExp["headline"]?.stringValue, "Try Pro")
+
+        // Wait for async exposure triggered by cachedExperiment read
+        try await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertEqual(mockClient.postExperimentExposureCalls.count, 1)
+        XCTAssertEqual(mockClient.postExperimentExposureCalls.first?.appUserId, "user_exp_1")
+        XCTAssertEqual(mockClient.postExperimentExposureCalls.first?.request.experimentId, "11111111-1111-1111-1111-111111111111")
+        XCTAssertEqual(mockClient.postExperimentExposureCalls.first?.request.variantId, "22222222-2222-2222-2222-222222222222")
+
+        // Subsequent experiment() & manual logExperimentExposure() must dedup!
+        _ = try await appactor.experiment("onboarding_v2")
+        try await appactor.logExperimentExposure("onboarding_v2")
+        try await Task.sleep(nanoseconds: 30_000_000)
+        XCTAssertEqual(mockClient.postExperimentExposureCalls.count, 1, "Duplicate reads/logs for same assignment must be deduplicated")
+
+        // Holdout never emits exposures (neither on read nor explicit logExperimentExposure)
+        let holdout = appactor.cachedExperiment("holdout_test")
+        XCTAssertTrue(holdout.isEnrolled)
+        XCTAssertTrue(holdout.isHoldout)
+        try await appactor.logExperimentExposure("holdout_test")
+        try await Task.sleep(nanoseconds: 30_000_000)
+        XCTAssertEqual(mockClient.postExperimentExposureCalls.count, 1, "Holdouts must never report exposures")
+
+        // Non-enrolled experiment
+        let missing = try await appactor.experiment("not_enrolled")
+        XCTAssertFalse(missing.isEnrolled)
+        XCTAssertNil(missing.variantKey)
+        XCTAssertEqual(mockClient.evaluateExperimentsCalls.count, 1, "Subsequent reads within 5m TTL reuse batch cache")
+    }
+
+    func testOfferingsAppliesExperimentOfferingOverrideAndPreservesDefaultForHoldout() async throws {
+        let pkgMonthly = AppActorPackageDTO(
+            id: "pkg_m", packageType: "monthly", displayName: "Monthly", position: 0, isActive: true,
+            metadata: nil, products: [AppActorProductRefDTO(id: nil, storeProductId: "com.app.monthly", productType: "auto_renewable", displayName: nil)]
+        )
+        let defaultOffDTO = AppActorOfferingDTO(id: "uuid_off_default", lookupKey: "default", displayName: "Default", isCurrent: true, metadata: nil, packages: [pkgMonthly])
+        let expOffDTO = AppActorOfferingDTO(id: "uuid_off_exp", lookupKey: "variant_paywall", displayName: "Variant Paywall", isCurrent: false, metadata: nil, packages: [pkgMonthly])
+        let offeringsDTO = AppActorOfferingsResponseDTO(currentOffering: defaultOffDTO, offerings: [defaultOffDTO, expOffDTO])
+
+        let skInfo = AppActorOfferingsManager.EnrichedProductInfo(
+            displayPrice: "$9.99", price: 9.99, currencyCode: "USD", displayName: "Monthly", description: "Desc"
+        )
+        let prebuiltOfferings = AppActorOfferingsManager.buildOfferings(from: offeringsDTO, products: ["com.app.monthly": skInfo])
+
+        // 1. Test active offering target override preserves `all` and flips `current`
+        appactor.paymentOfferings = prebuiltOfferings
+
+        storage.setAppUserId("user_offering_exp")
+        mockClient.evaluateExperimentsHandler = { _, _, _ in
+            .success(
+                AppActorExperimentsEvaluateResponseDTO(assignments: [
+                    "paywall_exp": AppActorExperimentEvaluationEntryDTO(
+                        inExperiment: true,
+                        reason: nil,
+                        experiment: .init(id: "exp_paywall", key: "paywall_exp", exposureMode: "explicit", shouldReportExposure: true),
+                        variant: .init(
+                            id: "var_paywall_b",
+                            key: "variant_b",
+                            valueType: "string",
+                            payload: .string("variant_paywall"),
+                            target: .init(type: "offering", offeringId: "uuid_off_exp"),
+                            isHoldout: false
+                        ),
+                        assignedAt: "2026-12-01T00:00:00.000Z"
+                    )
+                ]),
+                requestId: "req_eval_off",
+                signatureVerified: true
+            )
+        }
+
+        try await appactor.refreshExperiments()
+        try await Task.sleep(nanoseconds: 40_000_000)
+
+        XCTAssertEqual(appactor.cachedOfferings?.current?.id, "uuid_off_exp")
+        XCTAssertEqual(appactor.cachedOfferings?.current?.isCurrent, true)
+        XCTAssertEqual(appactor.cachedOfferings?.all.count, 2)
+        XCTAssertEqual(appactor.cachedOfferings?.all["default"]?.isCurrent, false)
+        XCTAssertEqual(appactor.cachedOfferings?.all["variant_paywall"]?.isCurrent, true)
+        XCTAssertEqual(mockClient.postExperimentExposureCalls.count, 1, "Applying an offering override on explicit experiment reports exposure once")
+
+        // 2. Test holdout preserves normal default current offering and emits NO exposure
+        mockClient.evaluateExperimentsHandler = { _, _, _ in
+            .success(
+                AppActorExperimentsEvaluateResponseDTO(assignments: [
+                    "paywall_holdout": AppActorExperimentEvaluationEntryDTO(
+                        inExperiment: true,
+                        reason: nil,
+                        experiment: .init(id: "exp_holdout", key: "paywall_holdout", exposureMode: "explicit", shouldReportExposure: false),
+                        variant: .init(
+                            id: "var_holdout",
+                            key: "holdout",
+                            valueType: "string",
+                            payload: .string("default"),
+                            target: .init(type: "offering", offeringId: "uuid_off_exp"),
+                            isHoldout: true
+                        ),
+                        assignedAt: "2026-12-01T00:00:00.000Z"
+                    )
+                ]),
+                requestId: "req_eval_holdout",
+                signatureVerified: true
+            )
+        }
+        appactor.paymentOfferings = prebuiltOfferings
+        try await appactor.refreshExperiments()
+        try await Task.sleep(nanoseconds: 40_000_000)
+
+        XCTAssertEqual(appactor.cachedOfferings?.current?.id, "uuid_off_default", "Holdout must retain normal default current offering")
+        XCTAssertEqual(appactor.cachedOfferings?.all["default"]?.isCurrent, true)
+        XCTAssertEqual(mockClient.postExperimentExposureCalls.count, 1, "Holdout offering fallback must not emit extra exposures")
+    }
+
+    func testConfigureWarmsDiskCachedExperimentsForImmediateSynchronousAccess() async throws {
+        await appactor.reset()
+
+        let seededBatch = AppActorExperimentManager.CachedBatch(
+            assignments: [
+                "warm_exp": AppActorExperimentAssignment(
+                    experimentId: "exp_warm",
+                    experimentKey: "warm_exp",
+                    variantId: "var_warm",
+                    variantKey: "treatment",
+                    payload: .bool(true),
+                    valueType: .boolean,
+                    assignedAt: "2026-12-01T00:00:00.000Z"
+                )
+            ],
+            cachedAt: Date()
+        )
+        let seedClient = MockPaymentClient()
+        let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String
+        let trimmedVersion = appVersion?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedVersion = (trimmedVersion?.isEmpty == false) ? trimmedVersion : nil
+        let normalizedCountry = Locale.current.region?.identifier.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+
+        let diskStore = AppActorCacheDiskStore()
+        let warmETagMgr = AppActorETagManager(diskStore: diskStore)
+        await warmETagMgr.storeFresh(
+            seededBatch,
+            for: .experimentsContext(appUserId: "warm_user_1", appVersion: normalizedVersion, country: normalizedCountry),
+            eTag: nil,
+            verified: true
+        )
+
+        let config = AppActorPaymentConfiguration(
+            apiKey: "pk_test_warm_exp",
+            baseURL: URL(string: "https://api.test.appactor.com")!,
+            appUserId: "warm_user_1"
+        )
+        // Stall background network so configureAndStart tests pure synchronous disk warm!
+        seedClient.evaluateExperimentsHandler = { _, _, _ in
+            try await Task.sleep(nanoseconds: 10_000_000_000)
+            return .success(AppActorExperimentsEvaluateResponseDTO(assignments: [:]), requestId: nil, signatureVerified: true)
+        }
+        await appactor.configureAndStart(config, testClient: seedClient)
+
+        let cached = appactor.cachedExperiment("warm_exp")
+        XCTAssertTrue(cached.isEnrolled)
+        XCTAssertEqual(cached.variantKey, "treatment")
+        XCTAssertTrue(cached.boolValue(default: false))
+    }
+
+    func testLoginAndLogoutClearSynchronousCachedExperiments() async throws {
+        storage.setAppUserId("user_before_switch")
+        mockClient.evaluateExperimentsHandler = { _, _, _ in
+            .success(
+                AppActorExperimentsEvaluateResponseDTO(assignments: [
+                    "feature_flag": AppActorExperimentEvaluationEntryDTO(
+                        inExperiment: true,
+                        reason: nil,
+                        experiment: .init(id: "exp_flag", key: "feature_flag"),
+                        variant: .init(id: "var_flag", key: "on", valueType: "boolean", payload: .bool(true)),
+                        assignedAt: "2026-12-01T00:00:00.000Z"
+                    )
+                ]),
+                requestId: "req_switch",
+                signatureVerified: false
+            )
+        }
+        try await appactor.refreshExperiments()
+        XCTAssertTrue(appactor.cachedExperiment("feature_flag").isEnrolled)
+
+        _ = try await appactor.logOut()
+        XCTAssertFalse(appactor.cachedExperiment("feature_flag").isEnrolled, "logOut() must clear synchronous cached experiments")
+
+        mockClient.evaluateExperimentsHandler = { _, _, _ in
+            .success(
+                AppActorExperimentsEvaluateResponseDTO(assignments: [
+                    "feature_flag": AppActorExperimentEvaluationEntryDTO(
+                        inExperiment: true,
+                        reason: nil,
+                        experiment: .init(id: "exp_flag", key: "feature_flag"),
+                        variant: .init(id: "var_flag_2", key: "control", valueType: "boolean", payload: .bool(false)),
+                        assignedAt: "2026-12-01T00:00:00.000Z"
+                    )
+                ]),
+                requestId: "req_switch_2",
+                signatureVerified: false
+            )
+        }
+        try await appactor.refreshExperiments()
+        XCTAssertEqual(appactor.cachedExperiment("feature_flag").variantKey, "control")
+
+        _ = try await appactor.logIn(newAppUserId: "user_after_switch")
+        XCTAssertFalse(appactor.cachedExperiment("feature_flag").isEnrolled, "logIn() must clear synchronous cached experiments")
+    }
+}

@@ -12,22 +12,19 @@ extension AppActor {
 
     // MARK: - Configuration
 
-    /// Configures the AppActor Payment identity module and runs the full bootstrap sequence.
+    /// Configures the AppActor Payment module and launches background bootstrap without blocking on the network.
     ///
-    /// Performs local setup (storage, client, managers) synchronously, immediately
-    /// establishes a local app user ID, then awaits the bootstrap sequence:
-    /// watcher start → offerings warm-up → sweep → drain+refresh.
-    ///
-    /// ASA attribution runs independently in the background and does **not** block this call.
+    /// Performs local setup (storage, client, managers), establishes or restores `appUserId`,
+    /// warms disk/StoreKit caches synchronously (zero network calls), and starts the background
+    /// bootstrap sequence (`Transaction.updates` watcher → offerings warm-up → unfinished sweep →
+    /// receipt drain + customer refresh → subscription status sync → experiments evaluation).
     ///
     /// If the app is launched before the first unlock after a reboot and no stored identity
-    /// can be read, this call waits until the device is unlocked: the stored app user ID
-    /// can't be read before then, and a new anonymous ID would split the user's purchases.
+    /// can be read, this call waits until the device is unlocked so a new anonymous ID is not
+    /// minted prematurely.
     ///
-    /// ```swift
-    /// await AppActor.configure(apiKey: "pk_YOUR_PUBLIC_API_KEY")
-    /// // Startup is complete here. A cached appUserId was reused or a new anonymous one was created.
-    /// ```
+    /// - Returns: Immediately once local identity and disk-cache warm complete. Check
+    ///   ``configurationError`` if configuration validation failed.
     public static func configure(
         apiKey: String,
         appUserId: String? = nil,
@@ -54,30 +51,52 @@ extension AppActor {
         await shared.configureAndStart(config)
     }
 
-    /// Configures and runs the startup sequence, after waiting out a startup still in flight.
+    /// Last validation error raised by ``configure(apiKey:appUserId:options:)``, if invalid
+    /// configuration left the SDK unconfigured. Cleared on successful configure or ``reset()``.
+    public var configurationError: AppActorError? {
+        paymentContext.configurationError
+    }
+
+    /// Configures local SDK state and spawns the background startup sequence without blocking
+    /// the caller on network timeouts.
     ///
-    /// A cancelled configure() keeps `.configured` until its startup sees the cancellation and
-    /// reverts to `.idle`, so a configure() in that window (a SwiftUI `.task(id:)` restarted by an
-    /// id change, whichever order SwiftUI cancels and starts them in) waits for it to settle and
-    /// then decides: after a revert it configures, otherwise it is ignored as before.
+    /// If an already-cancelled startup is currently tearing down back to `.idle`, this waits
+    /// until the revert settles so a rapid SwiftUI `.task` restart is not dropped. Healthy
+    /// concurrent startups are not waited on and hit the standard `.configured` guard.
     func configureAndStart(
         _ config: AppActorPaymentConfiguration,
         testClient: (any AppActorPaymentClientProtocol)? = nil
     ) async {
-        // Again after each wake: another waiter may have configured, and its startup be in flight.
         let resets = paymentContext.resetCount
-        while paymentLifecycle == .configured, !isBootstrapComplete {
+        while paymentLifecycle == .configured,
+              paymentContext.isRevertingStartup || (paymentContext.startupTask?.isCancelled ?? false) {
             await waitForStartupToSettle()
             if Task.isCancelled { return }
         }
-        // A reset() while it waited came after it: configuring now would bring back a session
-        // reset() wiped. Ignored, as a configure() during reset() is.
         guard paymentContext.resetCount == resets else {
             Log.sdk.warn("configure() waited out a startup that reset() ended — ignored. Call configure() again.")
             return
         }
         guard configureInternal(config, testClient: testClient) else { return }
-        await runStartupSequence()
+
+        let session = sessionGeneration
+        if let processor = paymentProcessor, let storage = paymentStorage {
+            await processor.reassignUnpostedItemsWithRejectedAppUserId(to: storage.ensureAppUserId())
+        }
+        await wireReceiptCustomerInfoUpdateHandler()
+        await seedCustomerInfoFromCacheOnLaunch()
+        await seedExperimentsFromCacheOnLaunch()
+
+        guard !Task.isCancelled, isSessionCurrent(session), paymentLifecycle == .configured else {
+            await revertLifecycleIfCancelled(session: session)
+            settleStartup()
+            return
+        }
+
+        paymentContext.startupTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.runStartupSequence()
+        }
     }
 
     /// Returns `true` if configuration succeeded, `false` if guards rejected it.
@@ -85,10 +104,12 @@ extension AppActor {
     func configureInternal(_ config: AppActorPaymentConfiguration, testClient: (any AppActorPaymentClientProtocol)? = nil) -> Bool {
         if let validationError = config.validationError {
             let description = validationError.errorDescription ?? validationError.message ?? "Invalid AppActor configuration."
+            paymentContext.configurationError = validationError
             Log.sdk.error("configure() validation failed: \(description)")
-            assertionFailure(description)
+            NSLog("[AppActor] Invalid configuration (SDK remains unconfigured): %@", description)
             return false
         }
+        paymentContext.configurationError = nil
 
         // Guard: state machine — only transition from .idle → .configured
         switch paymentLifecycle {
@@ -150,7 +171,7 @@ extension AppActor {
         self.remoteConfigManager = AppActorRemoteConfigManager(client: client, etagManager: etagManager)
 
         // Initialize experiment manager
-        self.experimentManager = AppActorExperimentManager(client: client, etagManager: etagManager)
+        self.experimentManager = AppActorExperimentManager(client: client, etagManager: etagManager, storage: storage)
 
         // Initialize payment pipeline
         let queueStore = AppActorAtomicJSONQueueStore()
@@ -180,6 +201,7 @@ extension AppActor {
             || (publishedAppUserId != nil && publishedAppUserId != storage.currentAppUserId) {
             customerInfo = .empty
             paymentRemoteConfigs = nil
+            paymentCachedExperiments = [:]
         }
         storage.ensureAppAccountToken()
         storage.clearLegacyIdentityState()
@@ -373,72 +395,6 @@ extension AppActor {
         }
     }
 
-    // MARK: - Identify
-
-    /// Identifies the current user with the payment backend for internal bootstrap flows.
-    ///
-    /// If no `app_user_id` is stored, generates an anonymous one.
-    /// Sends device metadata for tracking.
-    ///
-    /// - Returns: The server-authoritative `AppActorCustomerInfo` with entitlements and subscriptions.
-    @discardableResult
-    func identify() async throws -> AppActorCustomerInfo {
-        guard paymentLifecycle == .configured else {
-            throw AppActorError.notConfigured
-        }
-        guard let client = paymentClient, let storage = paymentStorage,
-              paymentConfig != nil else {
-            throw AppActorError.notConfigured
-        }
-
-        // Ensure IDs exist
-        let currentId = storage.ensureAppUserId()
-
-        // Ensure appAccountToken exists for StoreKit purchase binding
-        storage.ensureAppAccountToken()
-
-        let resolved = AppActorAutoDeviceInfo.resolve(
-            override: nil,
-            sdkVersion: AppActorSDK.version
-        )
-
-        let request = AppActorIdentifyRequest(
-            appUserId: currentId,
-            platform: resolved.platform,
-            appVersion: resolved.appVersion,
-            sdkVersion: resolved.sdkVersion,
-            deviceLocale: resolved.deviceLocale,
-            deviceModel: resolved.deviceModel,
-            osVersion: resolved.osVersion,
-            platformFlavor: paymentConfig?.options.platformFlavor,
-            platformVersion: paymentConfig?.options.platformVersion
-        )
-
-        let result = try await client.identify(request)
-
-        // Track request_id
-        storage.setLastRequestId(result.requestId)
-
-        // Server may normalize the app_user_id — overwrite if different
-        if result.appUserId != currentId {
-            storage.setAppUserId(result.appUserId)
-        }
-
-        // Seed customer cache with the snapshot from identify
-        // so that subsequent calls can benefit from ETag/304 responses
-        let verification = AppActorVerificationResult.from(signatureVerified: result.signatureVerified)
-        let verifiedInfo = result.customerInfo.withVerification(verification)
-
-        if let manager = customerManager {
-            await manager.seedCache(info: verifiedInfo, eTag: result.customerETag, appUserId: result.appUserId, verified: result.signatureVerified)
-        }
-
-        self.customerInfo = verifiedInfo
-        Log.identity.debug("Identified as \(String(result.appUserId.prefix(8)))…")
-        Log.identity.info("👤 Identity established")
-        return verifiedInfo
-    }
-
     // MARK: - Login
 
     /// Switches the identity to a new app user ID.
@@ -531,6 +487,7 @@ extension AppActor {
         storage.clearAppAccountToken()
         storage.ensureAppAccountToken()
         self.paymentRemoteConfigs = nil
+        self.paymentCachedExperiments = [:]
 
         let loginVerification = AppActorVerificationResult.from(signatureVerified: loginResult.signatureVerified)
         let verifiedLoginInfo = loginResult.customerInfo.withVerification(loginVerification)
@@ -622,6 +579,7 @@ extension AppActor {
             AppActorSubscriptionStatusSyncCoordinator.clearFingerprints(storage: storage, appUserId: currentId)
         }
         self.paymentRemoteConfigs = nil
+        self.paymentCachedExperiments = [:]
 
         // Rotate appAccountToken for the new local identity.
         storage.clearAppAccountToken()
@@ -685,6 +643,7 @@ extension AppActor {
         // until their retry cycle ends (about 96 s on a stalled network).
         asaTask?.cancel()
         foregroundTask?.cancel()
+        paymentContext.startupTask?.cancel()
         stalenessTimerTask?.cancel()
         offeringsPrefetchTask?.cancel()
         profileContextSyncTask?.cancel()
@@ -692,11 +651,15 @@ extension AppActor {
         await offeringsManager?.cancelInFlight()
         await asaTask?.value
         await foregroundTask?.value
+        await paymentContext.startupTask?.value
         await stalenessTimerTask?.value
         await offeringsPrefetchTask?.value
         await profileContextSyncTask?.value
         asaTask = nil
         foregroundTask = nil
+        paymentContext.startupTask = nil
+        paymentContext.isRevertingStartup = false
+        paymentContext.configurationError = nil
         stalenessTimerTask = nil
         offeringsPrefetchTask = nil
         profileContextSyncTask = nil
@@ -738,6 +701,7 @@ extension AppActor {
             storage.remove(forKey: AppActorPaymentStorageKey.customerAttributesQueue)
             storage.remove(forKey: AppActorPaymentStorageKey.pendingPurchaseContexts)
             storage.remove(forKey: AppActorPaymentStorageKey.foldedAnonymousAppUser)
+            storage.remove(forKey: AppActorPaymentStorageKey.reportedExperimentExposures)
             storage.clearLegacyIdentityState()
         }
 
@@ -750,6 +714,7 @@ extension AppActor {
         paymentStorage = nil
         paymentOfferings = nil
         paymentRemoteConfigs = nil
+        paymentCachedExperiments = [:]
         paymentETagManager = nil
 
         offeringsManager = nil

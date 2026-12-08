@@ -4,7 +4,6 @@ import Foundation
 
 /// Abstraction for payment HTTP calls. Enables testing with mocks.
 protocol AppActorPaymentClientProtocol: Sendable {
-    func identify(_ request: AppActorIdentifyRequest) async throws -> AppActorIdentifyResult
     func login(_ request: AppActorLoginRequest) async throws -> AppActorLoginResult
     func getOfferings(eTag: String?) async throws -> AppActorOfferingsFetchResult
     func getCustomer(appUserId: String, eTag: String?) async throws -> AppActorCustomerFetchResult
@@ -18,7 +17,8 @@ protocol AppActorPaymentClientProtocol: Sendable {
     func patchAttribution(appUserId: String, request: AppActorUpdateAttributionRequest) async throws -> AppActorMutationResult
 
     // Experiments
-    func postExperimentAssignment(experimentKey: String, appUserId: String, appVersion: String?, country: String?) async throws -> AppActorExperimentFetchResult
+    func evaluateExperiments(appUserId: String, appVersion: String?, country: String?) async throws -> AppActorExperimentsEvaluateFetchResult
+    func postExperimentExposure(appUserId: String, request: AppActorExperimentExposureRequestDTO) async throws -> Bool
 
     // ASA (Apple Search Ads)
     func postASAAttribution(_ request: AppActorASAAttributionRequest) async throws -> AppActorASAAttributionResponseDTO
@@ -85,46 +85,6 @@ final class AppActorPaymentClient: AppActorPaymentClientProtocol, Sendable {
     }
 
     // MARK: - Public API
-
-    func identify(_ request: AppActorIdentifyRequest) async throws -> AppActorIdentifyResult {
-        let path = "/v1/payment/identify"
-        let url = baseURL.appendingPathComponent(path)
-        var urlRequest = URLRequest(url: url)
-        urlRequest.httpMethod = "POST"
-        urlRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        let nonce = applyAuth(to: &urlRequest, path: path)
-        urlRequest.httpBody = try encoder.encode(request)
-        urlRequest.timeoutInterval = 30
-
-        Log.network.debug("identify request → \(Self.loggedPath(path))")
-
-        return try await performRetryableRequest(urlRequest, path: path, sentNonce: nonce) { data, http, signatureVerified, requestId in
-            guard (200..<300).contains(http.statusCode) else {
-                throw AppActorError.serverError(httpStatus: http.statusCode, code: "UNEXPECTED_STATUS", message: nil, details: nil, requestId: requestId)
-            }
-            let dto: AppActorIdentifyResponseDTO
-            do {
-                dto = try self.decoder.decode(AppActorIdentifyResponseDTO.self, from: data)
-            } catch {
-                Log.network.error("Decode failed for \(Self.loggedPath(path)): \(error)")
-                throw AppActorError.decodingError(error, requestId: requestId)
-            }
-            let customerInfo = AppActorCustomerInfo(
-                dto: dto.customer,
-                appUserId: dto.appUserId,
-                requestDate: dto.requestDate,
-                requestId: dto.requestId
-            )
-            let responseETag = self.normalizeETag(http.value(forHTTPHeaderField: "ETag"))
-            return AppActorIdentifyResult(
-                appUserId: dto.appUserId,
-                customerInfo: customerInfo,
-                customerETag: responseETag,
-                requestId: dto.requestId ?? requestId,
-                signatureVerified: signatureVerified
-            )
-        }
-    }
 
     func login(_ request: AppActorLoginRequest) async throws -> AppActorLoginResult {
         let path = "/v1/payment/login"
@@ -302,13 +262,12 @@ final class AppActorPaymentClient: AppActorPaymentClientProtocol, Sendable {
 
     // MARK: - Experiments
 
-    func postExperimentAssignment(
-        experimentKey: String,
+    func evaluateExperiments(
         appUserId: String,
         appVersion: String?,
         country: String?
-    ) async throws -> AppActorExperimentFetchResult {
-        let path = "/v1/experiments/\(encodedPathSegment(experimentKey))/assignments"
+    ) async throws -> AppActorExperimentsEvaluateFetchResult {
+        let path = "/v1/experiments/evaluate"
         guard var components = URLComponents(url: try url(encodedPath: path), resolvingAgainstBaseURL: false) else {
             throw AppActorError.networkError(URLError(.badURL))
         }
@@ -328,23 +287,60 @@ final class AppActorPaymentClient: AppActorPaymentClientProtocol, Sendable {
         let nonce = applyAuth(to: &urlRequest, path: path)
         urlRequest.timeoutInterval = 30
 
-        Log.network.debug("experiment assignment → \(Self.loggedPath(path))")
+        Log.network.debug("experiments evaluate → \(Self.loggedPath(path))")
 
         return try await performRetryableRequest(urlRequest, path: path, sentNonce: nonce) { data, http, signatureVerified, requestId in
             guard (200..<300).contains(http.statusCode) else {
                 throw AppActorError.serverError(httpStatus: http.statusCode, code: "UNEXPECTED_STATUS", message: nil, details: nil, requestId: requestId)
             }
-            let dto: AppActorExperimentAssignmentDTO
             do {
                 let envelope = try self.decoder.decode(
-                    AppActorPaymentResponse<AppActorExperimentAssignmentDTO>.self, from: data
+                    AppActorPaymentResponse<AppActorExperimentsEvaluateResponseDTO>.self, from: data
                 )
-                dto = envelope.data
+                return .success(envelope.data, requestId: envelope.requestId ?? requestId, signatureVerified: signatureVerified)
             } catch {
                 Log.network.error("Decode failed for \(Self.loggedPath(path)): \(error)")
                 throw AppActorError.decodingError(error, requestId: requestId)
             }
-            return .success(dto, requestId: requestId, signatureVerified: signatureVerified)
+        }
+    }
+
+    func postExperimentExposure(
+        appUserId: String,
+        request: AppActorExperimentExposureRequestDTO
+    ) async throws -> Bool {
+        let path = "/v1/experiments/exposures"
+        guard var components = URLComponents(url: try url(encodedPath: path), resolvingAgainstBaseURL: false) else {
+            throw AppActorError.networkError(URLError(.badURL))
+        }
+        setQuery([URLQueryItem(name: "app_user_id", value: appUserId)], on: &components)
+
+        guard let url = components.url else {
+            throw AppActorError.networkError(URLError(.badURL))
+        }
+        var urlRequest = URLRequest(url: url)
+        urlRequest.httpMethod = "POST"
+        urlRequest.setValue("application/json", forHTTPHeaderField: "Accept")
+        urlRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let nonce = applyAuth(to: &urlRequest, path: path)
+        urlRequest.httpBody = try encoder.encode(request)
+        urlRequest.timeoutInterval = 30
+
+        Log.network.debug("experiment exposure → \(Self.loggedPath(path))")
+
+        return try await performRetryableRequest(urlRequest, path: path, sentNonce: nonce) { data, http, _, requestId in
+            guard (200..<300).contains(http.statusCode) else {
+                throw AppActorError.serverError(httpStatus: http.statusCode, code: "UNEXPECTED_STATUS", message: nil, details: nil, requestId: requestId)
+            }
+            do {
+                let envelope = try self.decoder.decode(
+                    AppActorPaymentResponse<AppActorExperimentExposureResponseDTO>.self, from: data
+                )
+                return envelope.data.accepted
+            } catch {
+                Log.network.error("Decode failed for \(Self.loggedPath(path)): \(error)")
+                throw AppActorError.decodingError(error, requestId: requestId)
+            }
         }
     }
 

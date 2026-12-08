@@ -77,8 +77,6 @@ final class BootstrapTests: XCTestCase {
         await appactor.runStartupSequence()
 
         // After await, the local identity and offerings API warm-up should already be ready
-        XCTAssertEqual(mockClient.identifyCalls.count, 0,
-                       "RC-style configure should not perform an identify handshake")
         XCTAssertEqual(mockClient.getOfferingsCallCount, 1,
                        "Offerings API should be warmed during configure")
         XCTAssertNotNil(appactor.appUserId,
@@ -104,7 +102,6 @@ final class BootstrapTests: XCTestCase {
 
         XCTAssertEqual(appactor.appUserId, "cached_user")
         XCTAssertEqual(storage.currentAppUserId, "cached_user")
-        XCTAssertEqual(mockClient.identifyCalls.count, 0)
     }
 
     // MARK: - Bootstrap order
@@ -130,7 +127,6 @@ final class BootstrapTests: XCTestCase {
         appactor.configureForTesting(config: config, client: mockClient, storage: storage)
         await appactor.runStartupSequence()
 
-        XCTAssertEqual(mockClient.identifyCalls.count, 0, "Bootstrap should not call identify")
         XCTAssertEqual(mockClient.getOfferingsCallCount, 1, "Offerings API should be called once")
         XCTAssertTrue(localIdentityReadyBeforeOfferingsStart,
                       "Local appUserId must exist before offerings API warm-up starts")
@@ -161,7 +157,6 @@ final class BootstrapTests: XCTestCase {
         appactor.configureForTesting(config: config, client: mockClient, storage: storage)
         await appactor.runStartupSequence()
 
-        XCTAssertEqual(mockClient.identifyCalls.count, 0, "Bootstrap should not attempt identify")
         XCTAssertTrue(offeringsCalled,
                       "Offerings API warm-up should still run even when customer refresh fails")
         XCTAssertTrue(appactor.customerInfo.activeEntitlementKeys.isEmpty,
@@ -281,8 +276,6 @@ final class BootstrapTests: XCTestCase {
         appactor.configureForTesting(config: config, client: mockClient, storage: storage)
         await appactor.runStartupSequence()
 
-        XCTAssertEqual(mockClient.identifyCalls.count, 0,
-                       "Bootstrap should not call identify")
         XCTAssertEqual(mockClient.getOfferingsCallCount, 1,
                        "Bootstrap should warm the offerings API exactly once")
 
@@ -302,7 +295,6 @@ final class BootstrapTests: XCTestCase {
         appactor.configureForTesting(config: config, client: mockClient, storage: storage)
         await appactor.runStartupSequence()
 
-        XCTAssertEqual(mockClient.identifyCalls.count, 0)
         XCTAssertEqual(mockClient.getOfferingsCallCount, 1)
 
         // Re-configure — should start a new bootstrap, not duplicate
@@ -316,8 +308,6 @@ final class BootstrapTests: XCTestCase {
         appactor.configureForTesting(config: config2, client: freshClient, storage: storage)
         await appactor.runStartupSequence()
 
-        XCTAssertEqual(freshClient.identifyCalls.count, 0,
-                       "Second configure should not perform identify")
         XCTAssertEqual(freshClient.getOfferingsCallCount, 1,
                        "Second configure should run exactly one offerings API warm-up")
     }
@@ -365,9 +355,6 @@ final class BootstrapTests: XCTestCase {
         )
         appactor.configureForTesting(config: config, client: mockClient, storage: storage)
         await appactor.runStartupSequence()
-
-        XCTAssertEqual(mockClient.identifyCalls.count, 0,
-                       "Bootstrap should not perform an identify handshake")
 
         // Offerings API is warmed during bootstrap; StoreKit remains async/non-blocking
         XCTAssertEqual(mockClient.getOfferingsCallCount, 1,

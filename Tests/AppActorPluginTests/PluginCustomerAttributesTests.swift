@@ -38,10 +38,6 @@ private final class PluginAttributesTestClient: AppActorPaymentClientProtocol, @
     private var _attributionCalls: [(String, AppActorUpdateAttributionRequest)] = []
     var attributionCalls: [(String, AppActorUpdateAttributionRequest)] { queue.sync { _attributionCalls } }
 
-    func identify(_ request: AppActorIdentifyRequest) async throws -> AppActorIdentifyResult {
-        AppActorIdentifyResult(appUserId: request.appUserId, customerInfo: AppActorCustomerInfo(appUserId: request.appUserId), customerETag: nil, requestId: nil, signatureVerified: false)
-    }
-
     func login(_ request: AppActorLoginRequest) async throws -> AppActorLoginResult {
         AppActorLoginResult(appUserId: request.newAppUserId, customerInfo: AppActorCustomerInfo(appUserId: request.newAppUserId), customerETag: nil, requestId: nil, signatureVerified: false)
     }
@@ -88,7 +84,11 @@ private final class PluginAttributesTestClient: AppActorPaymentClientProtocol, @
         return AppActorMutationResult(requestId: nil)
     }
 
-    func postExperimentAssignment(experimentKey: String, appUserId: String, appVersion: String?, country: String?) async throws -> AppActorExperimentFetchResult {
+    func evaluateExperiments(appUserId: String, appVersion: String?, country: String?) async throws -> AppActorExperimentsEvaluateFetchResult {
+        fatalError("unused")
+    }
+
+    func postExperimentExposure(appUserId: String, request: AppActorExperimentExposureRequestDTO) async throws -> Bool {
         fatalError("unused")
     }
 

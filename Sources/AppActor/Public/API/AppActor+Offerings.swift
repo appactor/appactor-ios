@@ -6,32 +6,28 @@ extension AppActor {
 
     /// Returns server-driven offerings enriched with StoreKit products.
     ///
-    /// Behaviour depends on ``AppActorOfferingsFetchPolicy``:
-    /// - `.freshIfStale` → stale or missing cache waits for a fresh network fetch.
-    /// - `.returnCachedThenRefresh` → suitable cached offerings return immediately and refresh in background.
-    /// - `.cacheOnly` → returns only a locale-compatible cache, otherwise throws `OFFERINGS_CACHE_MISS`.
+    /// Uses a fresh in-memory cache when available (5m foreground / 24h background TTL),
+    /// otherwise refreshes from the network (falling back to disk cache or bundled fallback
+    /// offerings on network/5xx failures). Multiple concurrent calls coalesce into one fetch.
     ///
-    /// Multiple concurrent calls are coalesced into a single network request.
-    ///
-    /// - Parameter fetchPolicy: Controls whether stale cache is returned or refreshed eagerly.
     /// - Returns: The resolved `AppActorOfferings` with StoreKit-enriched products.
     /// - Throws: `AppActorError` on network, decode, or StoreKit failures.
-    public func offerings(
-        fetchPolicy: AppActorOfferingsFetchPolicy = .freshIfStale
-    ) async throws -> AppActorOfferings {
+    public func offerings() async throws -> AppActorOfferings {
         guard paymentLifecycle == .configured else {
             throw AppActorError.notConfigured
         }
         guard let manager = offeringsManager else {
             throw AppActorError.notConfigured
         }
-        let result: AppActorOfferings
+        let baseOfferings: AppActorOfferings
         do {
-            result = try await manager.getOfferings(fetchPolicy: fetchPolicy)
+            baseOfferings = try await manager.getOfferings()
         } catch let error where !(error is AppActorError) && !(error is CancellationError) {
             // StoreKit's own error, from loading the products.
             throw AppActorError.fromProductLookupError(error)
         }
+        let assignments = await resolveAssignmentsForOfferingOverride()
+        let result = applyingExperimentOfferingOverride(to: baseOfferings, using: assignments)
         self.paymentOfferings = result
         if let rid = await manager.requestId {
             paymentStorage?.setLastRequestId(rid)
@@ -39,7 +35,7 @@ extension AppActor {
         return result
     }
 
-    /// Fetches offerings (see ``offerings(fetchPolicy:)``) and returns the one with the given
+    /// Fetches offerings (see ``offerings()``) and returns the one with the given
     /// ``AppActorOffering/offeringKey``, or `nil` if the app has no such offering.
     ///
     /// ```swift
@@ -47,15 +43,12 @@ extension AppActor {
     ///     try await AppActor.shared.purchase(package: onboarding.annual!)
     /// }
     /// ```
-    public func offering(
-        _ offeringKey: String,
-        fetchPolicy: AppActorOfferingsFetchPolicy = .freshIfStale
-    ) async throws -> AppActorOffering? {
-        try await offerings(fetchPolicy: fetchPolicy).offering(offeringKey)
+    public func offering(_ offeringKey: String) async throws -> AppActorOffering? {
+        try await offerings().offering(offeringKey)
     }
 
     /// Returns the most recently cached offerings without making a network call: the last
-    /// ``offerings(fetchPolicy:)`` result, or those `configure()` loaded before any call.
+    /// ``offerings()`` result, or those `configure()` loaded before any call.
     /// Returns `nil` if offerings have not been fetched yet.
     public var cachedOfferings: AppActorOfferings? {
         paymentOfferings

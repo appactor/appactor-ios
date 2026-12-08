@@ -245,7 +245,7 @@ extension AppActor {
     }
 
     /// Resumes every configure() waiting in `waitForStartupToSettle()`.
-    private func settleStartup() {
+    func settleStartup() {
         let waiters = paymentContext.startupWaiters.values
         paymentContext.startupWaiters.removeAll()
         waiters.forEach { $0.resume() }
@@ -268,8 +268,10 @@ extension AppActor {
     ///
     /// Stops the transaction watcher and payment processor to prevent orphan actors
     /// from running in the background after a cancelled bootstrap.
-    private func revertLifecycleIfCancelled(session: UInt64) async {
+    func revertLifecycleIfCancelled(session: UInt64) async {
         guard isSessionCurrent(session) else { return }
+        paymentContext.isRevertingStartup = true
+        defer { paymentContext.isRevertingStartup = false }
         // Captured: reset() and a configure() after it can run during the awaits below, and the
         // next session's watcher, processor and prefetch must not be the ones stopped.
         let prefetch = offeringsPrefetchTask
@@ -308,7 +310,7 @@ extension AppActor {
             guard let offerings = await manager.settledOfferings(),
                   let self, self.isSessionCurrent(session), self.offeringsManager === manager,
                   self.paymentOfferings == nil else { return }
-            self.paymentOfferings = offerings
+            self.paymentOfferings = self.applyingExperimentOfferingOverride(to: offerings)
         }
     }
 
@@ -373,6 +375,16 @@ extension AppActor {
         guard !Task.isCancelled, isSessionCurrent(session) else { return }
         await syncSubscriptionStatusesOnLifecycle(force: true)
         logStep("subscriptionStatusSync")
+
+        guard !Task.isCancelled, isSessionCurrent(session) else { return }
+        do {
+            try await refreshExperiments()
+        } catch is CancellationError {
+            return
+        } catch {
+            Log.sdk.debug("Bootstrap experiment evaluation failed: \(error.localizedDescription)")
+        }
+        logStep("experiments")
 
         let totalMs = Int((CFAbsoluteTimeGetCurrent() - start) * 1000)
         Log.sdk.info("  ⏱ bootstrap: \(totalMs) ms")

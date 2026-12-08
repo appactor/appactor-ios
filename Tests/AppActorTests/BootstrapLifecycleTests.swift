@@ -96,8 +96,8 @@ final class BootstrapLifecycleTests: XCTestCase {
         XCTAssertEqual(validationError?.errorDescription, "[AppActor] Validation: apiKey must not be blank.")
         XCTAssertEqual(appactor.paymentLifecycle, .idle,
                        "Reading validation errors must not mutate SDK lifecycle state")
-        XCTAssertNil(AppActorBridge.shared.appUserId,
-                     "Bridge must not expose an appUserId before a valid configure() succeeds")
+        XCTAssertNil(appactor.appUserId,
+                     "SDK must not expose an appUserId before a valid configure() succeeds")
         XCTAssertNil(appactor.paymentStorage,
                      "Validation checks must not leave partially initialized storage behind")
     }
@@ -171,7 +171,7 @@ final class BootstrapLifecycleTests: XCTestCase {
         // Assert: lifecycle reverted to .idle and actors cleaned up
         XCTAssertEqual(appactor.paymentLifecycle, .idle,
                        "Lifecycle must be .idle after cancelled bootstrap (BOOT-07 fix)")
-        XCTAssertNil(AppActorBridge.shared.appUserId)
+        XCTAssertNil(appactor.appUserId)
         XCTAssertNotNil(appactor.paymentStorage,
                         "Cancelled bootstrap should preserve storage so configure() can retry with the same identity")
         XCTAssertNil(appactor.transactionWatcher,
@@ -200,25 +200,22 @@ final class BootstrapLifecycleTests: XCTestCase {
         let first = AppActorPaymentConfiguration(apiKey: "pk_test_e8a_first", baseURL: baseURL)
         let second = AppActorPaymentConfiguration(apiKey: "pk_test_e8a_second", baseURL: baseURL)
 
-        let firstStartup = Task { await self.appactor.configureAndStart(first, testClient: firstClient) }
+        // configureAndStart is non-blocking; startupTask runs in background.
+        await self.appactor.configureAndStart(first, testClient: firstClient)
+        let firstBgTask = try XCTUnwrap(appactor.paymentContext.startupTask)
         await fulfillment(of: [customerFetchStarted], timeout: 5)
-        let secondStartup = Task { await self.appactor.configureAndStart(second, testClient: self.mockClient) }
-        var yields = 0
-        while appactor.paymentContext.startupWaiters.isEmpty, yields < 1_000 {
-            await Task.yield()
-            yields += 1
-        }
-        XCTAssertFalse(appactor.paymentContext.startupWaiters.isEmpty, "The second configure() waits for the first startup")
 
-        // Timed, so a regression fails the test instead of hanging the suite.
-        let bothReturned = expectation(description: "both configure() calls returned")
-        Task {
-            await firstStartup.value
+        // Cancel the background startup and trigger a second configure before revert settles.
+        firstBgTask.cancel()
+        let secondStartup = Task { await self.appactor.configureAndStart(second, testClient: self.mockClient) }
+
+        let settled = expectation(description: "second configure() and its background startup settle")
+        Task { @MainActor in
             await secondStartup.value
-            bothReturned.fulfill()
+            await self.appactor.paymentContext.startupTask?.value
+            settled.fulfill()
         }
-        firstStartup.cancel()
-        await fulfillment(of: [bothReturned], timeout: 5)
+        await fulfillment(of: [settled], timeout: 5)
 
         XCTAssertEqual(appactor.paymentLifecycle, .configured)
         XCTAssertTrue(appactor.isBootstrapComplete)
@@ -310,7 +307,5 @@ final class BootstrapLifecycleTests: XCTestCase {
         XCTAssertNotNil(newUserId, "A new anonymous user ID must be generated after logout")
         XCTAssertTrue(newUserId?.hasPrefix("appactor-anon-") ?? false,
                       "Post-logout user ID must be anonymous (BOOT-05 fix)")
-        XCTAssertEqual(mockClient.identifyCalls.count, 0,
-                       "RC-style logout should not re-identify")
     }
 }

@@ -197,15 +197,17 @@ final class IdentitySessionTests: XCTestCase {
         await appactor.customerManager?.seedCache(info: AppActorCustomerInfo(appUserId: "user_a"), eTag: "etag_a", appUserId: "user_a")
         serveUserTargetedRemoteConfig()
         _ = try await appactor.getRemoteConfigs()
-        mockClient.postExperimentAssignmentHandler = { _, _, _, _ in
+        mockClient.evaluateExperimentsHandler = { _, _, _ in
             .success(
-                AppActorExperimentAssignmentDTO(
-                    inExperiment: true,
-                    reason: nil,
-                    experiment: .init(id: "exp_1", key: "paywall"),
-                    variant: .init(id: "var_1", key: "annual_first", valueType: "string", payload: .string("annual")),
-                    assignedAt: "2026-09-26T00:00:00.000Z"
-                ),
+                AppActorExperimentsEvaluateResponseDTO(assignments: [
+                    "paywall": AppActorExperimentEvaluationEntryDTO(
+                        inExperiment: true,
+                        reason: nil,
+                        experiment: .init(id: "exp_1", key: "paywall"),
+                        variant: .init(id: "var_1", key: "annual_first", valueType: "string", payload: .string("annual")),
+                        assignedAt: "2026-09-26T00:00:00.000Z"
+                    )
+                ]),
                 requestId: nil,
                 signatureVerified: false
             )
@@ -225,7 +227,7 @@ final class IdentitySessionTests: XCTestCase {
         XCTAssertNotNil(cachedCustomer)
         // Still offline: both come from what was cached before the failed login.
         mockClient.getRemoteConfigsHandler = { _, _, _, _ in throw offline }
-        mockClient.postExperimentAssignmentHandler = { _, _, _, _ in throw offline }
+        mockClient.evaluateExperimentsHandler = { _, _, _ in throw offline }
         let configs = try await appactor.getRemoteConfigs()
         XCTAssertEqual(configs["tier"], .string("user_a"))
         let assignment = try await appactor.getExperimentAssignment(experimentKey: "paywall")

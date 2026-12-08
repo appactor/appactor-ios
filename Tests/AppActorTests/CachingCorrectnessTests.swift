@@ -147,52 +147,6 @@ final class CachingCorrectnessTests: XCTestCase {
         XCTAssertEqual(entry?.eTag, "repaired_hash", "ETag from repair 200 should be stored")
     }
 
-    // MARK: - CACH-02: Stale-While-Revalidate Tests
-
-    /// CACH-02: `.returnCachedThenRefresh` returns stale data immediately and refreshes in the background.
-    func testCACH02_staleCacheReturnsImmediatelyAndRefreshesInBackground() async throws {
-        let firstDTO = AppActorOfferingsResponseDTO(
-            currentOffering: nil,
-            offerings: [
-                AppActorOfferingDTO(
-                    id: "first", lookupKey: "first", displayName: "First",
-                    isCurrent: true, metadata: nil, packages: []
-                )
-            ]
-        )
-
-        var networkCalls = 0
-        client.getOfferingsHandler = { _ in
-            networkCalls += 1
-            return .fresh(firstDTO, eTag: "hash_\(networkCalls)", requestId: "req_\(networkCalls)", signatureVerified: false)
-        }
-
-        let clock = MockDateProvider()
-        let manager = AppActorOfferingsManager(
-            client: client, productFetcher: fetcher, etagManager: etagManager,
-            dateProvider: { clock.now }
-        )
-
-        // First call: fresh data
-        _ = try await manager.getOfferings()
-        XCTAssertEqual(networkCalls, 1)
-
-        // Advance past TTL (6 min > 5 min foreground TTL)
-        clock.advance(by: 6 * 60)
-
-        // Second call: TTL expired — SWR policy returns stale cache immediately
-        let result = try await manager.getOfferings(fetchPolicy: .returnCachedThenRefresh)
-
-        // Stale cache returned immediately — no additional network call blocked
-        XCTAssertEqual(networkCalls, 1, "SWR: stale cache returns immediately, background refresh starts")
-
-        // Result is from the stale cache, not a fresh fetch (no network blocked)
-        XCTAssertNotNil(result, "Result must be from the stale cache")
-
-        try await Task.sleep(nanoseconds: 50_000_000)
-        XCTAssertEqual(networkCalls, 2, "Background refresh should still run after returning stale cache")
-    }
-
     /// CACH-02: CustomerManager always makes a network request (ETag handles bandwidth).
     /// forceRefresh: true additionally skips ETag to guarantee a fresh 200.
     func testCACH02_alwaysNetworkWithETagOptimization() async throws {
@@ -507,9 +461,7 @@ final class CacheIdentityChangeTests: XCTestCase {
         await etagManager.storeFresh(offeringsDTO, for: .offerings, eTag: "off_etag_exp")
 
         // Seed experiments and remote config caches with placeholder data
-        let experimentDTO = AppActorExperimentAssignmentDTO(
-            inExperiment: false, reason: "test", experiment: nil, variant: nil, assignedAt: nil
-        )
+        let experimentDTO = AppActorExperimentsEvaluateResponseDTO(assignments: [:])
         await etagManager.storeFresh(experimentDTO, for: .experiments(appUserId: "old-user-2"), eTag: "exp_etag_1")
 
         let remoteConfigDTO: [AppActorRemoteConfigItemDTO] = []
@@ -530,7 +482,7 @@ final class CacheIdentityChangeTests: XCTestCase {
         _ = try await appactor.logIn(newAppUserId: "new-user-2")
 
         // VERIFY: Experiments cache is cleared (user-scoped)
-        let expEntry = await etagManager.cached(AppActorExperimentAssignmentDTO.self, for: .experiments(appUserId: "old-user-2"))
+        let expEntry = await etagManager.cached(AppActorExperimentsEvaluateResponseDTO.self, for: .experiments(appUserId: "old-user-2"))
         XCTAssertNil(expEntry, "CACH-03: Experiments cache must be cleared after logIn")
 
         // VERIFY: Remote configs cache is cleared (user-scoped)
@@ -557,20 +509,22 @@ final class CacheIdentityChangeTests: XCTestCase {
                 requiresUserContext: false
             )
         }
-        client.postExperimentAssignmentHandler = { _, _, _, _ in
+        client.evaluateExperimentsHandler = { _, _, _ in
             .success(
-                AppActorExperimentAssignmentDTO(
-                    inExperiment: true,
-                    reason: nil,
-                    experiment: AppActorExperimentAssignmentDTO.ExperimentRef(id: "exp_1", key: "paywall_copy"),
-                    variant: AppActorExperimentAssignmentDTO.VariantRef(
-                        id: "var_1",
-                        key: "control",
-                        valueType: "string",
-                        payload: .string("copy")
-                    ),
-                    assignedAt: "2026-03-14T12:00:00Z"
-                ),
+                AppActorExperimentsEvaluateResponseDTO(assignments: [
+                    "paywall_copy": AppActorExperimentEvaluationEntryDTO(
+                        inExperiment: true,
+                        reason: nil,
+                        experiment: AppActorExperimentEvaluationEntryDTO.ExperimentRef(id: "exp_1", key: "paywall_copy"),
+                        variant: AppActorExperimentEvaluationEntryDTO.VariantRef(
+                            id: "var_1",
+                            key: "control",
+                            valueType: "string",
+                            payload: .string("copy")
+                        ),
+                        assignedAt: "2026-03-14T12:00:00Z"
+                    )
+                ]),
                 requestId: "req_exp",
                 signatureVerified: false
             )
@@ -579,7 +533,7 @@ final class CacheIdentityChangeTests: XCTestCase {
         _ = try await remoteConfigManager.getRemoteConfigs(appUserId: appUserId, appVersion: "1.0.0", country: "TR")
         _ = try await experimentManager.getAssignment(experimentKey: "paywall_copy", appUserId: appUserId, appVersion: "1.0.0", country: "TR")
         XCTAssertEqual(client.getRemoteConfigsCalls.count, 1)
-        XCTAssertEqual(client.postExperimentAssignmentCalls.count, 1)
+        XCTAssertEqual(client.evaluateExperimentsCalls.count, 1)
 
         let updatedInfo = AppActorCustomerInfo(
             entitlements: ["premium": AppActorEntitlementInfo(id: "premium", isActive: true)],
@@ -590,7 +544,7 @@ final class CacheIdentityChangeTests: XCTestCase {
         _ = try await remoteConfigManager.getRemoteConfigs(appUserId: appUserId, appVersion: "1.0.0", country: "TR")
         _ = try await experimentManager.getAssignment(experimentKey: "paywall_copy", appUserId: appUserId, appVersion: "1.0.0", country: "TR")
         XCTAssertEqual(client.getRemoteConfigsCalls.count, 2)
-        XCTAssertEqual(client.postExperimentAssignmentCalls.count, 2)
+        XCTAssertEqual(client.evaluateExperimentsCalls.count, 2)
         XCTAssertNil(appactor.cachedRemoteConfigs)
     }
 
@@ -637,21 +591,23 @@ final class CacheIdentityChangeTests: XCTestCase {
         }
 
         var experimentValues = ["stale", "fresh"]
-        client.postExperimentAssignmentHandler = { _, _, _, _ in
+        client.evaluateExperimentsHandler = { _, _, _ in
             let variant = experimentValues.removeFirst()
             return .success(
-                AppActorExperimentAssignmentDTO(
-                    inExperiment: true,
-                    reason: nil,
-                    experiment: AppActorExperimentAssignmentDTO.ExperimentRef(id: "exp_1", key: "paywall_copy"),
-                    variant: AppActorExperimentAssignmentDTO.VariantRef(
-                        id: "var_\(variant)",
-                        key: variant,
-                        valueType: "string",
-                        payload: .string(variant)
-                    ),
-                    assignedAt: "2026-03-14T12:00:00Z"
-                ),
+                AppActorExperimentsEvaluateResponseDTO(assignments: [
+                    "paywall_copy": AppActorExperimentEvaluationEntryDTO(
+                        inExperiment: true,
+                        reason: nil,
+                        experiment: AppActorExperimentEvaluationEntryDTO.ExperimentRef(id: "exp_1", key: "paywall_copy"),
+                        variant: AppActorExperimentEvaluationEntryDTO.VariantRef(
+                            id: "var_\(variant)",
+                            key: variant,
+                            valueType: "string",
+                            payload: .string(variant)
+                        ),
+                        assignedAt: "2026-03-14T12:00:00Z"
+                    )
+                ]),
                 requestId: "req_exp_\(variant)",
                 signatureVerified: false
             )
@@ -682,7 +638,7 @@ final class CacheIdentityChangeTests: XCTestCase {
         XCTAssertEqual(freshConfigs["paywall"]?.stringValue, "fresh")
         XCTAssertEqual(freshAssignment?.variantKey, "fresh")
         XCTAssertEqual(client.getRemoteConfigsCalls.count, 2)
-        XCTAssertEqual(client.postExperimentAssignmentCalls.count, 2)
+        XCTAssertEqual(client.evaluateExperimentsCalls.count, 2)
         XCTAssertNil(appactor.cachedRemoteConfigs)
     }
 
@@ -697,9 +653,7 @@ final class CacheIdentityChangeTests: XCTestCase {
         let customerInfo = AppActorCustomerInfo(appUserId: "reset-user")
         await etagManager.storeFresh(customerInfo, for: .customer(appUserId: "reset-user"), eTag: "cust_etag_reset")
 
-        let experimentDTO = AppActorExperimentAssignmentDTO(
-            inExperiment: false, reason: "reset_test", experiment: nil, variant: nil, assignedAt: nil
-        )
+        let experimentDTO = AppActorExperimentsEvaluateResponseDTO(assignments: [:])
         await etagManager.storeFresh(experimentDTO, for: .experiments(appUserId: "reset-user"), eTag: "exp_etag_reset")
 
         let remoteConfigDTO: [AppActorRemoteConfigItemDTO] = []
@@ -719,7 +673,7 @@ final class CacheIdentityChangeTests: XCTestCase {
         let custAfter = await etagManager.cached(AppActorCustomerInfo.self, for: .customer(appUserId: "reset-user"))
         XCTAssertNil(custAfter, "CACH-03: Customer cache must be cleared after reset()")
 
-        let expAfter = await etagManager.cached(AppActorExperimentAssignmentDTO.self, for: .experiments(appUserId: "reset-user"))
+        let expAfter = await etagManager.cached(AppActorExperimentsEvaluateResponseDTO.self, for: .experiments(appUserId: "reset-user"))
         XCTAssertNil(expAfter, "CACH-03: Experiments cache must be cleared after reset()")
 
         let rcAfter = await etagManager.cached([AppActorRemoteConfigItemDTO].self, for: .remoteConfigs(appUserId: "reset-user"))

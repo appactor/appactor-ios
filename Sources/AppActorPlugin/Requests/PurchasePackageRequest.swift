@@ -25,7 +25,8 @@ struct PurchasePackageRequest: AppActorPluginRequest {
         }
 
         let package: AppActorPackage?
-        if let offeringId, let offering = offerings.offering(id: offeringId) {
+        if let offeringId,
+           let offering = offerings.offering(id: offeringId) ?? offerings.offering(offeringId) {
             package = offering.packages.first { $0.id == packageId }
         } else {
             package = offerings.all.values.flatMap(\.packages).first { $0.id == packageId }

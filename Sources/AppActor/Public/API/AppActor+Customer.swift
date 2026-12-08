@@ -163,6 +163,7 @@ extension AppActor {
 
         if activeEntitlementsChanged {
             self.paymentRemoteConfigs = nil
+            self.paymentCachedExperiments = [:]
             if let remoteConfigManager {
                 await remoteConfigManager.clearCache(appUserId: expectedAppUserId)
             }

@@ -10,7 +10,6 @@ final class MockPaymentClient: AppActorPaymentClientProtocol, @unchecked Sendabl
 
     // MARK: - Handlers
 
-    var identifyHandler: ((AppActorIdentifyRequest) async throws -> AppActorIdentifyResult)?
     var loginHandler: ((AppActorLoginRequest) async throws -> AppActorLoginResult)?
     var getOfferingsHandler: ((String?) async throws -> AppActorOfferingsFetchResult)?
     var getCustomerHandler: ((String, String?) async throws -> AppActorCustomerFetchResult)?
@@ -22,7 +21,8 @@ final class MockPaymentClient: AppActorPaymentClientProtocol, @unchecked Sendabl
     var deleteIntegrationIdentifierHandler: ((String, String) async throws -> AppActorMutationResult)?
     var patchAttributionHandler: ((String, AppActorUpdateAttributionRequest) async throws -> AppActorMutationResult)?
     var getRemoteConfigsHandler: ((String?, String?, String?, String?) async throws -> AppActorRemoteConfigFetchResult)?
-    var postExperimentAssignmentHandler: ((String, String, String?, String?) async throws -> AppActorExperimentFetchResult)?
+    var evaluateExperimentsHandler: ((String, String?, String?) async throws -> AppActorExperimentsEvaluateFetchResult)?
+    var postExperimentExposureHandler: ((String, AppActorExperimentExposureRequestDTO) async throws -> Bool)?
 
     // ASA handlers
     var attributionHandler: ((AppActorASAAttributionRequest) async throws -> AppActorASAAttributionResponseDTO)?
@@ -31,9 +31,6 @@ final class MockPaymentClient: AppActorPaymentClientProtocol, @unchecked Sendabl
     // MARK: - Call Tracking (thread-safe)
 
     private let queue = DispatchQueue(label: "mock.client.lock")
-
-    private var _identifyCalls: [AppActorIdentifyRequest] = []
-    var identifyCalls: [AppActorIdentifyRequest] { queue.sync { _identifyCalls } }
 
     private var _loginCalls: [AppActorLoginRequest] = []
     var loginCalls: [AppActorLoginRequest] { queue.sync { _loginCalls } }
@@ -85,20 +82,6 @@ final class MockPaymentClient: AppActorPaymentClientProtocol, @unchecked Sendabl
 
 
     // MARK: - Protocol Implementation
-
-    func identify(_ request: AppActorIdentifyRequest) async throws -> AppActorIdentifyResult {
-        queue.sync { _identifyCalls.append(request) }
-        if let handler = identifyHandler {
-            return try await handler(request)
-        }
-        return AppActorIdentifyResult(
-            appUserId: request.appUserId,
-            customerInfo: AppActorCustomerInfo(appUserId: request.appUserId),
-            customerETag: "mock_hash",
-            requestId: "req_mock_identify",
-            signatureVerified: false
-        )
-    }
 
     func login(_ request: AppActorLoginRequest) async throws -> AppActorLoginResult {
         queue.sync { _loginCalls.append(request) }
@@ -211,27 +194,41 @@ final class MockPaymentClient: AppActorPaymentClientProtocol, @unchecked Sendabl
         return .fresh([], eTag: nil, requestId: "req_mock_rc", signatureVerified: false)
     }
 
-    private var _postExperimentAssignmentCalls: [(experimentKey: String, appUserId: String, appVersion: String?, country: String?)] = []
-    var postExperimentAssignmentCalls: [(experimentKey: String, appUserId: String, appVersion: String?, country: String?)] {
-        queue.sync { _postExperimentAssignmentCalls }
+    private var _evaluateExperimentsCalls: [(appUserId: String, appVersion: String?, country: String?)] = []
+    var evaluateExperimentsCalls: [(appUserId: String, appVersion: String?, country: String?)] {
+        queue.sync { _evaluateExperimentsCalls }
     }
 
-    func postExperimentAssignment(experimentKey: String, appUserId: String, appVersion: String?, country: String?) async throws -> AppActorExperimentFetchResult {
-        queue.sync { _postExperimentAssignmentCalls.append((experimentKey, appUserId, appVersion, country)) }
-        if let handler = postExperimentAssignmentHandler {
-            return try await handler(experimentKey, appUserId, appVersion, country)
+    private var _postExperimentExposureCalls: [(appUserId: String, request: AppActorExperimentExposureRequestDTO)] = []
+    var postExperimentExposureCalls: [(appUserId: String, request: AppActorExperimentExposureRequestDTO)] {
+        queue.sync { _postExperimentExposureCalls }
+    }
+
+    func evaluateExperiments(
+        appUserId: String,
+        appVersion: String?,
+        country: String?
+    ) async throws -> AppActorExperimentsEvaluateFetchResult {
+        queue.sync { _evaluateExperimentsCalls.append((appUserId, appVersion, country)) }
+        if let handler = evaluateExperimentsHandler {
+            return try await handler(appUserId, appVersion, country)
         }
         return .success(
-            AppActorExperimentAssignmentDTO(
-                inExperiment: false,
-                reason: "mock",
-                experiment: nil,
-                variant: nil,
-                assignedAt: nil
-            ),
-            requestId: "req_mock_experiment",
+            AppActorExperimentsEvaluateResponseDTO(assignments: [:]),
+            requestId: "req_mock_experiments",
             signatureVerified: false
         )
+    }
+
+    func postExperimentExposure(
+        appUserId: String,
+        request: AppActorExperimentExposureRequestDTO
+    ) async throws -> Bool {
+        queue.sync { _postExperimentExposureCalls.append((appUserId, request)) }
+        if let handler = postExperimentExposureHandler {
+            return try await handler(appUserId, request)
+        }
+        return true
     }
 
     func postASAAttribution(_ request: AppActorASAAttributionRequest) async throws -> AppActorASAAttributionResponseDTO {

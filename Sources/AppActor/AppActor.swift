@@ -128,7 +128,9 @@ public final class AppActor: ObservableObject {
         let lookupId = package.storeProductId ?? package.productId
         let product: Product?
         do {
-            if let manager = offeringsManager, let managed = try await manager.storeKitProduct(for: lookupId) {
+            if let preloaded = package.storeProduct, preloaded.id == lookupId {
+                product = preloaded
+            } else if let manager = offeringsManager, let managed = try await manager.storeKitProduct(for: lookupId) {
                 product = managed
             } else {
                 product = try await Product.products(for: [lookupId]).first { $0.id == lookupId }
@@ -735,6 +737,9 @@ final class AppActorPaymentContext {
     var lifecycleObservers: [NSObjectProtocol] = []
     var asaTask: Task<Void, Never>?
     var foregroundTask: Task<Void, Never>?
+    var startupTask: Task<Void, Never>?
+    var isRevertingStartup: Bool = false
+    var configurationError: AppActorError?
     var stalenessTimerTask: Task<Void, Never>?
     var offeringsPrefetchTask: Task<Void, Never>?
     var profileContextSyncTask: Task<Void, Never>?
@@ -794,12 +799,14 @@ final class AppActorPaymentContext {
 
     var offerings: AppActorOfferings?
     var remoteConfigs: AppActorRemoteConfigs?
+    var cachedExperiments: [String: AppActorExperimentAssignment] = [:]
 
-    // nonisolated bridges — used by nonisolated accessors (appUserId, isAnonymous, getRemoteConfig, etc.)
+    // nonisolated bridges — used by nonisolated accessors (appUserId, isAnonymous, getRemoteConfig, cachedExperiment, etc.)
     // These stay synchronous for API ergonomics, but route through lock-backed storage.
     nonisolated private static let _lifecycleBox = AppActorLockedBox<AppActorPaymentLifecycle>(.idle)
     nonisolated private static let _storageBox = AppActorLockedBox<(any AppActorPaymentStorage)?>(nil)
     nonisolated private static let _bootstrapCompleteBox = AppActorLockedBox<Bool>(false)
+    nonisolated private static let _cachedExperimentsBox = AppActorLockedBox<[String: AppActorExperimentAssignment]>([:])
 
     static let defaultAppStoreSync: @Sendable () async throws -> Void = {
         try await AppStore.sync()
@@ -827,5 +834,10 @@ final class AppActorPaymentContext {
     nonisolated static var _remoteConfigs: AppActorRemoteConfigs? {
         get { _remoteConfigsLock.withLock { _remoteConfigsBacking } }
         set { _remoteConfigsLock.withLock { _remoteConfigsBacking = newValue } }
+    }
+
+    nonisolated static var _cachedExperiments: [String: AppActorExperimentAssignment] {
+        get { _cachedExperimentsBox.get() }
+        set { _cachedExperimentsBox.set(newValue) }
     }
 }

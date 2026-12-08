@@ -646,16 +646,6 @@ final class PipelineEdgeCaseTests: XCTestCase {
         let mockClient = MockPaymentClient()
         let storage = InMemoryPaymentStorage()
 
-        mockClient.identifyHandler = { _ in
-            AppActorIdentifyResult(
-                appUserId: "test_user",
-                customerInfo: .empty,
-                customerETag: nil,
-                requestId: "req_id",
-                signatureVerified: false
-            )
-        }
-
         mockClient.getCustomerHandler = { _, _ in
             throw AppActorError.serverError(
                 httpStatus: 401,

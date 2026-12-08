@@ -176,13 +176,14 @@ final class OfferingsUnificationTests: XCTestCase {
         XCTAssertEqual(decoded.current?.displayName, "Default")
         XCTAssertTrue(decoded.current?.isCurrent == true)
 
-        // all dict count preserved
+        // all dict count preserved and re-keyed by offeringKey
         XCTAssertEqual(decoded.all.count, 2, "all dict must have 2 offerings after roundtrip")
-        XCTAssertNotNil(decoded.all["default"])
-        XCTAssertNotNil(decoded.all["annual"])
+        XCTAssertNil(decoded.all["annual"])
+        XCTAssertNotNil(decoded.all["default_key"])
+        XCTAssertNotNil(decoded.all["annual_key"])
 
         // No packages were provided, so offerings in all stay empty after decode
-        XCTAssertTrue(decoded.all["default"]?.packages.isEmpty == true, "packages empty after decode when none were encoded")
+        XCTAssertTrue(decoded.all["default_key"]?.packages.isEmpty == true, "packages empty after decode when none were encoded")
 
         // productEntitlements preserved
         XCTAssertEqual(

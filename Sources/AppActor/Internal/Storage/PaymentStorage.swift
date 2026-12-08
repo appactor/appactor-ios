@@ -18,6 +18,7 @@ enum AppActorPaymentStorageKey {
     static let customerAttributesQueue = "appactor_customer_attributes_queue_v1"
     static let pendingPurchaseContexts = "appactor_pending_purchase_contexts_v1"
     static let foldedAnonymousAppUser = "appactor_folded_anonymous_app_user_v1"
+    static let reportedExperimentExposures = "appactor_reported_experiment_exposures_v1"
     /// Per-user fingerprint of the last successfully delivered automatic device-attribute
     /// bucket. Lets cold start skip the redundant attribute PATCH when nothing changed.
     static let automaticProfileContextFingerprintPrefix = "appactor_profile_context_fp_v1_"
