@@ -78,8 +78,8 @@ public enum AppActorExperimentTarget: Sendable, Codable, Equatable {
 /// Contains the experiment and variant details, including the typed payload
 /// and optional target that can be used to drive offerings, screens, or feature flags.
 ///
-/// Prefer ``AppActor/experiment(_:)`` or ``AppActor/cachedExperiment(_:)``,
-/// which wrap this in an ``AppActorExperiment`` that is never `nil`.
+/// Prefer ``AppActor/experiment(_:)``,
+/// which wraps this in an ``AppActorExperiment`` that is never `nil`.
 public struct AppActorExperimentAssignment: Sendable, Codable, Equatable {
     /// The unique identifier of the experiment.
     public let experimentId: String
@@ -137,7 +137,7 @@ public struct AppActorExperimentAssignment: Sendable, Codable, Equatable {
 }
 
 /// A user's standing in one experiment — always returned, also when the user is not in it,
-/// so callers never unwrap. Use ``AppActor/experiment(_:)`` or ``AppActor/cachedExperiment(_:)``.
+/// so callers never unwrap. Use ``AppActor/experiment(_:)``.
 public struct AppActorExperiment: Sendable, Equatable {
     /// The developer-defined experiment key this was resolved for.
     public let experimentKey: String

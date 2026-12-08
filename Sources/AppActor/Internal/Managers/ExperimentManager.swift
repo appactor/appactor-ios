@@ -165,28 +165,6 @@ actor AppActorExperimentManager {
 
     // MARK: - Exposure Reporting
 
-    /// Explicitly logs an exposure for `experimentKey` when enrolled in a non-holdout explicit experiment.
-    func logExposure(
-        experimentKey: String,
-        appUserId: String,
-        appVersion: String?,
-        country: String?
-    ) async throws {
-        let batch: [String: AppActorExperimentAssignment]
-        if let cached = await loadCachedBatch(appUserId: appUserId, appVersion: appVersion, country: country) {
-            batch = cached
-        } else {
-            batch = try await evaluateAll(appUserId: appUserId, appVersion: appVersion, country: country)
-        }
-
-        guard let assignment = batch[experimentKey],
-              assignment.needsExplicitExposureReport else {
-            return
-        }
-
-        _ = try await reportExposureIfNeeded(assignment: assignment, appUserId: appUserId)
-    }
-
     /// Reports an explicit exposure once per `(appUserId, experimentId, variantId, assignedAt)`.
     ///
     /// Skips holdout enrollments and experiments not requiring explicit exposure reporting.
@@ -248,26 +226,6 @@ actor AppActorExperimentManager {
             lastCacheContext = nil
         }
         await etagManager.clearExperiments(appUserId: appUserId)
-    }
-
-    func clearCache() async {
-        await clearCache(appUserId: lastCacheContext?.appUserId)
-    }
-
-    /// Removes a specific experiment assignment from in-memory & disk batches across contexts.
-    func clearCache(experimentKey: String) async {
-        let contexts = Array(cachedBatchesByContext.keys)
-        for context in contexts {
-            guard var batch = cachedBatchesByContext[context],
-                  batch.assignments[experimentKey] != nil else {
-                continue
-            }
-            var updated = batch.assignments
-            updated.removeValue(forKey: experimentKey)
-            batch = CachedBatch(assignments: updated, cachedAt: batch.cachedAt)
-            cachedBatchesByContext[context] = batch
-            await persistBatchToDisk(batch, context: context, verified: false)
-        }
     }
 
     // MARK: - Single-Flight Batch Evaluation
@@ -383,10 +341,6 @@ actor AppActorExperimentManager {
             throw error
         }
         lastCacheContext = context
-    }
-
-    private func persistBatchToDisk(_ batch: CachedBatch, context: CacheContext, verified: Bool) async {
-        await etagManager.storeFresh(batch, for: resource(for: context), eTag: nil, verified: verified)
     }
 
     private func storeOfflineFallback(

@@ -856,12 +856,11 @@ final class AppActorPaymentContext {
     var remoteConfigs: AppActorRemoteConfigs?
     var cachedExperiments: [String: AppActorExperimentAssignment] = [:]
 
-    // nonisolated bridges — used by nonisolated accessors (appUserId, isAnonymous, getRemoteConfig, cachedExperiment, etc.)
+    // nonisolated bridges — used by nonisolated accessors (appUserId, isAnonymous, getRemoteConfig, etc.)
     // These stay synchronous for API ergonomics, but route through lock-backed storage.
     nonisolated private static let _lifecycleBox = AppActorLockedBox<AppActorPaymentLifecycle>(.idle)
     nonisolated private static let _storageBox = AppActorLockedBox<(any AppActorPaymentStorage)?>(nil)
     nonisolated private static let _bootstrapCompleteBox = AppActorLockedBox<Bool>(false)
-    nonisolated private static let _cachedExperimentsBox = AppActorLockedBox<[String: AppActorExperimentAssignment]>([:])
 
     nonisolated static let defaultAppStoreSync: @Sendable () async throws -> Void = {
         try await AppStore.sync()
@@ -889,10 +888,5 @@ final class AppActorPaymentContext {
     nonisolated static var _remoteConfigs: AppActorRemoteConfigs? {
         get { _remoteConfigsLock.withLock { _remoteConfigsBacking } }
         set { _remoteConfigsLock.withLock { _remoteConfigsBacking = newValue } }
-    }
-
-    nonisolated static var _cachedExperiments: [String: AppActorExperimentAssignment] {
-        get { _cachedExperimentsBox.get() }
-        set { _cachedExperimentsBox.set(newValue) }
     }
 }

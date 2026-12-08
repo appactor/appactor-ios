@@ -399,7 +399,7 @@ extension AppActor {
 
         guard !Task.isCancelled, isSessionCurrent(session) else { return }
         do {
-            try await refreshExperiments()
+            try await refreshExperimentsForBootstrap()
         } catch is CancellationError {
             return
         } catch {

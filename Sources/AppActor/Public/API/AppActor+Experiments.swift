@@ -4,7 +4,8 @@ import Foundation
 
 extension AppActor {
 
-    /// Resolves the user's standing in an experiment.
+    /// Resolves the user's standing in an experiment (5-minute cached batch, network evaluate on miss,
+    /// encrypted disk fallback offline).
     ///
     /// Never `nil`: when the user is not in the experiment the result reports
     /// `isEnrolled == false`, `variantKey == nil`, and every typed getter returns its default.
@@ -18,30 +19,9 @@ extension AppActor {
         )
     }
 
-    /// Synchronously returns the cached experiment standing without making any network call.
-    ///
-    /// Populated immediately after ``AppActor/configure(apiKey:appUserId:options:)`` from disk
-    /// cache and kept up to date by ``refreshExperiments()``, ``experiment(_:)``, and
-    /// background bootstrap. Triggers deduplicated explicit exposure reporting when applicable.
-    public nonisolated func cachedExperiment(_ experimentKey: String) -> AppActorExperiment {
-        guard AppActorPaymentContext._lifecycle == .configured else {
-            return AppActorExperiment(experimentKey: experimentKey, assignment: nil)
-        }
-        let assignment = AppActorPaymentContext._cachedExperiments[experimentKey]
-        let expectedAppUserId = AppActorPaymentContext._storage?.currentAppUserId
-        if let assignment, assignment.needsExplicitExposureReport {
-            Task { @MainActor in
-                await AppActor.shared.autoReportExposureIfNeeded(assignment, expectedAppUserId: expectedAppUserId)
-            }
-        }
-        return AppActorExperiment(experimentKey: experimentKey, assignment: assignment)
-    }
-
-    /// Forces a fresh batch evaluation of all experiments (`POST /v1/experiments/evaluate`).
-    ///
-    /// Updates cached experiments and re-applies any offering target override onto ``cachedOfferings``
-    /// without reporting exposures just for prefetching/refreshing.
-    public func refreshExperiments() async throws {
+    /// Evaluates all experiments (`POST /v1/experiments/evaluate`) during bootstrap and applies any
+    /// offering target override onto ``cachedOfferings`` without emitting premature exposures.
+    func refreshExperimentsForBootstrap() async throws {
         let assignments = try await guardedRead { appUserId in
             guard let manager = self.experimentManager, let appUserId else {
                 throw AppActorError.notConfigured
@@ -59,28 +39,10 @@ extension AppActor {
         await applyExperimentOverrideToCachedOfferings(using: assignments)
     }
 
-    /// Explicitly logs an exposure event (`POST /v1/experiments/exposures`) for `experimentKey`.
-    ///
-    /// Deduplicated per assignment (won't post twice for the same enrollment) and skips holdouts
-    /// or non-explicit experiments safely.
-    public func logExperimentExposure(_ experimentKey: String) async throws {
-        guard paymentLifecycle == .configured,
-              let manager = experimentManager,
-              let appUserId = paymentStorage?.currentAppUserId else {
-            throw AppActorError.notConfigured
-        }
-        try await manager.logExposure(
-            experimentKey: experimentKey,
-            appUserId: appUserId,
-            appVersion: AppActorAutoDeviceInfo.appVersion,
-            country: Self.experimentDeviceCountryCode
-        )
-    }
-
     /// Fetches the raw assignment for the given key from batch evaluation (cached for 5 minutes).
     ///
-    /// Prefer ``experiment(_:)`` or ``cachedExperiment(_:)``, which wrap this in a non-optional
-    /// ``AppActorExperiment`` with typed accessors.
+    /// Prefer ``experiment(_:)``, which wraps this in a non-optional ``AppActorExperiment``
+    /// with typed accessors.
     public func getExperimentAssignment(
         experimentKey: String
     ) async throws -> AppActorExperimentAssignment? {
@@ -183,12 +145,15 @@ extension AppActor {
     }
 
     func applyExperimentOverrideToCachedOfferings(using assignments: [String: AppActorExperimentAssignment]) async {
+        let session = sessionGeneration
+        let expectedAppUserId = paymentStorage?.currentAppUserId
         let unmodifiedBase: AppActorOfferings?
         if let cachedBase = await offeringsManager?.cached {
             unmodifiedBase = cachedBase
         } else {
             unmodifiedBase = paymentContext.baseOfferings ?? paymentOfferings
         }
+        guard isSessionCurrent(session), paymentStorage?.currentAppUserId == expectedAppUserId else { return }
         guard let base = unmodifiedBase else { return }
         if paymentContext.baseOfferings == nil {
             paymentContext.baseOfferings = base
@@ -217,8 +182,10 @@ extension AppActor {
         expectedAppUserId: String?
     ) {
         guard assignment.needsExplicitExposureReport else { return }
+        let session = sessionGeneration
         Task { @MainActor [weak self] in
-            await self?.autoReportExposureIfNeeded(assignment, expectedAppUserId: expectedAppUserId)
+            guard let self, self.isSessionCurrent(session) else { return }
+            await self.autoReportExposureIfNeeded(assignment, expectedAppUserId: expectedAppUserId)
         }
     }
 
@@ -237,18 +204,6 @@ extension AppActor {
 
     var paymentCachedExperiments: [String: AppActorExperimentAssignment] {
         get { paymentContext.cachedExperiments }
-        set {
-            paymentContext.cachedExperiments = newValue
-            AppActorPaymentContext._cachedExperiments = newValue
-        }
-    }
-
-    /// Clears experiment caches on login/logout/reset to prevent cross-user leaks.
-    func clearExperimentCaches() async {
-        self.paymentCachedExperiments = [:]
-        if let manager = experimentManager,
-           let currentUserId = paymentStorage?.currentAppUserId {
-            await manager.clearCache(appUserId: currentUserId)
-        }
+        set { paymentContext.cachedExperiments = newValue }
     }
 }

@@ -213,9 +213,9 @@ final class Block3DXAndExperimentsTests: XCTestCase {
         XCTAssertNotNil(appactor.configurationError?.errorDescription)
     }
 
-    // MARK: - Item 12: Batch Evaluate, Sync Cache, Explicit Exposures & Offering Override
+    // MARK: - Item 12: Batch Evaluate, 5m TTL Cache, Deduped Exposures, Holdouts & Offering Override
 
-    func testBatchEvaluateAndCachedExperimentAndDedupedExplicitExposure() async throws {
+    func testExperimentCacheHitMissAndDedupedExplicitExposure() async throws {
         storage.setAppUserId("user_exp_1")
         mockClient.evaluateExperimentsHandler = { _, _, _ in
             .success(
@@ -247,39 +247,32 @@ final class Block3DXAndExperimentsTests: XCTestCase {
             )
         }
 
-        // Before refresh, sync cachedExperiment is un-enrolled
-        XCTAssertFalse(appactor.cachedExperiment("onboarding_v2").isEnrolled)
-
-        // refreshExperiments evaluates once and does NOT emit exposures automatically
-        try await appactor.refreshExperiments()
+        // First read (cache miss): evaluates batch once and emits automatic explicit exposure
+        let firstExp = try await appactor.experiment("onboarding_v2")
         XCTAssertEqual(mockClient.evaluateExperimentsCalls.count, 1)
-        try await Task.sleep(nanoseconds: 30_000_000)
-        XCTAssertEqual(mockClient.postExperimentExposureCalls.count, 0, "refreshExperiments() must not fire exposures by itself")
+        XCTAssertTrue(firstExp.isEnrolled)
+        XCTAssertEqual(firstExp.variantKey, "variant_b")
+        XCTAssertEqual(firstExp["headline"]?.stringValue, "Try Pro")
 
-        // Synchronous getter reflects cached enrollment without additional evaluate calls
-        let syncExp = appactor.cachedExperiment("onboarding_v2")
-        XCTAssertTrue(syncExp.isEnrolled)
-        XCTAssertEqual(syncExp.variantKey, "variant_b")
-        XCTAssertEqual(syncExp["headline"]?.stringValue, "Try Pro")
-
-        // Wait for async exposure triggered by cachedExperiment read
         try await Task.sleep(nanoseconds: 50_000_000)
         XCTAssertEqual(mockClient.postExperimentExposureCalls.count, 1)
         XCTAssertEqual(mockClient.postExperimentExposureCalls.first?.appUserId, "user_exp_1")
         XCTAssertEqual(mockClient.postExperimentExposureCalls.first?.request.experimentId, "11111111-1111-1111-1111-111111111111")
         XCTAssertEqual(mockClient.postExperimentExposureCalls.first?.request.variantId, "22222222-2222-2222-2222-222222222222")
 
-        // Subsequent experiment() & manual logExperimentExposure() must dedup!
-        _ = try await appactor.experiment("onboarding_v2")
-        try await appactor.logExperimentExposure("onboarding_v2")
+        // Subsequent experiment() & getExperimentAssignment() hits 5m batch cache and deduplicates exposure
+        let cachedExp = try await appactor.experiment("onboarding_v2")
+        let rawAssignment = try await appactor.getExperimentAssignment(experimentKey: "onboarding_v2")
+        XCTAssertEqual(cachedExp.variantKey, "variant_b")
+        XCTAssertEqual(rawAssignment?.variantKey, "variant_b")
         try await Task.sleep(nanoseconds: 30_000_000)
-        XCTAssertEqual(mockClient.postExperimentExposureCalls.count, 1, "Duplicate reads/logs for same assignment must be deduplicated")
+        XCTAssertEqual(mockClient.evaluateExperimentsCalls.count, 1, "Subsequent reads within 5m TTL reuse batch cache")
+        XCTAssertEqual(mockClient.postExperimentExposureCalls.count, 1, "Duplicate reads for same assignment must be deduplicated")
 
-        // Holdout never emits exposures (neither on read nor explicit logExperimentExposure)
-        let holdout = appactor.cachedExperiment("holdout_test")
+        // Holdout never emits exposures on read
+        let holdout = try await appactor.experiment("holdout_test")
         XCTAssertTrue(holdout.isEnrolled)
         XCTAssertTrue(holdout.isHoldout)
-        try await appactor.logExperimentExposure("holdout_test")
         try await Task.sleep(nanoseconds: 30_000_000)
         XCTAssertEqual(mockClient.postExperimentExposureCalls.count, 1, "Holdouts must never report exposures")
 
@@ -287,7 +280,87 @@ final class Block3DXAndExperimentsTests: XCTestCase {
         let missing = try await appactor.experiment("not_enrolled")
         XCTAssertFalse(missing.isEnrolled)
         XCTAssertNil(missing.variantKey)
-        XCTAssertEqual(mockClient.evaluateExperimentsCalls.count, 1, "Subsequent reads within 5m TTL reuse batch cache")
+        XCTAssertTrue(missing.boolValue(default: true))
+        XCTAssertEqual(mockClient.evaluateExperimentsCalls.count, 1, "Non-enrolled reads within 5m TTL reuse batch cache")
+    }
+
+    func testExperimentFiveMinuteTTLCacheHitVsMissAndOfflineDiskFallback() async throws {
+        final class ClockBox: @unchecked Sendable {
+            var now = Date(timeIntervalSince1970: 1_750_000_000)
+        }
+        let clockBox = ClockBox()
+        appactor.experimentManager = AppActorExperimentManager(
+            client: mockClient,
+            etagManager: etagManager,
+            storage: storage,
+            dateProvider: { clockBox.now }
+        )
+        storage.setAppUserId("user_ttl_exp")
+
+        mockClient.evaluateExperimentsHandler = { _, _, _ in
+            .success(
+                AppActorExperimentsEvaluateResponseDTO(assignments: [
+                    "exp_ttl": AppActorExperimentEvaluationEntryDTO(
+                        inExperiment: true,
+                        reason: nil,
+                        experiment: .init(id: "exp_1", key: "exp_ttl", exposureMode: "explicit", shouldReportExposure: true),
+                        variant: .init(id: "var_a", key: "variant_a", valueType: "string", payload: .string("a")),
+                        assignedAt: "2026-12-01T00:00:00.000Z"
+                    )
+                ]),
+                requestId: "req_ttl_1",
+                signatureVerified: true
+            )
+        }
+
+        // Initial miss evaluates network and reports exposure
+        let first = try await appactor.experiment("exp_ttl")
+        XCTAssertEqual(first.variantKey, "variant_a")
+        XCTAssertEqual(mockClient.evaluateExperimentsCalls.count, 1)
+        try await Task.sleep(nanoseconds: 40_000_000)
+        XCTAssertEqual(mockClient.postExperimentExposureCalls.count, 1)
+
+        // Within 5m TTL -> cache hit, no network evaluate, no duplicate exposure
+        clockBox.now = clockBox.now.addingTimeInterval(4 * 60)
+        let cached = try await appactor.experiment("exp_ttl")
+        XCTAssertEqual(cached.variantKey, "variant_a")
+        XCTAssertEqual(mockClient.evaluateExperimentsCalls.count, 1)
+        try await Task.sleep(nanoseconds: 30_000_000)
+        XCTAssertEqual(mockClient.postExperimentExposureCalls.count, 1)
+
+        // Past 5m TTL -> cache miss re-evaluates fresh variant
+        clockBox.now = clockBox.now.addingTimeInterval(2 * 60)
+        mockClient.evaluateExperimentsHandler = { _, _, _ in
+            .success(
+                AppActorExperimentsEvaluateResponseDTO(assignments: [
+                    "exp_ttl": AppActorExperimentEvaluationEntryDTO(
+                        inExperiment: true,
+                        reason: nil,
+                        experiment: .init(id: "exp_1", key: "exp_ttl", exposureMode: "explicit", shouldReportExposure: true),
+                        variant: .init(id: "var_b", key: "variant_b", valueType: "string", payload: .string("b")),
+                        assignedAt: "2026-12-01T00:06:00.000Z"
+                    )
+                ]),
+                requestId: "req_ttl_2",
+                signatureVerified: true
+            )
+        }
+        let refreshed = try await appactor.experiment("exp_ttl")
+        XCTAssertEqual(refreshed.variantKey, "variant_b")
+        XCTAssertEqual(mockClient.evaluateExperimentsCalls.count, 2)
+        try await Task.sleep(nanoseconds: 40_000_000)
+        XCTAssertEqual(mockClient.postExperimentExposureCalls.count, 2, "New enrollment variant reports its exposure once")
+
+        // Past 5m TTL while offline -> encrypted disk fallback preserves latest cached assignment
+        clockBox.now = clockBox.now.addingTimeInterval(6 * 60)
+        mockClient.evaluateExperimentsHandler = { _, _, _ in
+            throw AppActorError.networkError(URLError(.notConnectedToInternet))
+        }
+        let offlineFallback = try await appactor.experiment("exp_ttl")
+        XCTAssertEqual(offlineFallback.variantKey, "variant_b")
+        XCTAssertEqual(mockClient.evaluateExperimentsCalls.count, 3)
+        try await Task.sleep(nanoseconds: 30_000_000)
+        XCTAssertEqual(mockClient.postExperimentExposureCalls.count, 2, "Offline disk fallback keeps exposure deduplicated")
     }
 
     func testOfferingsAppliesExperimentOfferingOverrideAndPreservesDefaultForHoldout() async throws {
@@ -331,7 +404,7 @@ final class Block3DXAndExperimentsTests: XCTestCase {
         appactor.paymentContext.baseOfferings = prebuiltOfferings
         appactor.paymentOfferings = prebuiltOfferings
 
-        try await appactor.refreshExperiments()
+        try await appactor.refreshExperimentsForBootstrap()
         try await Task.sleep(nanoseconds: 40_000_000)
 
         XCTAssertEqual(appactor.cachedOfferings?.current?.id, "uuid_off_exp")
@@ -339,7 +412,7 @@ final class Block3DXAndExperimentsTests: XCTestCase {
         XCTAssertEqual(appactor.cachedOfferings?.all.count, 2)
         XCTAssertEqual(appactor.cachedOfferings?.all["default"]?.isCurrent, false)
         XCTAssertEqual(appactor.cachedOfferings?.all["variant_paywall"]?.isCurrent, true)
-        XCTAssertEqual(mockClient.postExperimentExposureCalls.count, 0, "refreshExperiments() must NOT emit exposures on background/bootstrap prefetch")
+        XCTAssertEqual(mockClient.postExperimentExposureCalls.count, 0, "refreshExperimentsForBootstrap() must NOT emit exposures on background/bootstrap prefetch")
 
         // Explicit user-facing offerings() call applies override AND logs exposure once
         let presented = try await appactor.offerings()
@@ -370,8 +443,8 @@ final class Block3DXAndExperimentsTests: XCTestCase {
                 signatureVerified: true
             )
         }
-        // Notice: do NOT reset paymentOfferings manually — refreshExperiments() must revert back to unmodified default base!
-        try await appactor.refreshExperiments()
+        // Notice: do NOT reset paymentOfferings manually — refreshExperimentsForBootstrap() must revert back to unmodified default base!
+        try await appactor.refreshExperimentsForBootstrap()
         try await Task.sleep(nanoseconds: 40_000_000)
 
         XCTAssertEqual(appactor.cachedOfferings?.current?.id, "uuid_off_default", "Holdout must revert back to unmodified default current offering")
@@ -497,7 +570,7 @@ final class Block3DXAndExperimentsTests: XCTestCase {
         XCTAssertFalse(AppActorSubscriptionStatus.onHold.isEntitled)
     }
 
-    func testConfigureWarmsDiskCachedExperimentsForImmediateSynchronousAccess() async throws {
+    func testConfigureWarmsDiskCachedExperimentsForImmediateAccess() async throws {
         await appactor.reset()
 
         let seededBatch = AppActorExperimentManager.CachedBatch(
@@ -534,20 +607,23 @@ final class Block3DXAndExperimentsTests: XCTestCase {
             baseURL: URL(string: "https://api.test.appactor.com")!,
             appUserId: "warm_user_1"
         )
-        // Stall background network so configureAndStart tests pure synchronous disk warm!
+        // Stall background network so configureAndStart + experiment() tests pure disk warm!
         seedClient.evaluateExperimentsHandler = { _, _, _ in
             try await Task.sleep(nanoseconds: 10_000_000_000)
             return .success(AppActorExperimentsEvaluateResponseDTO(assignments: [:]), requestId: nil, signatureVerified: true)
         }
         await appactor.configureAndStart(config, testClient: seedClient)
 
-        let cached = appactor.cachedExperiment("warm_exp")
-        XCTAssertTrue(cached.isEnrolled)
-        XCTAssertEqual(cached.variantKey, "treatment")
-        XCTAssertTrue(cached.boolValue(default: false))
+        let start = Date()
+        let warmed = try await appactor.experiment("warm_exp")
+        let elapsed = Date().timeIntervalSince(start)
+        XCTAssertLessThan(elapsed, 1.0, "experiment() must return immediately from launch-warmed disk cache without blocking on stalled network")
+        XCTAssertTrue(warmed.isEnrolled)
+        XCTAssertEqual(warmed.variantKey, "treatment")
+        XCTAssertTrue(warmed.boolValue(default: false))
     }
 
-    func testLoginAndLogoutClearSynchronousCachedExperiments() async throws {
+    func testLoginAndLogoutIsolateExperimentCaches() async throws {
         storage.setAppUserId("user_before_switch")
         mockClient.evaluateExperimentsHandler = { _, _, _ in
             .success(
@@ -564,11 +640,13 @@ final class Block3DXAndExperimentsTests: XCTestCase {
                 signatureVerified: false
             )
         }
-        try await appactor.refreshExperiments()
-        XCTAssertTrue(appactor.cachedExperiment("feature_flag").isEnrolled)
+        let initialExp = try await appactor.experiment("feature_flag")
+        XCTAssertTrue(initialExp.isEnrolled)
+        XCTAssertEqual(initialExp.variantKey, "on")
+        XCTAssertEqual(mockClient.evaluateExperimentsCalls.count, 1)
 
         _ = try await appactor.logOut()
-        XCTAssertFalse(appactor.cachedExperiment("feature_flag").isEnrolled, "logOut() must clear synchronous cached experiments")
+        XCTAssertTrue(appactor.paymentCachedExperiments.isEmpty, "logOut() must clear in-memory cached experiments")
 
         mockClient.evaluateExperimentsHandler = { _, _, _ in
             .success(
@@ -585,10 +663,32 @@ final class Block3DXAndExperimentsTests: XCTestCase {
                 signatureVerified: false
             )
         }
-        try await appactor.refreshExperiments()
-        XCTAssertEqual(appactor.cachedExperiment("feature_flag").variantKey, "control")
+        let loggedOutExp = try await appactor.experiment("feature_flag")
+        XCTAssertEqual(loggedOutExp.variantKey, "control")
+        XCTAssertEqual(mockClient.evaluateExperimentsCalls.count, 2, "experiment() after logOut() must evaluate for the new anonymous user instead of reusing old cache")
+        XCTAssertNotEqual(mockClient.evaluateExperimentsCalls.last?.appUserId, "user_before_switch")
 
+        mockClient.evaluateExperimentsHandler = { _, _, _ in
+            .success(
+                AppActorExperimentsEvaluateResponseDTO(assignments: [
+                    "feature_flag": AppActorExperimentEvaluationEntryDTO(
+                        inExperiment: true,
+                        reason: nil,
+                        experiment: .init(id: "exp_flag", key: "feature_flag"),
+                        variant: .init(id: "var_flag_3", key: "treatment_b", valueType: "boolean", payload: .bool(true)),
+                        assignedAt: "2026-12-01T00:00:00.000Z"
+                    )
+                ]),
+                requestId: "req_switch_3",
+                signatureVerified: false
+            )
+        }
         _ = try await appactor.logIn(newAppUserId: "user_after_switch")
-        XCTAssertFalse(appactor.cachedExperiment("feature_flag").isEnrolled, "logIn() must clear synchronous cached experiments")
+        XCTAssertTrue(appactor.paymentCachedExperiments.isEmpty, "logIn() must clear in-memory cached experiments")
+
+        let loggedInExp = try await appactor.experiment("feature_flag")
+        XCTAssertEqual(loggedInExp.variantKey, "treatment_b")
+        XCTAssertEqual(mockClient.evaluateExperimentsCalls.count, 3, "experiment() after logIn() must evaluate for the new logged-in user")
+        XCTAssertEqual(mockClient.evaluateExperimentsCalls.last?.appUserId, "user_after_switch")
     }
 }

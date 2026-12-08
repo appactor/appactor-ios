@@ -63,15 +63,10 @@ offerings["onboarding"]                   // by offeringKey
 offerings.all["onboarding"]               // keyed by offeringKey (matches subscript)
 let onboarding = try await AppActor.shared.offering("onboarding")   // fetch + lookup in one call
 
-// Experiments — batch evaluated via POST /v1/experiments/evaluate, never optional
-try await AppActor.shared.refreshExperiments()
-let cachedPaywall = AppActor.shared.cachedExperiment("paywall_test")
+// Experiments — 5-minute cached batch evaluated via POST /v1/experiments/evaluate, never optional
 let paywall = try await AppActor.shared.experiment("paywall_test")
 if paywall.isVariant("annual_first") { showAnnualFirst() }
 paywall.variantKey                        // "control", "annual_first", … or nil when not enrolled
-
-// Optional manual explicit exposure reporting (deduplicated; auto-reported on read when configured)
-try await AppActor.shared.logExperimentExposure("paywall_test")
 
 let showOnboarding = try await AppActor.shared.experiment("has_onboard").boolValue(default: true)
 let title = try await AppActor.shared.experiment("onboarding_flow")["title"]?.stringValue ?? "Welcome"

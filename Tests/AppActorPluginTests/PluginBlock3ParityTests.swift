@@ -89,7 +89,7 @@ final class PluginBlock3ParityTests: XCTestCase {
         XCTAssertEqual(promos.first?["id"] as? String, "promo_1")
     }
 
-    func testPluginRoutesExperimentEvaluateCacheRefreshAndExposure() async throws {
+    func testPluginRoutesGetExperimentAssignmentAndOnlyRegistersSingleMethod() async throws {
         let client = MockPluginExperimentClient()
         let storage = MockPluginStorage()
         AppActor.shared.configureForTesting(
@@ -98,27 +98,17 @@ final class PluginBlock3ParityTests: XCTestCase {
             storage: storage
         )
 
-        // Pre-refresh cached experiment is null
-        let beforeJSON = await AppActorPlugin.shared.execute(
-            method: "get_cached_experiment_assignment",
+        // Only get_experiment_assignment is registered among experiment bridge methods
+        let experimentMethods = AppActorPlugin.shared.registeredMethods.filter { $0.contains("experiment") }
+        XCTAssertEqual(experimentMethods, ["get_experiment_assignment"])
+
+        // First call evaluates batch, returns enriched assignment (target & exposure flags), and emits explicit exposure once
+        let firstJSON = await AppActorPlugin.shared.execute(
+            method: "get_experiment_assignment",
             withJson: #"{"experiment_key":"paywall_v2"}"#
         )
-        let beforeDict = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(beforeJSON.utf8)) as? [String: Any])
-        XCTAssertTrue(beforeDict["success"] is NSNull)
-
-        // refresh_experiments evaluates batch cleanly without emitting exposure
-        let refreshJSON = await AppActorPlugin.shared.execute(method: "refresh_experiments", withJson: "{}")
-        let refreshDict = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(refreshJSON.utf8)) as? [String: Any])
-        XCTAssertEqual(refreshDict["success"] as? Bool, true)
-        XCTAssertEqual(client.exposureCalls.count, 0)
-
-        // get_cached_experiment_assignment returns enriched assignment (with target & exposure flags) and fires deduped exposure
-        let cachedJSON = await AppActorPlugin.shared.execute(
-            method: "get_cached_experiment_assignment",
-            withJson: #"{"experiment_key":"paywall_v2"}"#
-        )
-        let cachedDict = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(cachedJSON.utf8)) as? [String: Any])
-        let payload = try XCTUnwrap(cachedDict["success"] as? [String: Any])
+        let firstDict = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(firstJSON.utf8)) as? [String: Any])
+        let payload = try XCTUnwrap(firstDict["success"] as? [String: Any])
         XCTAssertEqual(payload["variant_key"] as? String, "annual_hero")
         XCTAssertEqual(payload["is_holdout"] as? Bool, false)
         XCTAssertEqual(payload["exposure_mode"] as? String, "explicit")
@@ -126,17 +116,43 @@ final class PluginBlock3ParityTests: XCTestCase {
         let target = try XCTUnwrap(payload["target"] as? [String: Any])
         XCTAssertEqual(target["type"] as? String, "offering")
         XCTAssertEqual(target["offering_id"] as? String, "off_variant_id")
-
-        // log_experiment_exposure routes cleanly and respects dedup
-        let logJSON = await AppActorPlugin.shared.execute(
-            method: "log_experiment_exposure",
-            withJson: #"{"experiment_key":"paywall_v2"}"#
-        )
-        let logDict = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(logJSON.utf8)) as? [String: Any])
-        XCTAssertEqual(logDict["success"] as? Bool, true)
+        XCTAssertEqual(client.evaluateCallsCount, 1)
 
         try await Task.sleep(nanoseconds: 30_000_000)
         XCTAssertEqual(client.exposureCalls.count, 1)
+
+        // Subsequent call hits 5m batch cache and deduplicates explicit exposure
+        let secondJSON = await AppActorPlugin.shared.execute(
+            method: "get_experiment_assignment",
+            withJson: #"{"experiment_key":"paywall_v2"}"#
+        )
+        let secondDict = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(secondJSON.utf8)) as? [String: Any])
+        XCTAssertEqual((secondDict["success"] as? [String: Any])?["variant_key"] as? String, "annual_hero")
+        try await Task.sleep(nanoseconds: 30_000_000)
+        XCTAssertEqual(client.evaluateCallsCount, 1)
+        XCTAssertEqual(client.exposureCalls.count, 1)
+
+        // Holdout assignment returns holdout metadata without emitting exposure
+        let holdoutJSON = await AppActorPlugin.shared.execute(
+            method: "get_experiment_assignment",
+            withJson: #"{"experiment_key":"holdout_exp"}"#
+        )
+        let holdoutDict = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(holdoutJSON.utf8)) as? [String: Any])
+        let holdoutPayload = try XCTUnwrap(holdoutDict["success"] as? [String: Any])
+        XCTAssertEqual(holdoutPayload["variant_key"] as? String, "holdout")
+        XCTAssertEqual(holdoutPayload["is_holdout"] as? Bool, true)
+        try await Task.sleep(nanoseconds: 30_000_000)
+        XCTAssertEqual(client.evaluateCallsCount, 1)
+        XCTAssertEqual(client.exposureCalls.count, 1)
+
+        // Non-enrolled key returns null without extra network call
+        let missingJSON = await AppActorPlugin.shared.execute(
+            method: "get_experiment_assignment",
+            withJson: #"{"experiment_key":"not_enrolled"}"#
+        )
+        let missingDict = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(missingJSON.utf8)) as? [String: Any])
+        XCTAssertTrue(missingDict["success"] is NSNull)
+        XCTAssertEqual(client.evaluateCallsCount, 1)
     }
 
     func testPluginCustomerInfoSerializesPausedAndOnHoldStatuses() throws {
@@ -188,7 +204,9 @@ private final class MockPluginStorage: AppActorPaymentStorage, @unchecked Sendab
 
 private final class MockPluginExperimentClient: AppActorPaymentClientProtocol, @unchecked Sendable {
     private let lock = NSLock()
+    private var _evaluateCallsCount = 0
     private var _exposureCalls: [(String, AppActorExperimentExposureRequestDTO)] = []
+    var evaluateCallsCount: Int { lock.withLock { _evaluateCallsCount } }
     var exposureCalls: [(String, AppActorExperimentExposureRequestDTO)] { lock.withLock { _exposureCalls } }
 
     func login(_ request: AppActorLoginRequest) async throws -> AppActorLoginResult { fatalError("unused") }
@@ -206,7 +224,8 @@ private final class MockPluginExperimentClient: AppActorPaymentClientProtocol, @
     func postASAPurchaseEvent(_ request: AppActorASAPurchaseEventRequest) async throws -> AppActorASAPurchaseEventResponseDTO { fatalError("unused") }
 
     func evaluateExperiments(appUserId: String, appVersion: String?, country: String?) async throws -> AppActorExperimentsEvaluateFetchResult {
-        .success(
+        lock.withLock { _evaluateCallsCount += 1 }
+        return .success(
             AppActorExperimentsEvaluateResponseDTO(assignments: [
                 "paywall_v2": AppActorExperimentEvaluationEntryDTO(
                     inExperiment: true,
@@ -219,6 +238,20 @@ private final class MockPluginExperimentClient: AppActorPaymentClientProtocol, @
                         payload: .string("annual"),
                         target: .init(type: "offering", offeringId: "off_variant_id"),
                         isHoldout: false
+                    ),
+                    assignedAt: "2026-12-01T00:00:00.000Z"
+                ),
+                "holdout_exp": AppActorExperimentEvaluationEntryDTO(
+                    inExperiment: true,
+                    reason: nil,
+                    experiment: .init(id: "exp_holdout", key: "holdout_exp", exposureMode: "explicit", shouldReportExposure: false),
+                    variant: .init(
+                        id: "var_holdout",
+                        key: "holdout",
+                        valueType: "boolean",
+                        payload: .bool(false),
+                        target: nil,
+                        isHoldout: true
                     ),
                     assignedAt: "2026-12-01T00:00:00.000Z"
                 )
