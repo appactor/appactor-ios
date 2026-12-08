@@ -540,10 +540,13 @@ actor AppActorPaymentProcessor {
                 Log.receipts.warn("[key=\(item.key)] Deferred client error treated as retryable: \(error.localizedDescription)")
                 scheduleRetry(item: item, backoff: delay, errorDescription: error.localizedDescription, errorCode: appError.code)
             } else if let appError = error as? AppActorError, appError.isPermanentClientError {
-                // Only verified non-408, non-429 4xx client errors dead-letter permanently.
+                // Only verified payload rejections (400, non-merge 409, 413, 422) dead-letter permanently.
+                // Consumable purchases NEVER call finishTransaction or markPosted on HTTP 4xx failures so
+                // paid consumable tokens are never destroyed without explicit backend fulfillment.
                 var updated = item
                 updated.attemptCount += 1
                 updated.claimedAt = nil
+                let isConsumable = item.isConsumable == true
                 let rejectionErrorCode = appError.code ?? "HTTP_\(appError.httpStatus ?? 0)"
                 let rejectionResult = AppActorReceiptPostResult.permanentlyRejected(
                     errorCode: rejectionErrorCode,
@@ -551,13 +554,17 @@ actor AppActorPaymentProcessor {
                     requestId: appError.requestId
                 )
                 rememberCompletedResult(key: item.key, result: rejectionResult)
-                store.markPosted(key: item.ledgerKey)
+                if !isConsumable {
+                    store.markPosted(key: item.ledgerKey)
+                }
                 updated.phase = .deadLettered
                 updated.lastError = "permanent_client_error: \(error.localizedDescription)"
                 store.update(updated)
-                await finishTransaction(updated)
+                if !isConsumable {
+                    await finishTransaction(updated)
+                }
 
-                Log.receipts.warn("[key=\(item.key)] Permanent client error (HTTP \(appError.httpStatus ?? 0)) — dead-lettered")
+                Log.receipts.warn("[key=\(item.key)] Permanent client error (HTTP \(appError.httpStatus ?? 0)) — dead-lettered (consumable=\(isConsumable))")
                 emitEvent(.permanentlyRejected(
                     transactionId: item.transactionId,
                     errorCode: rejectionErrorCode
@@ -588,7 +595,7 @@ actor AppActorPaymentProcessor {
                     ? Self.backoffDelay(attempt: item.attemptCount + 1)
                     : Self.unverifiedResponseBackoffDelay(attempt: item.attemptCount + 1)
                 Log.receipts.warn("[key=\(item.key)] Receipt POST failed (queued for retry): \(error.localizedDescription)")
-                scheduleRetry(item: item, backoff: delay, errorDescription: error.localizedDescription, errorCode: nil)
+                scheduleRetry(item: item, backoff: delay, errorDescription: error.localizedDescription, errorCode: (error as? AppActorError)?.code)
             }
         }
 

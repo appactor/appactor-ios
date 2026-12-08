@@ -90,9 +90,11 @@ public final class AppActor: ObservableObject {
     }
 
     /// Centralized payment-mode state. Replaces scattered static enums.
-    private(set) var paymentContext = AppActorPaymentContext()
+    private(set) var paymentContext: AppActorPaymentContext
 
-    private nonisolated init() {}
+    private nonisolated init() {
+        self.paymentContext = AppActorPaymentContext()
+    }
 
     // MARK: - Purchase
 
@@ -228,6 +230,13 @@ public final class AppActor: ObservableObject {
                 case .revoked: return nil
                 }
             }
+
+            var revokedEntry: AppActorSilentSyncTransaction? {
+                switch self {
+                case .live: return nil
+                case .revoked(let tx): return tx
+                }
+            }
         }
 
         var seenTransactionIds = Set<String>()
@@ -331,7 +340,7 @@ public final class AppActor: ObservableObject {
             }
             await processor.markPostedAndReconcile(keys: keysToMark)
 
-            // Step 6: Route overflow through single-receipt pipeline
+            // Step 6: Route overflow through single-receipt pipeline (and chunked bulk restore for revocations)
             let liveOverflow = overflow.compactMap(\.liveEntry)
             if !liveOverflow.isEmpty {
                 for entry in liveOverflow {
@@ -345,6 +354,44 @@ public final class AppActor: ObservableObject {
                 await processor.drainAll()
             }
 
+            let revokedOverflow = overflow.compactMap(\.revokedEntry)
+            if !revokedOverflow.isEmpty {
+                var offset = 0
+                while offset < revokedOverflow.count {
+                    let end = min(offset + Self.restoreBulkTransactionLimit, revokedOverflow.count)
+                    let chunk = Array(revokedOverflow[offset..<end])
+                    let chunkRequest = AppActorRestoreRequest(
+                        appUserId: appUserId,
+                        sourceIntent: "restore",
+                        transactions: chunk.map {
+                            AppActorRestoreTransactionItem(
+                                transactionId: $0.transactionId,
+                                jwsRepresentation: $0.jwsRepresentation
+                            )
+                        },
+                        signedAppTransactionInfo: restoreAppTransaction?.jwsRepresentation,
+                        clientPurchaseAttemptStartedAt: restoreContext.clientPurchaseAttemptStartedAtString,
+                        clientObservedAt: restoreContext.clientObservedAtString,
+                        clientDeliverySource: restoreContext.clientDeliverySource.rawValue,
+                        clientPurchaseAttemptId: restoreContext.clientPurchaseAttemptId,
+                        sdkOriginated: restoreContext.sdkOriginated,
+                        sdkVersion: restoreContext.sdkVersion
+                    )
+                    let chunkResult = try await client.postRestore(chunkRequest)
+                    let chunkKeys = chunk
+                        .filter { chunkResult.recordedTransactionIds.contains($0.transactionId) }
+                        .map {
+                            AppActorPaymentQueueItem.makeLedgerKey(
+                                appUserId: appUserId,
+                                transactionId: $0.transactionId,
+                                isRevoked: true
+                            )
+                        }
+                    await processor.markPostedAndReconcile(keys: chunkKeys)
+                    offset = end
+                }
+            }
+
             // Step 7: Seed customer cache for ETag reuse
             let restoreVerification = AppActorVerificationResult.from(signatureVerified: result.signatureVerified)
             await customerManager.seedCache(
@@ -354,12 +401,11 @@ public final class AppActor: ObservableObject {
                 verified: result.signatureVerified
             )
 
-            // Step 8: If overflow receipts were replayed through the single-receipt
-            // pipeline, force a final authoritative snapshot before returning.
+            // Step 8: If overflow receipts were replayed, force a final authoritative snapshot before returning.
             let finalInfo = try await resolveRestoreCustomerInfo(
                 from: result,
                 appUserId: appUserId,
-                hasOverflow: !liveOverflow.isEmpty,
+                hasOverflow: !liveOverflow.isEmpty || !revokedOverflow.isEmpty,
                 customerManager: customerManager
             )
             await setCustomerInfoIfIdentityMatches(finalInfo, expectedAppUserId: appUserId)
@@ -450,6 +496,7 @@ public final class AppActor: ObservableObject {
         async let silentAppTransaction = silentSyncFetcher.appTransaction()
         let unledgeredRevoked = await unledgeredRevokedTransactions(
             appUserId: appUserId,
+            expectedAppAccountToken: storage.appAccountToken,
             fetcher: silentSyncFetcher,
             processor: paymentProcessor
         )
@@ -677,10 +724,16 @@ public final class AppActor: ObservableObject {
 
     private func unledgeredRevokedTransactions(
         appUserId: String,
+        expectedAppAccountToken: UUID? = nil,
         fetcher: any AppActorStoreKitSilentSyncFetcherProtocol,
         processor: AppActorPaymentProcessor?
     ) async -> [AppActorSilentSyncTransaction] {
-        let candidates = await fetcher.revokedTransactions()
+        let candidates: [AppActorSilentSyncTransaction]
+        if let expectedAppAccountToken {
+            candidates = await fetcher.revokedTransactions(expectedAppAccountToken: expectedAppAccountToken)
+        } else {
+            candidates = await fetcher.revokedTransactions()
+        }
         guard !candidates.isEmpty else { return [] }
         guard let processor else { return candidates }
         var filtered: [AppActorSilentSyncTransaction] = []
@@ -727,6 +780,7 @@ private final class AppActorLockedBox<Value>: @unchecked Sendable {
 /// explicit and test isolation straightforward.
 @MainActor
 final class AppActorPaymentContext {
+    nonisolated init() {}
     var lifecycle: AppActorPaymentLifecycle = .idle
     /// Advances each time the lifecycle becomes `.configured` (see `sessionGeneration`).
     var sessionGeneration: UInt64 = 0
@@ -798,6 +852,7 @@ final class AppActorPaymentContext {
     }
 
     var offerings: AppActorOfferings?
+    var baseOfferings: AppActorOfferings?
     var remoteConfigs: AppActorRemoteConfigs?
     var cachedExperiments: [String: AppActorExperimentAssignment] = [:]
 
@@ -808,7 +863,7 @@ final class AppActorPaymentContext {
     nonisolated private static let _bootstrapCompleteBox = AppActorLockedBox<Bool>(false)
     nonisolated private static let _cachedExperimentsBox = AppActorLockedBox<[String: AppActorExperimentAssignment]>([:])
 
-    static let defaultAppStoreSync: @Sendable () async throws -> Void = {
+    nonisolated static let defaultAppStoreSync: @Sendable () async throws -> Void = {
         try await AppStore.sync()
     }
 

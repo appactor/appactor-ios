@@ -54,9 +54,8 @@ extension AppActor {
             return (batch, await manager.lastRequestId)
         } publish: { batch in
             self.paymentCachedExperiments = batch
-            self.applyExperimentOverrideToCachedOfferings(using: batch)
         }
-        _ = assignments
+        await applyExperimentOverrideToCachedOfferings(using: assignments)
     }
 
     /// Explicitly logs an exposure event (`POST /v1/experiments/exposures`) for `experimentKey`.
@@ -119,13 +118,23 @@ extension AppActor {
         }
     }
 
-    /// Resolves assignments for ``offerings()`` override: uses memory/disk cache if present,
-    /// otherwise performs a best-effort batch evaluation.
+    /// Resolves assignments for ``offerings()`` override while honoring the 5-minute experiment TTL
+    /// and falling back safely to cached/disk assignments if evaluation fails transiently.
     func resolveAssignmentsForOfferingOverride() async -> [String: AppActorExperimentAssignment] {
         guard paymentLifecycle == .configured,
               let manager = experimentManager,
               let appUserId = paymentStorage?.currentAppUserId else {
             return [:]
+        }
+        if let evaluated = try? await manager.evaluateAll(
+            appUserId: appUserId,
+            appVersion: AppActorAutoDeviceInfo.appVersion,
+            country: Self.experimentDeviceCountryCode
+        ) {
+            if paymentStorage?.currentAppUserId == appUserId {
+                self.paymentCachedExperiments = evaluated
+            }
+            return evaluated
         }
         if let cached = await manager.loadCachedBatch(
             appUserId: appUserId,
@@ -137,15 +146,7 @@ extension AppActor {
             }
             return cached
         }
-        guard let evaluated = try? await manager.evaluateAll(
-            appUserId: appUserId,
-            appVersion: AppActorAutoDeviceInfo.appVersion,
-            country: Self.experimentDeviceCountryCode
-        ), paymentStorage?.currentAppUserId == appUserId else {
-            return paymentCachedExperiments
-        }
-        self.paymentCachedExperiments = evaluated
-        return evaluated
+        return paymentCachedExperiments
     }
 
     /// Applies any active offering target override from `assignments` onto `offerings`,
@@ -163,9 +164,18 @@ extension AppActor {
         return offerings.applyingExperimentOfferingOverride(targetOfferingId: match.offeringId)
     }
 
-    func applyExperimentOverrideToCachedOfferings(using assignments: [String: AppActorExperimentAssignment]) {
-        guard let existing = self.paymentOfferings else { return }
-        self.paymentOfferings = applyingExperimentOfferingOverride(to: existing, using: assignments)
+    func applyExperimentOverrideToCachedOfferings(using assignments: [String: AppActorExperimentAssignment]) async {
+        let unmodifiedBase: AppActorOfferings?
+        if let cachedBase = await offeringsManager?.cached {
+            unmodifiedBase = cachedBase
+        } else {
+            unmodifiedBase = paymentContext.baseOfferings ?? paymentOfferings
+        }
+        guard let base = unmodifiedBase else { return }
+        if paymentContext.baseOfferings == nil {
+            paymentContext.baseOfferings = base
+        }
+        self.paymentOfferings = applyingExperimentOfferingOverride(to: base, using: assignments)
     }
 
     func autoReportExposureIfNeeded(_ assignment: AppActorExperimentAssignment) async {

@@ -305,6 +305,7 @@ final class Block3DXAndExperimentsTests: XCTestCase {
         let prebuiltOfferings = AppActorOfferingsManager.buildOfferings(from: offeringsDTO, products: ["com.app.monthly": skInfo])
 
         // 1. Test active offering target override preserves `all` and flips `current`
+        appactor.paymentContext.baseOfferings = prebuiltOfferings
         appactor.paymentOfferings = prebuiltOfferings
 
         storage.setAppUserId("user_offering_exp")
@@ -364,13 +365,84 @@ final class Block3DXAndExperimentsTests: XCTestCase {
                 signatureVerified: true
             )
         }
-        appactor.paymentOfferings = prebuiltOfferings
+        // Notice: do NOT reset paymentOfferings manually — refreshExperiments() must revert back to unmodified default base!
         try await appactor.refreshExperiments()
         try await Task.sleep(nanoseconds: 40_000_000)
 
-        XCTAssertEqual(appactor.cachedOfferings?.current?.id, "uuid_off_default", "Holdout must retain normal default current offering")
+        XCTAssertEqual(appactor.cachedOfferings?.current?.id, "uuid_off_default", "Holdout must revert back to unmodified default current offering")
         XCTAssertEqual(appactor.cachedOfferings?.all["default"]?.isCurrent, true)
+        XCTAssertEqual(appactor.cachedOfferings?.all["variant_paywall"]?.isCurrent, false)
         XCTAssertEqual(mockClient.postExperimentExposureCalls.count, 1, "Holdout offering fallback must not emit extra exposures")
+    }
+
+    func testResolveAssignmentsForOfferingOverrideRespectsFiveMinuteTTL() async throws {
+        final class ClockBox: @unchecked Sendable {
+            var now = Date(timeIntervalSince1970: 1_750_000_000)
+        }
+        let clockBox = ClockBox()
+        let manager = AppActorExperimentManager(
+            client: mockClient,
+            etagManager: etagManager,
+            storage: storage,
+            dateProvider: { clockBox.now }
+        )
+        appactor.experimentManager = manager
+        storage.setAppUserId("ttl_offering_user")
+
+        mockClient.evaluateExperimentsHandler = { _, _, _ in
+            .success(
+                AppActorExperimentsEvaluateResponseDTO(assignments: [
+                    "exp_ttl": AppActorExperimentEvaluationEntryDTO(
+                        inExperiment: true,
+                        reason: nil,
+                        experiment: .init(id: "e1", key: "exp_ttl"),
+                        variant: .init(id: "v1", key: "variant_a", valueType: "string", payload: .string("a"), target: .init(type: "offering", offeringId: "off_a")),
+                        assignedAt: "2026-12-01T00:00:00.000Z"
+                    )
+                ]),
+                requestId: "req_1",
+                signatureVerified: false
+            )
+        }
+
+        let first = await appactor.resolveAssignmentsForOfferingOverride()
+        XCTAssertEqual(first["exp_ttl"]?.target?.offeringId, "off_a")
+        XCTAssertEqual(mockClient.evaluateExperimentsCalls.count, 1)
+
+        // Within 5m TTL -> cached (no extra network evaluate)
+        clockBox.now = clockBox.now.addingTimeInterval(60)
+        let withinTTL = await appactor.resolveAssignmentsForOfferingOverride()
+        XCTAssertEqual(withinTTL["exp_ttl"]?.target?.offeringId, "off_a")
+        XCTAssertEqual(mockClient.evaluateExperimentsCalls.count, 1)
+
+        // Past 5m TTL -> re-evaluates fresh assignments
+        clockBox.now = clockBox.now.addingTimeInterval(5 * 60)
+        mockClient.evaluateExperimentsHandler = { _, _, _ in
+            .success(
+                AppActorExperimentsEvaluateResponseDTO(assignments: [
+                    "exp_ttl": AppActorExperimentEvaluationEntryDTO(
+                        inExperiment: true,
+                        reason: nil,
+                        experiment: .init(id: "e1", key: "exp_ttl"),
+                        variant: .init(id: "v2", key: "variant_b", valueType: "string", payload: .string("b"), target: .init(type: "offering", offeringId: "off_b")),
+                        assignedAt: "2026-12-01T00:05:00.000Z"
+                    )
+                ]),
+                requestId: "req_2",
+                signatureVerified: false
+            )
+        }
+        let expiredRefreshed = await appactor.resolveAssignmentsForOfferingOverride()
+        XCTAssertEqual(expiredRefreshed["exp_ttl"]?.target?.offeringId, "off_b")
+        XCTAssertEqual(mockClient.evaluateExperimentsCalls.count, 2)
+    }
+
+    func testSubscriptionStatusMapsPausedAndOnHoldAsNonEntitled() {
+        XCTAssertEqual(AppActorSubscriptionStatus(serverStatus: "paused"), .paused)
+        XCTAssertEqual(AppActorSubscriptionStatus(serverStatus: "on_hold"), .onHold)
+        XCTAssertEqual(AppActorSubscriptionStatus(serverStatus: "onHold"), .onHold)
+        XCTAssertFalse(AppActorSubscriptionStatus.paused.isEntitled)
+        XCTAssertFalse(AppActorSubscriptionStatus.onHold.isEntitled)
     }
 
     func testConfigureWarmsDiskCachedExperimentsForImmediateSynchronousAccess() async throws {

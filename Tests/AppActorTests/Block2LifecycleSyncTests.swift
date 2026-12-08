@@ -301,4 +301,86 @@ final class Block2LifecycleSyncTests: XCTestCase {
         _ = try await appactor.syncPurchases()
         XCTAssertEqual(mockClient.postRestoreCalls.count, 1)
     }
+
+    func testConflictStatusAndCrossAccountAppAccountTokenDoNotLoopForegroundSync() async throws {
+        let tokenA = UUID()
+        let tokenB = UUID()
+        XCTAssertTrue(AppActorStoreKitSilentSyncFetcher.belongsToExpectedAccount(transactionAppAccountToken: tokenA, expectedAppAccountToken: tokenA))
+        XCTAssertTrue(AppActorStoreKitSilentSyncFetcher.belongsToExpectedAccount(transactionAppAccountToken: nil, expectedAppAccountToken: tokenA))
+        XCTAssertFalse(AppActorStoreKitSilentSyncFetcher.belongsToExpectedAccount(transactionAppAccountToken: tokenB, expectedAppAccountToken: tokenA))
+
+        let queueStore = InMemoryPaymentQueueStore()
+        let processor = AppActorPaymentProcessor(store: queueStore, client: mockClient)
+        let customerManager = AppActorCustomerManager(client: mockClient, etagManager: AppActorETagManager())
+        let conflictSnapshot = AppActorSubscriptionStatusSnapshot(
+            groupId: "grp_conflict",
+            transactionId: "tx_conflict_1",
+            originalTransactionId: "orig_conflict_1",
+            productId: "com.app.pro",
+            jwsRepresentation: "jws_conflict_1",
+            state: .subscribed,
+            willAutoRenew: false,
+            autoRenewPreference: nil,
+            isRevoked: false
+        )
+        let revokedConflict = AppActorSilentSyncTransaction(
+            transactionId: "tx_conflict_rev_2",
+            originalTransactionId: "orig_conflict_rev_2",
+            productId: "com.app.pro",
+            bundleId: "com.test",
+            environment: "sandbox",
+            storefront: "USA",
+            jwsRepresentation: "jws_conflict_rev_2"
+        )
+        let fetcher = MockStoreKitSilentSyncFetcher(
+            firstVerifiedTransactionHandler: { nil },
+            appTransactionHandler: { nil },
+            revokedTransactionsHandler: { [revokedConflict] }
+        )
+
+        mockClient.postRestoreHandler = { request in
+            AppActorRestoreResult(
+                customerInfo: AppActorCustomerInfo(appUserId: request.appUserId),
+                restoredCount: 0,
+                transferred: false,
+                recordedTransactionIds: [],
+                conflictTransactionIds: ["tx_conflict_1", "tx_conflict_rev_2"],
+                requestId: "req_conflict",
+                customerETag: nil,
+                signatureVerified: true
+            )
+        }
+
+        let coordinator = AppActorSubscriptionStatusSyncCoordinator(
+            storage: storage,
+            statusProvider: MockSubscriptionStatusProvider { _ in [conflictSnapshot] },
+            minimumSyncInterval: 0
+        )
+
+        _ = await coordinator.syncIfNeeded(
+            appUserId: "user_conflict",
+            expectedAppAccountToken: tokenA,
+            knownGroupIds: ["grp_conflict"],
+            silentSyncFetcher: fetcher,
+            client: mockClient,
+            processor: processor,
+            customerManager: customerManager,
+            force: true
+        )
+        XCTAssertEqual(mockClient.postRestoreCalls.count, 1)
+        XCTAssertTrue(queueStore.isPosted(key: "user_conflict:apple:tx_conflict_rev_2:revoked"))
+
+        // Second sync with same conflict state must NOT keep hitting /v1/payment/restore/apple
+        _ = await coordinator.syncIfNeeded(
+            appUserId: "user_conflict",
+            expectedAppAccountToken: tokenA,
+            knownGroupIds: ["grp_conflict"],
+            silentSyncFetcher: fetcher,
+            client: mockClient,
+            processor: processor,
+            customerManager: customerManager,
+            force: true
+        )
+        XCTAssertEqual(mockClient.postRestoreCalls.count, 1, "Conflict outcomes must settle fingerprint & revocation ledger so foreground sync does not loop every 60s")
+    }
 }

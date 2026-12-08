@@ -1,6 +1,7 @@
 import Foundation
 import CryptoKit
 import Security
+import os
 
 /// Provides hardware/keychain-backed AES-GCM authenticated encryption for disk cache entries.
 ///
@@ -17,8 +18,7 @@ enum AppActorCacheCrypto {
         return "\(bundleId).cache.v2"
     }
 
-    private static let lock = NSLock()
-    private static var cachedKey: SymmetricKey?
+    private static let cachedKeyLock = OSAllocatedUnfairLock<SymmetricKey?>(initialState: nil)
 
     /// Encrypts and authenticates `plaintext`, binding it to `cacheKey`.
     static func seal(_ plaintext: Data, cacheKey: String) -> Data? {
@@ -57,7 +57,7 @@ enum AppActorCacheCrypto {
     }
 
     private static func resolveSymmetricKey() -> SymmetricKey {
-        lock.withLock {
+        cachedKeyLock.withLock { cachedKey in
             if let existing = cachedKey {
                 return existing
             }

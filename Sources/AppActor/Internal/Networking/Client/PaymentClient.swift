@@ -454,6 +454,7 @@ final class AppActorPaymentClient: AppActorPaymentClientProtocol, Sendable {
                 restoredCount: envelope.data.restoredCount,
                 transferred: envelope.data.transferred,
                 recordedTransactionIds: Set(envelope.data.items.filter(\.isRecorded).map(\.transactionId)),
+                conflictTransactionIds: Set(envelope.data.items.filter(\.isConflict).map(\.transactionId)),
                 requestId: envelope.requestId ?? requestId,
                 customerETag: responseETag,
                 signatureVerified: signatureVerified

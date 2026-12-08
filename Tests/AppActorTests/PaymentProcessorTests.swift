@@ -36,6 +36,7 @@ final class PaymentProcessorTests: XCTestCase {
         attemptCount: Int = 0,
         firstSeenAt: Date = Date(),
         appUserId: String = "user_123",
+        isConsumable: Bool? = nil,
         source: AppActorPaymentQueueItem.Source = .purchase,
         sourceIntent: AppActorPaymentQueueItem.SourceIntent? = nil,
         signedAppTransactionInfo: String? = nil,
@@ -50,6 +51,7 @@ final class PaymentProcessorTests: XCTestCase {
             signedAppTransactionInfo: signedAppTransactionInfo,
             appUserId: appUserId,
             productId: "com.test.monthly",
+            isConsumable: isConsumable,
             originalTransactionId: "12345",
             storefront: "USA",
             offeringId: nil,
@@ -857,11 +859,11 @@ final class PaymentProcessorTests: XCTestCase {
 
         client.postReceiptHandler = { (_: AppActorReceiptPostRequest) in
             throw AppActorError.serverError(
-                httpStatus: 403,
-                code: "FORBIDDEN",
-                message: "invalid credentials",
+                httpStatus: 422,
+                code: "INVALID_RECEIPT",
+                message: "invalid receipt payload",
                 details: nil,
-                requestId: "req_forbidden"
+                requestId: "req_invalid"
             )
         }
 
@@ -872,17 +874,66 @@ final class PaymentProcessorTests: XCTestCase {
         XCTAssertEqual(accumulator.events.count, 2)
         if case .permanentlyRejected(let txId, let code) = accumulator.events.first?.event {
             XCTAssertEqual(txId, "12345")
-            XCTAssertEqual(code, "FORBIDDEN")
+            XCTAssertEqual(code, "INVALID_RECEIPT")
         } else {
             XCTFail("Expected first event to be .permanentlyRejected")
         }
         if case .deadLettered(let txId, let attempts, let code) = accumulator.events.last?.event {
             XCTAssertEqual(txId, "12345")
             XCTAssertEqual(attempts, 1)
-            XCTAssertEqual(code, "FORBIDDEN")
+            XCTAssertEqual(code, "INVALID_RECEIPT")
         } else {
             XCTFail("Expected second event to be .deadLettered")
         }
+    }
+
+    func testSigned401And403And404RemainRetryableWithoutMarkingPosted() async {
+        for statusCode in [401, 403, 404] {
+            let localStore = InMemoryPaymentQueueStore()
+            let localClient = MockPaymentClient()
+            let localProcessor = AppActorPaymentProcessor(store: localStore, client: localClient)
+            localClient.postReceiptHandler = { _ in
+                throw AppActorError.serverError(
+                    httpStatus: statusCode,
+                    code: "AUTH_OR_ROUTE_\(statusCode)",
+                    message: "recoverable",
+                    details: nil,
+                    requestId: "req_\(statusCode)",
+                    isSignatureVerified: true
+                )
+            }
+            let item = makeItem(key: "apple:rec_\(statusCode)", transactionId: "rec_\(statusCode)")
+            localStore.upsert(item)
+            await localProcessor.kick()
+            try? await Task.sleep(nanoseconds: 150_000_000)
+
+            let persisted = localStore.allItems().first
+            XCTAssertEqual(persisted?.phase, .needsPost, "Signed HTTP \(statusCode) must stay retryable")
+            XCTAssertFalse(localStore.isPosted(key: item.ledgerKey))
+        }
+    }
+
+    func testConsumableRejected422NeverMarksPostedLedger() async {
+        client.postReceiptHandler = { _ in
+            throw AppActorError.serverError(
+                httpStatus: 422,
+                code: "INVALID_RECEIPT",
+                message: "rejected",
+                details: nil,
+                requestId: "req_422",
+                isSignatureVerified: true
+            )
+        }
+        let consumableItem = makeItem(
+            key: "apple:cons_422",
+            transactionId: "cons_422",
+            isConsumable: true
+        )
+        store.upsert(consumableItem)
+        await processor.kick()
+        try? await Task.sleep(nanoseconds: 150_000_000)
+
+        XCTAssertFalse(store.isPosted(key: consumableItem.ledgerKey), "Consumable HTTP 4xx rejection must NEVER mark postedLedger")
     }
 
     func testUnconfirmedIdentityDefersPostingUntilConfirmed() async {

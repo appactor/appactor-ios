@@ -2,7 +2,7 @@ import Foundation
 import AppActor
 
 struct GetCachedExperimentRequest: AppActorPluginRequest {
-    static let method = "get_cached_experiment"
+    static let method = "get_cached_experiment_assignment"
 
     let experimentKey: String
 

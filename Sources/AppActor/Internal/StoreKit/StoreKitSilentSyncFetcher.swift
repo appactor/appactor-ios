@@ -31,10 +31,14 @@ protocol AppActorStoreKitSilentSyncFetcherProtocol: Sendable {
 	func firstVerifiedTransaction() async -> AppActorSilentSyncTransaction?
 	func appTransaction() async -> AppActorSilentSyncAppTransaction?
 	func revokedTransactions() async -> [AppActorSilentSyncTransaction]
+	func revokedTransactions(expectedAppAccountToken: UUID?) async -> [AppActorSilentSyncTransaction]
 }
 
 extension AppActorStoreKitSilentSyncFetcherProtocol {
 	func revokedTransactions() async -> [AppActorSilentSyncTransaction] { [] }
+	func revokedTransactions(expectedAppAccountToken _: UUID?) async -> [AppActorSilentSyncTransaction] {
+		await revokedTransactions()
+	}
 }
 
 /// Default StoreKit-backed implementation used by `syncPurchases()`.
@@ -67,13 +71,33 @@ struct AppActorStoreKitSilentSyncFetcher: AppActorStoreKitSilentSyncFetcherProto
 	}
 
 	/// Collects verified transactions in `Transaction.all` that carry a `revocationDate`
-	/// so sync/restore paths can surface refunds/revocations to the backend.
+	/// and belong to `expectedAppAccountToken` (when both transaction & expected tokens exist)
+	/// so sync/restore paths can surface refunds/revocations without cross-user leakage.
 	func revokedTransactions() async -> [AppActorSilentSyncTransaction] {
-		let results = await Self.revokedCandidates(in: Transaction.all)
+		await revokedTransactions(expectedAppAccountToken: nil)
+	}
+
+	func revokedTransactions(expectedAppAccountToken: UUID?) async -> [AppActorSilentSyncTransaction] {
+		let results = await Self.revokedCandidates(
+			in: Transaction.all,
+			expectedAppAccountToken: expectedAppAccountToken
+		)
 		return results.compactMap { result in
 			guard case .verified(let transaction) = result else { return nil }
 			return Self.makeSilentSyncTransaction(from: transaction, jws: result.jwsRepresentation)
 		}
+	}
+
+	/// Returns whether a transaction may sync under `expectedAppAccountToken`:
+	/// when both the transaction and current user have an `appAccountToken`, they must match.
+	static func belongsToExpectedAccount(
+		transactionAppAccountToken: UUID?,
+		expectedAppAccountToken: UUID?
+	) -> Bool {
+		guard let expectedAppAccountToken, let transactionAppAccountToken else {
+			return true
+		}
+		return transactionAppAccountToken == expectedAppAccountToken
 	}
 
 	private static func makeSilentSyncTransaction(
@@ -116,14 +140,33 @@ struct AppActorStoreKitSilentSyncFetcher: AppActorStoreKitSilentSyncFetcherProto
 		return nil
 	}
 
-	/// Collects all verified entries that carry a `revocationDate` so bulk sync and restore
-	/// can ensure the backend records refunds/revocations when webhooks aren't configured.
+	/// Collects verified entries that carry a `revocationDate` (and belong to `expectedAppAccountToken`
+	/// when token-tagged) so sync and restore can ensure the backend records refunds/revocations.
 	static func revokedCandidates<Entries: AsyncSequence, Candidate: AppActorRevocableTransaction>(
 		in entries: Entries
 	) async rethrows -> [Entries.Element] where Entries.Element == VerificationResult<Candidate> {
 		var revoked: [Entries.Element] = []
 		for try await entry in entries {
 			guard case .verified(let candidate) = entry, candidate.revocationDate != nil else { continue }
+			revoked.append(entry)
+		}
+		return revoked
+	}
+
+	static func revokedCandidates(
+		in entries: Transaction.Transactions,
+		expectedAppAccountToken: UUID?
+	) async -> [VerificationResult<Transaction>] {
+		var revoked: [VerificationResult<Transaction>] = []
+		for await entry in entries {
+			guard case .verified(let candidate) = entry,
+				  candidate.revocationDate != nil,
+				  belongsToExpectedAccount(
+					transactionAppAccountToken: candidate.appAccountToken,
+					expectedAppAccountToken: expectedAppAccountToken
+				  ) else {
+				continue
+			}
 			revoked.append(entry)
 		}
 		return revoked

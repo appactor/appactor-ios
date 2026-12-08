@@ -100,7 +100,7 @@ final class PluginBlock3ParityTests: XCTestCase {
 
         // Pre-refresh cached experiment is null
         let beforeJSON = await AppActorPlugin.shared.execute(
-            method: "get_cached_experiment",
+            method: "get_cached_experiment_assignment",
             withJson: #"{"experiment_key":"paywall_v2"}"#
         )
         let beforeDict = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(beforeJSON.utf8)) as? [String: Any])
@@ -112,9 +112,9 @@ final class PluginBlock3ParityTests: XCTestCase {
         XCTAssertEqual(refreshDict["success"] as? Bool, true)
         XCTAssertEqual(client.exposureCalls.count, 0)
 
-        // get_cached_experiment returns enriched assignment (with target & exposure flags) and fires deduped exposure
+        // get_cached_experiment_assignment returns enriched assignment (with target & exposure flags) and fires deduped exposure
         let cachedJSON = await AppActorPlugin.shared.execute(
-            method: "get_cached_experiment",
+            method: "get_cached_experiment_assignment",
             withJson: #"{"experiment_key":"paywall_v2"}"#
         )
         let cachedDict = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(cachedJSON.utf8)) as? [String: Any])
@@ -137,6 +137,35 @@ final class PluginBlock3ParityTests: XCTestCase {
 
         try await Task.sleep(nanoseconds: 30_000_000)
         XCTAssertEqual(client.exposureCalls.count, 1)
+    }
+
+    func testPluginCustomerInfoSerializesPausedAndOnHoldStatuses() throws {
+        let info = AppActorCustomerInfo(
+            entitlements: [
+                "paused_ent": AppActorEntitlementInfo(
+                    id: "paused_ent",
+                    isActive: false,
+                    productID: "com.app.paused",
+                    subscriptionStatus: .paused
+                ),
+                "hold_ent": AppActorEntitlementInfo(
+                    id: "hold_ent",
+                    isActive: false,
+                    productID: "com.app.hold",
+                    subscriptionStatus: .onHold
+                )
+            ],
+            subscriptions: [:],
+            nonSubscriptions: [:],
+            appUserId: "status_user"
+        )
+        let data = try AppActorPluginCoder.encoder.encode(PluginCustomerInfo(from: info))
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        let entitlements = try XCTUnwrap(json["entitlements"] as? [String: [String: Any]])
+        XCTAssertEqual(entitlements["paused_ent"]?["status"] as? String, "paused")
+        XCTAssertEqual(entitlements["paused_ent"]?["subscription_status"] as? String, "paused")
+        XCTAssertEqual(entitlements["hold_ent"]?["status"] as? String, "on_hold")
+        XCTAssertEqual(entitlements["hold_ent"]?["subscription_status"] as? String, "on_hold")
     }
 }
 

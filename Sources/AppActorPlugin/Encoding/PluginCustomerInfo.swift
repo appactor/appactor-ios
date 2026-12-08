@@ -11,6 +11,8 @@ private func subscriptionStatusWireValue(_ value: AppActorSubscriptionStatus?) -
     case .active: return "active"
     case .gracePeriod: return "grace_period"
     case .billingRetry: return "billing_retry"
+    case .paused: return "paused"
+    case .onHold: return "on_hold"
     case .expired: return "expired"
     case .revoked: return "revoked"
     case .upgraded: return "upgraded"

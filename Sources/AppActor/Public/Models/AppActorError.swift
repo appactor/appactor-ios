@@ -160,7 +160,7 @@ public struct AppActorError: Error, Sendable, LocalizedError {
     /// Whether this error is transient and the operation may succeed on retry.
     /// Transient: network errors, `receiptQueuedForRetry`, clock-skewed signature windows,
     /// 408 Request Timeout, 429 rate limits, 5xx server errors, and unsigned 4xx responses.
-    /// Permanent: verified 4xx client errors (except 408 and 429), `receiptPostFailed`, `purchaseFailed`.
+    /// Permanent payload rejections (`isPermanentClientError`): verified `400`, non-merge `409`, `413`, `422`.
     var isTransient: Bool {
         switch kind {
         case .network, .receiptQueuedForRetry, .signatureTimestampOutOfRange:
@@ -222,16 +222,10 @@ public struct AppActorError: Error, Sendable, LocalizedError {
             && message?.range(of: "Concurrent identity merge in progress", options: .caseInsensitive) != nil
     }
 
-    /// Whether this is a verified permanent client error (4xx excluding 408 and 429).
-    /// Only cryptographically verified server 4xx responses are treated as permanent rejections;
-    /// unsigned 4xx responses (proxies, WAFs, captive portals) and 408 timeouts remain retryable.
+    /// Whether this is a verified permanent payload rejection (`400`, non-merge `409`, `413`, `422`).
+    /// Auth/routing 4xx errors (`401`, `403`, `404`), unsigned 4xx responses, and `408`/`429` remain retryable.
     var isPermanentClientError: Bool {
-        kind == .server
-            && isSignatureVerified
-            && httpStatus != nil
-            && (400..<500).contains(httpStatus!)
-            && httpStatus != 408
-            && httpStatus != 429
+        isSignatureVerified && isRejectedPayload && !isConcurrentIdentityMergeConflict
     }
 
     /// Receipt POST-specific 4xx codes that should be treated as transient until

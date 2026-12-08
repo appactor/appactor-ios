@@ -77,6 +77,19 @@ struct AppActorSubscriptionStatusSnapshot: Sendable, Equatable {
 /// Abstraction for querying StoreKit 2 subscription status snapshots (testable in unit tests).
 protocol AppActorStoreKitSubscriptionStatusProviding: Sendable {
     func collectStatusSnapshots(subscriptionGroupIds: Set<String>) async -> [AppActorSubscriptionStatusSnapshot]
+    func collectStatusSnapshots(
+        subscriptionGroupIds: Set<String>,
+        expectedAppAccountToken: UUID?
+    ) async -> [AppActorSubscriptionStatusSnapshot]
+}
+
+extension AppActorStoreKitSubscriptionStatusProviding {
+    func collectStatusSnapshots(
+        subscriptionGroupIds: Set<String>,
+        expectedAppAccountToken _: UUID?
+    ) async -> [AppActorSubscriptionStatusSnapshot] {
+        await collectStatusSnapshots(subscriptionGroupIds: subscriptionGroupIds)
+    }
 }
 
 /// Live StoreKit 2 subscription status inspector covering cancellations, grace periods,
@@ -84,9 +97,20 @@ protocol AppActorStoreKitSubscriptionStatusProviding: Sendable {
 struct AppActorLiveStoreKitSubscriptionStatusProvider: AppActorStoreKitSubscriptionStatusProviding {
 
     func collectStatusSnapshots(subscriptionGroupIds: Set<String>) async -> [AppActorSubscriptionStatusSnapshot] {
+        await collectStatusSnapshots(subscriptionGroupIds: subscriptionGroupIds, expectedAppAccountToken: nil)
+    }
+
+    func collectStatusSnapshots(
+        subscriptionGroupIds: Set<String>,
+        expectedAppAccountToken: UUID?
+    ) async -> [AppActorSubscriptionStatusSnapshot] {
         var resolvedGroupIds = subscriptionGroupIds
         for await result in Transaction.currentEntitlements {
             if case .verified(let txn) = result,
+               AppActorStoreKitSilentSyncFetcher.belongsToExpectedAccount(
+                   transactionAppAccountToken: txn.appAccountToken,
+                   expectedAppAccountToken: expectedAppAccountToken
+               ),
                let groupId = txn.subscriptionGroupID,
                !groupId.isEmpty {
                 resolvedGroupIds.insert(groupId)
@@ -101,7 +125,11 @@ struct AppActorLiveStoreKitSubscriptionStatusProvider: AppActorStoreKitSubscript
             }
             for status in statuses {
                 guard case .verified(let renewalInfo) = status.renewalInfo,
-                      case .verified(let transaction) = status.transaction else {
+                      case .verified(let transaction) = status.transaction,
+                      AppActorStoreKitSilentSyncFetcher.belongsToExpectedAccount(
+                          transactionAppAccountToken: transaction.appAccountToken,
+                          expectedAppAccountToken: expectedAppAccountToken
+                      ) else {
                     continue
                 }
                 let state = AppActorSK2RenewalState(storeKitState: status.state)
@@ -170,6 +198,7 @@ actor AppActorSubscriptionStatusSyncCoordinator {
     /// with `sourceIntent = "sync"`, subject to singleflight + cooldown throttling unless `force == true`.
     func syncIfNeeded(
         appUserId: String,
+        expectedAppAccountToken: UUID? = nil,
         knownGroupIds: Set<String>,
         silentSyncFetcher: any AppActorStoreKitSilentSyncFetcherProtocol,
         client: any AppActorPaymentClientProtocol,
@@ -186,8 +215,13 @@ actor AppActorSubscriptionStatusSyncCoordinator {
         isSyncing = true
         defer { isSyncing = false }
 
-        async let fetchedStatuses = statusProvider.collectStatusSnapshots(subscriptionGroupIds: knownGroupIds)
-        async let fetchedRevoked = silentSyncFetcher.revokedTransactions()
+        async let fetchedStatuses = statusProvider.collectStatusSnapshots(
+            subscriptionGroupIds: knownGroupIds,
+            expectedAppAccountToken: expectedAppAccountToken
+        )
+        async let fetchedRevoked = silentSyncFetcher.revokedTransactions(
+            expectedAppAccountToken: expectedAppAccountToken
+        )
         let snapshots = await fetchedStatuses
         let revokedTransactions = await fetchedRevoked
 
@@ -255,15 +289,16 @@ actor AppActorSubscriptionStatusSyncCoordinator {
             let result = try await client.postRestore(request)
             lastSyncedAt = now
 
+            let settledTransactionIds = result.recordedTransactionIds.union(result.conflictTransactionIds)
             var nextFingerprints = previousFingerprints
-            for snapshot in changedStatusSnapshots where result.recordedTransactionIds.contains(snapshot.transactionId) {
+            for snapshot in changedStatusSnapshots where settledTransactionIds.contains(snapshot.transactionId) {
                 nextFingerprints[snapshot.originalTransactionId] = snapshot.fingerprint
             }
             saveFingerprints(nextFingerprints, appUserId: appUserId)
 
             if let processor {
                 let recordedRevokedLedgerKeys = unledgeredRevoked
-                    .filter { result.recordedTransactionIds.contains($0.transactionId) }
+                    .filter { settledTransactionIds.contains($0.transactionId) }
                     .map {
                         AppActorPaymentQueueItem.makeLedgerKey(
                             appUserId: appUserId,

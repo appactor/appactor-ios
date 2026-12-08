@@ -376,14 +376,17 @@ extension AppActor {
               let client = paymentClient,
               let customerManager,
               let silentSyncFetcher = storeKitSilentSyncFetcher,
-              let appUserId = paymentStorage?.currentAppUserId else {
+              let storage = paymentStorage,
+              let appUserId = storage.currentAppUserId else {
             return
         }
+        let offeringsSnapshot = paymentOfferings ?? paymentContext.baseOfferings
         let knownGroupIds = Set(
-            (paymentOfferings?.all.values.flatMap(\.packages).compactMap(\.subscriptionGroupId)) ?? []
+            (offeringsSnapshot?.all.values.flatMap(\.packages).compactMap(\.subscriptionGroupId)) ?? []
         )
         if let updated = await coordinator.syncIfNeeded(
             appUserId: appUserId,
+            expectedAppAccountToken: storage.appAccountToken,
             knownGroupIds: knownGroupIds,
             silentSyncFetcher: silentSyncFetcher,
             client: client,
@@ -488,6 +491,9 @@ extension AppActor {
         storage.ensureAppAccountToken()
         self.paymentRemoteConfigs = nil
         self.paymentCachedExperiments = [:]
+        if let base = paymentContext.baseOfferings {
+            self.paymentOfferings = base
+        }
 
         let loginVerification = AppActorVerificationResult.from(signatureVerified: loginResult.signatureVerified)
         let verifiedLoginInfo = loginResult.customerInfo.withVerification(loginVerification)
@@ -580,6 +586,9 @@ extension AppActor {
         }
         self.paymentRemoteConfigs = nil
         self.paymentCachedExperiments = [:]
+        if let base = paymentContext.baseOfferings {
+            self.paymentOfferings = base
+        }
 
         // Rotate appAccountToken for the new local identity.
         storage.clearAppAccountToken()
@@ -713,6 +722,7 @@ extension AppActor {
         paymentClient = nil
         paymentStorage = nil
         paymentOfferings = nil
+        paymentContext.baseOfferings = nil
         paymentRemoteConfigs = nil
         paymentCachedExperiments = [:]
         paymentETagManager = nil

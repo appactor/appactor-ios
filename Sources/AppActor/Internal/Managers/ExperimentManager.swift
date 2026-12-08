@@ -81,9 +81,11 @@ actor AppActorExperimentManager {
         lastCacheContext = context
 
         if !forceRefresh,
-           let cached = cachedBatchesByContext[context],
-           dateProvider().timeIntervalSince(cached.cachedAt) < Self.cacheTTL {
-            return cached.assignments
+           let cached = cachedBatchesByContext[context] {
+            let age = dateProvider().timeIntervalSince(cached.cachedAt)
+            if age >= -AppActorETagManager.maxClockBackwardDrift && age < Self.cacheTTL {
+                return cached.assignments
+            }
         }
 
         return try await fetchBatchCoalesced(context: context)

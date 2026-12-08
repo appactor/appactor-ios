@@ -26,6 +26,7 @@ extension AppActor {
             // StoreKit's own error, from loading the products.
             throw AppActorError.fromProductLookupError(error)
         }
+        self.paymentContext.baseOfferings = baseOfferings
         let assignments = await resolveAssignmentsForOfferingOverride()
         let result = applyingExperimentOfferingOverride(to: baseOfferings, using: assignments)
         self.paymentOfferings = result

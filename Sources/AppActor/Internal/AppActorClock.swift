@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 /// Maintains a thread-safe, bounded offset between device wall time and verified server time.
 ///
@@ -13,9 +14,12 @@ enum AppActorClock {
     /// Maximum tolerated offset magnitude (10 years).
     static let maxOffsetMagnitude: TimeInterval = 10 * 365 * 24 * 60 * 60
 
-    private static let lock = NSLock()
-    private static var offsetSeconds: TimeInterval = 0
-    private static var calibrated: Bool = false
+    private struct ClockState: Sendable {
+        var offsetSeconds: TimeInterval = 0
+        var calibrated: Bool = false
+    }
+
+    private static let stateLock = OSAllocatedUnfairLock(initialState: ClockState())
 
     private static let httpDateFormatters: [DateFormatter] = {
         let formats = [
@@ -45,16 +49,12 @@ enum AppActorClock {
 
     /// Current server-minus-device offset in seconds.
     static func currentOffset() -> TimeInterval {
-        lock.withLock {
-            offsetSeconds
-        }
+        stateLock.withLock { $0.offsetSeconds }
     }
 
     /// Whether the clock has been calibrated from at least one verified server timestamp.
     static func hasCalibrated() -> Bool {
-        lock.withLock {
-            calibrated
-        }
+        stateLock.withLock { $0.calibrated }
     }
 
     /// Updates clock offset when `serverTimestamp` passes sanity bounds.
@@ -74,9 +74,9 @@ enum AppActorClock {
         guard abs(candidateOffset) <= maxOffsetMagnitude else {
             return false
         }
-        lock.withLock {
-            offsetSeconds = candidateOffset
-            calibrated = true
+        stateLock.withLock { state in
+            state.offsetSeconds = candidateOffset
+            state.calibrated = true
         }
         return true
     }
@@ -87,7 +87,7 @@ enum AppActorClock {
               !trimmed.isEmpty else {
             return nil
         }
-        return lock.withLock {
+        return stateLock.withLock { _ in
             for formatter in httpDateFormatters {
                 if let date = formatter.date(from: trimmed) {
                     return date.timeIntervalSince1970
@@ -99,9 +99,9 @@ enum AppActorClock {
 
     /// Resets any calibrated offset (primarily for unit tests and SDK reset).
     static func reset() {
-        lock.withLock {
-            offsetSeconds = 0
-            calibrated = false
+        stateLock.withLock { state in
+            state.offsetSeconds = 0
+            state.calibrated = false
         }
     }
 }

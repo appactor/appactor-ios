@@ -488,4 +488,33 @@ final class Block1SecurityAndMoneySafetyTests: XCTestCase {
             accuracy: 2.0
         )
     }
+
+    func testBackwardClockRollbackPastFiveMinutesInvalidatesFreshnessAndOfflineGrace() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("AppActorBackwardDriftTest-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let diskStore = AppActorCacheDiskStore(directory: dir)
+        let resource = AppActorCacheResource.customer(appUserId: "user_clock_rollback")
+        let customer = AppActorCustomerInfo(appUserId: "user_clock_rollback")
+        let data = try JSONEncoder().encode(customer)
+        let futureVerifiedDate = Date().addingTimeInterval(20 * 60) // 20 min in the future (> 5 min maxClockBackwardDrift)
+        let futureEntry = AppActorCacheEntry(
+            data: data,
+            eTag: "etag_future",
+            cachedAt: futureVerifiedDate,
+            verifiedAt: futureVerifiedDate,
+            responseVerified: true,
+            verificationResult: .verified
+        )
+        await diskStore.save(futureEntry, for: resource)
+
+        let etagManager = AppActorETagManager(diskStore: diskStore, responseVerificationEnabled: true)
+        let isFresh = await etagManager.isFresh(for: resource, ttl: 24 * 60 * 60)
+        let withinGrace = await etagManager.isWithinOfflineGrace(for: resource, ttl: 3 * 24 * 60 * 60)
+
+        XCTAssertFalse(isFresh, "Cache timestamps >5m ahead of current calibrated clock must not stay fresh")
+        XCTAssertFalse(withinGrace, "Cache timestamps >5m ahead of current calibrated clock must not extend offline grace")
+    }
 }

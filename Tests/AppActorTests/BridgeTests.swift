@@ -89,12 +89,27 @@ final class BridgeErrorTests: XCTestCase {
 
     func testServerError4xxPermanent() {
         let error = AppActorError.serverError(
+            httpStatus: 422,
+            code: "VALIDATION_ERROR",
+            message: "invalid receipt payload",
+            details: nil,
+            requestId: nil
+        )
+        let bridge = AppActorBridgeError(from: error)
+        XCTAssertEqual(bridge.code, AppActorBridgeError.CODE_SERVER)
+        XCTAssertFalse(bridge.isTransient)
+        XCTAssertEqual(bridge.statusCode, 422)
+    }
+
+    func testServerError403RemainsRecoverableForReceiptPipeline() {
+        let error = AppActorError.serverError(
             httpStatus: 403,
             code: "FORBIDDEN",
             message: "invalid key",
             details: nil,
             requestId: nil
         )
+        XCTAssertFalse(error.isPermanentClientError)
         let bridge = AppActorBridgeError(from: error)
         XCTAssertEqual(bridge.code, AppActorBridgeError.CODE_SERVER)
         XCTAssertFalse(bridge.isTransient)

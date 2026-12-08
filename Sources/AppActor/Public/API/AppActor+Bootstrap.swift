@@ -308,9 +308,11 @@ extension AppActor {
         Task { [weak self] in
             await prefetch.value
             guard let offerings = await manager.settledOfferings(),
-                  let self, self.isSessionCurrent(session), self.offeringsManager === manager,
-                  self.paymentOfferings == nil else { return }
-            self.paymentOfferings = self.applyingExperimentOfferingOverride(to: offerings)
+                  let self, self.isSessionCurrent(session), self.offeringsManager === manager else { return }
+            self.paymentContext.baseOfferings = offerings
+            if self.paymentOfferings == nil {
+                self.paymentOfferings = self.applyingExperimentOfferingOverride(to: offerings)
+            }
         }
     }
 
@@ -371,6 +373,19 @@ extension AppActor {
             Log.sdk.warn("Bootstrap customer refresh failed: \(error.localizedDescription)")
         }
         logStep("drainReceiptQueueAndRefreshCustomer")
+
+        guard !Task.isCancelled, isSessionCurrent(session) else { return }
+        if let prefetch = self.offeringsPrefetchTask,
+           let manager = self.offeringsManager {
+            await prefetch.value
+            if let offerings = await manager.settledOfferings(),
+               self.isSessionCurrent(session) {
+                self.paymentContext.baseOfferings = offerings
+                if self.paymentOfferings == nil {
+                    self.paymentOfferings = self.applyingExperimentOfferingOverride(to: offerings)
+                }
+            }
+        }
 
         guard !Task.isCancelled, isSessionCurrent(session) else { return }
         await syncSubscriptionStatusesOnLifecycle(force: true)
