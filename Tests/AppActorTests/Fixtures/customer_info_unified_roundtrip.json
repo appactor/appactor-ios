@@ -5,7 +5,7 @@
   "appUserId" : "user_roundtrip_001",
   "entitlements" : {
     "premium" : {
-      "expirationDate" : 753228800,
+      "expirationDate" : 3119990400,
       "id" : "premium",
       "isActive" : true,
       "isSandbox" : false,
@@ -40,7 +40,7 @@
   "subscriptions" : {
     "com.app.annual" : {
       "autoRenew" : true,
-      "expiresDate" : "2024-11-14T00:00:00Z",
+      "expiresDate" : "2099-11-14T00:00:00Z",
       "isActive" : true,
       "isSandbox" : false,
       "periodType" : "annual",

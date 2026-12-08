@@ -214,16 +214,4 @@ enum AppActorAutoDeviceInfo {
         return String(cString: model)
         #endif
     }
-
-    /// Build a `PaymentDeviceInfo` from automatic detection, with optional overrides.
-    static func resolve(override: AppActorPaymentDeviceInfo?, sdkVersion: String) -> AppActorPaymentDeviceInfo {
-        AppActorPaymentDeviceInfo(
-            platform: override?.platform ?? platform,
-            appVersion: override?.appVersion ?? appVersion,
-            sdkVersion: override?.sdkVersion ?? sdkVersion,
-            deviceLocale: override?.deviceLocale ?? deviceLocale,
-            deviceModel: override?.deviceModel ?? deviceModel,
-            osVersion: override?.osVersion ?? osVersion
-        )
-    }
 }

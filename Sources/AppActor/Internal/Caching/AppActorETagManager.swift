@@ -73,8 +73,12 @@ actor AppActorETagManager {
     /// - `verified == false` → `.notRequested` (signature not checked, NOT a failure)
     /// - `verified == nil`   → `nil` (verification wasn't relevant to the caller)
     private func makeCacheEntry(data: Data, eTag: String?, verified: Bool?) -> AppActorCacheEntry {
-        AppActorCacheEntry(
-            data: data, eTag: eTag, cachedAt: Date(),
+        let now = AppActorClock.calibratedNow()
+        return AppActorCacheEntry(
+            data: data,
+            eTag: eTag,
+            cachedAt: now,
+            verifiedAt: now,
             responseVerified: verified ?? responseVerificationEnabled,
             verificationResult: verified.map { AppActorVerificationResult.from(signatureVerified: $0) }
         )
@@ -124,11 +128,25 @@ actor AppActorETagManager {
         return (value: value, eTag: entry.eTag, cachedAt: entry.cachedAt, verification: entry.resolvedVerification)
     }
 
+    /// Maximum backward clock drift (5 minutes) tolerated before freshness/grace checks reject entries
+    /// whose timestamp appears to be from the future (clock rolled back).
+    static let maxClockBackwardDrift: TimeInterval = 5 * 60
+
     /// Returns true if the resource has a cache entry fresher than the given TTL.
     func isFresh(for resource: AppActorCacheResource, ttl: TimeInterval) async -> Bool {
         guard let entry = await diskStore.load(resource) else { return false }
         if responseVerificationEnabled && entry.resolvedVerification == .failed { return false }
-        return Date().timeIntervalSince(entry.cachedAt) < ttl
+        let age = AppActorClock.calibratedNow().timeIntervalSince(entry.cachedAt)
+        return age >= -Self.maxClockBackwardDrift && age < ttl
+    }
+
+    /// Returns true if the resource's last server verification timestamp is within the bounded
+    /// offline grace window (`ttl`).
+    func isWithinOfflineGrace(for resource: AppActorCacheResource, ttl: TimeInterval) async -> Bool {
+        guard let entry = await diskStore.load(resource) else { return false }
+        if responseVerificationEnabled && entry.resolvedVerification == .failed { return false }
+        let age = AppActorClock.calibratedNow().timeIntervalSince(entry.resolvedVerifiedAt)
+        return age >= -Self.maxClockBackwardDrift && age <= ttl
     }
 
     // MARK: - Verification-mode cache invalidation

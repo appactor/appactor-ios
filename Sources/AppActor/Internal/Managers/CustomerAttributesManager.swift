@@ -269,7 +269,7 @@ final class AppActorCustomerAttributesManager: @unchecked Sendable {
         do {
             try await send()
             return true
-        } catch let error as AppActorError where error.isRejectedPayload {
+        } catch let error as AppActorError where error.isPermanentClientError {
             Log.customer.warn("Customer attribute mutation rejected by the server; dropping it: \(error.localizedDescription)")
             return false
         }
@@ -291,7 +291,7 @@ final class AppActorCustomerAttributesManager: @unchecked Sendable {
         do {
             try await send(values)
             remove(values)
-        } catch let error as AppActorError where error.isRejectedPayload {
+        } catch let error as AppActorError where error.isPermanentClientError {
             let keys = values.keys.sorted()
             for half in [keys[..<(keys.count / 2)], keys[(keys.count / 2)...]] {
                 let subset = Dictionary(uniqueKeysWithValues: half.map { ($0, values[$0]!) })

@@ -19,15 +19,6 @@ final class RetrySimulatingMockClient: AppActorPaymentClientProtocol, @unchecked
         self.maxRetries = maxRetries
     }
 
-    func identify(_ request: AppActorIdentifyRequest) async throws -> AppActorIdentifyResult {
-        AppActorIdentifyResult(
-            appUserId: request.appUserId,
-            customerInfo: AppActorCustomerInfo(appUserId: request.appUserId),
-            customerETag: nil,
-            requestId: nil,
-            signatureVerified: false
-        )
-    }
     func login(_ request: AppActorLoginRequest) async throws -> AppActorLoginResult {
         AppActorLoginResult(
             appUserId: request.newAppUserId,
@@ -89,7 +80,8 @@ final class RetrySimulatingMockClient: AppActorPaymentClientProtocol, @unchecked
     func getRemoteConfigs(appUserId: String?, appVersion: String?, country: String?, eTag: String?) async throws -> AppActorRemoteConfigFetchResult {
         .fresh([], eTag: nil, requestId: "req_mock_rc", signatureVerified: false)
     }
-    func postExperimentAssignment(experimentKey: String, appUserId: String, appVersion: String?, country: String?) async throws -> AppActorExperimentFetchResult { fatalError("stub") }
+    func evaluateExperiments(appUserId: String, appVersion: String?, country: String?) async throws -> AppActorExperimentsEvaluateFetchResult { fatalError("stub") }
+    func postExperimentExposure(appUserId: String, request: AppActorExperimentExposureRequestDTO) async throws -> Bool { fatalError("stub") }
     func postASAAttribution(_ request: AppActorASAAttributionRequest) async throws -> AppActorASAAttributionResponseDTO { fatalError("stub") }
     func postASAPurchaseEvent(_ request: AppActorASAPurchaseEventRequest) async throws -> AppActorASAPurchaseEventResponseDTO { fatalError("stub") }
 }

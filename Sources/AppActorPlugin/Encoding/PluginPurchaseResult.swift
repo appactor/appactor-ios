@@ -13,6 +13,10 @@ struct PluginPurchaseResult: Encodable, Sendable {
             self.status = "success"
             self.customerInfo = PluginCustomerInfo(from: customerInfo)
             self.purchaseInfo = purchaseInfo.map { PluginPurchaseInfo(from: $0) }
+        case .queued(let customerInfo, let purchaseInfo):
+            self.status = "queued"
+            self.customerInfo = customerInfo.map { PluginCustomerInfo(from: $0) }
+            self.purchaseInfo = purchaseInfo.map { PluginPurchaseInfo(from: $0) }
         case .cancelled:
             self.status = "cancelled"
             self.customerInfo = nil

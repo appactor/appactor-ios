@@ -11,6 +11,8 @@ private func subscriptionStatusWireValue(_ value: AppActorSubscriptionStatus?) -
     case .active: return "active"
     case .gracePeriod: return "grace_period"
     case .billingRetry: return "billing_retry"
+    case .paused: return "paused"
+    case .onHold: return "on_hold"
     case .expired: return "expired"
     case .revoked: return "revoked"
     case .upgraded: return "upgraded"
@@ -232,6 +234,7 @@ struct PluginPurchaseInfo: Encodable, Sendable {
     let originalTransactionId: String?
     let purchaseDate: String?
     let isSandbox: Bool
+    let quantity: Int
 
     init(from p: AppActorPurchaseInfo) {
         self.store = p.store.rawValue
@@ -240,5 +243,6 @@ struct PluginPurchaseInfo: Encodable, Sendable {
         self.originalTransactionId = p.originalTransactionId
         self.purchaseDate = dateString(p.purchaseDate)
         self.isSandbox = p.isSandbox
+        self.quantity = p.quantity
     }
 }

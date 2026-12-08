@@ -1,19 +1,21 @@
 import Foundation
 
-/// Core actor that manages experiment assignment pipeline:
-/// network fetch → per-key caching → typed access.
+/// Manages the batch experiment pipeline:
+/// `POST /v1/experiments/evaluate` → context-scoped memory & disk cache →
+/// deduped `POST /v1/experiments/exposures` + offering override resolution.
 ///
 /// Features:
-/// - **Single-flight per key**: concurrent calls for the same `experimentKey` coalesce into one network request.
-/// - **TTL**: in-memory per-key cache with 5-minute TTL.
-/// - **Disk cache**: persists all assignments via centralized ETagManager for cold-start recovery.
-/// - **No ETag**: POST endpoint — always returns fresh data (assignments are idempotent server-side).
+/// - **Batch evaluation**: one `POST /v1/experiments/evaluate` resolves every experiment key for the current context.
+/// - **Single-flight per context**: concurrent evaluations for the same targeting context coalesce into one request.
+/// - **5-minute TTL + encrypted disk fallback**: serves offline assignments safely on network/5xx errors.
+/// - **Deduped explicit exposures**: reports each non-holdout explicit assignment at most once per enrollment.
 actor AppActorExperimentManager {
 
     // MARK: - Dependencies
 
     private let client: AppActorPaymentClientProtocol
     private let etagManager: AppActorETagManager
+    private let storage: (any AppActorPaymentStorage)?
     private let dateProvider: @Sendable () -> Date
 
     // MARK: - In-Memory State
@@ -24,115 +26,179 @@ actor AppActorExperimentManager {
         let country: String?
     }
 
-    private struct AssignmentCacheKey: Hashable, Sendable {
-        let experimentKey: String
-        let context: CacheContext
-    }
-
-    /// Per-context, per-key cached assignments. Value is `nil` when user is not in the experiment.
-    private var cachedAssignmentsByContext: [CacheContext: [String: CachedAssignment]] = [:]
-    /// Per-context, per-key in-flight tasks for single-flight coalescing.
-    private var inFlightTasks: [AssignmentCacheKey: Task<AppActorExperimentAssignment?, Error>] = [:]
-    private var inFlightGenerations: [AssignmentCacheKey: UInt64] = [:]
-    private var nextInFlightGeneration: UInt64 = 0
-    /// The last `request_id` from an experiment assignment response.
-    private(set) var lastRequestId: String?
-    private var lastCacheContext: CacheContext?
-
-    struct CachedAssignment: Codable {
-        let assignment: CodableAssignment?
+    struct CachedBatch: Codable, Sendable {
+        let assignments: [String: AppActorExperimentAssignment]
         let cachedAt: Date
     }
 
-    /// Codable wrapper for disk persistence (public model is not Codable).
-    struct CodableAssignment: Codable {
-        let experimentId: String
-        let experimentKey: String
-        let variantId: String
-        let variantKey: String
-        let payload: AppActorConfigValue
-        let valueType: String
-        let assignedAt: String
+    private var cachedBatchesByContext: [CacheContext: CachedBatch] = [:]
+    private var inFlightTasks: [CacheContext: Task<[String: AppActorExperimentAssignment], Error>] = [:]
+    private var inFlightGenerations: [CacheContext: UInt64] = [:]
+    private var nextInFlightGeneration: UInt64 = 0
 
-        func toPublic() -> AppActorExperimentAssignment {
-            AppActorExperimentAssignment(
-                experimentId: experimentId,
-                experimentKey: experimentKey,
-                variantId: variantId,
-                variantKey: variantKey,
-                payload: payload,
-                valueType: AppActorConfigValueType(rawValue: valueType) ?? .string,
-                assignedAt: assignedAt
-            )
-        }
+    /// Dedup ledger of already-reported exposures: `"\(appUserId):\(experimentId):\(variantId):\(assignedAt)"`.
+    private var reportedExposureKeys: Set<String> = []
+    private var inFlightExposureKeys: Set<String> = []
+    private var didHydrateReportedExposures = false
 
-        static func from(_ assignment: AppActorExperimentAssignment) -> CodableAssignment {
-            CodableAssignment(
-                experimentId: assignment.experimentId,
-                experimentKey: assignment.experimentKey,
-                variantId: assignment.variantId,
-                variantKey: assignment.variantKey,
-                payload: assignment.payload,
-                valueType: assignment.valueType.rawValue,
-                assignedAt: assignment.assignedAt
-            )
-        }
-    }
+    /// The last `request_id` from an experiment evaluation response.
+    private(set) var lastRequestId: String?
+    private var lastCacheContext: CacheContext?
 
-    // MARK: - TTL
+    // MARK: - Constants
 
     static let cacheTTL: TimeInterval = 5 * 60 // 5 minutes
+    private static let maxPersistedExposures = 200
 
     // MARK: - Init
 
     init(
         client: AppActorPaymentClientProtocol,
         etagManager: AppActorETagManager,
+        storage: (any AppActorPaymentStorage)? = nil,
         dateProvider: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.client = client
         self.etagManager = etagManager
+        self.storage = storage
         self.dateProvider = dateProvider
     }
 
-    // MARK: - Public API
+    // MARK: - Batch Evaluation & Assignment Access
 
-    /// Fetches experiment assignment for the given key, using cache when fresh.
+    /// Evaluates all assignable experiments for the given user & targeting context.
     ///
-    /// - Returns `nil` if the user is not in the experiment (not targeted, not running, etc.).
-    /// - If memory cache is fresh → returns immediately.
-    /// - If no cache or stale → awaits network fetch.
-    /// - On network/5xx error → falls back to disk cache.
+    /// Returns in-memory cache immediately if fresh (5m TTL) unless `forceRefresh` is `true`.
+    /// Falls back to encrypted disk cache on network/5xx errors.
+    @discardableResult
+    func evaluateAll(
+        appUserId: String,
+        appVersion: String?,
+        country: String?,
+        forceRefresh: Bool = false
+    ) async throws -> [String: AppActorExperimentAssignment] {
+        let context = normalizedContext(appUserId: appUserId, appVersion: appVersion, country: country)
+        lastCacheContext = context
+
+        if !forceRefresh,
+           let cached = cachedBatchesByContext[context] {
+            let age = dateProvider().timeIntervalSince(cached.cachedAt)
+            if age >= -AppActorETagManager.maxClockBackwardDrift && age < Self.cacheTTL {
+                return cached.assignments
+            }
+        }
+
+        return try await fetchBatchCoalesced(context: context)
+    }
+
+    /// Resolves a single experiment assignment from the cached or freshly evaluated batch.
     func getAssignment(
         experimentKey: String,
         appUserId: String,
         appVersion: String?,
         country: String?
     ) async throws -> AppActorExperimentAssignment? {
+        let assignments = try await evaluateAll(
+            appUserId: appUserId,
+            appVersion: appVersion,
+            country: country,
+            forceRefresh: false
+        )
+        return assignments[experimentKey]
+    }
+
+    /// Returns cached batch assignments from memory or disk without making any network call.
+    func loadCachedBatch(
+        appUserId: String,
+        appVersion: String?,
+        country: String?
+    ) async -> [String: AppActorExperimentAssignment]? {
         let context = normalizedContext(appUserId: appUserId, appVersion: appVersion, country: country)
-        // Check in-memory TTL cache for the full targeting context.
-        if let cached = cachedAssignmentsByContext[context]?[experimentKey] {
-            let age = dateProvider().timeIntervalSince(cached.cachedAt)
-            if age < Self.cacheTTL {
-                return cached.assignment?.toPublic()
-            }
+        if let memory = cachedBatchesByContext[context] {
+            lastCacheContext = context
+            return memory.assignments
+        }
+        return await seedFromDiskCache(appUserId: appUserId, appVersion: appVersion, country: country)
+    }
+
+    /// Synchronously warms memory cache from disk (zero network calls) for `configure()` startup.
+    @discardableResult
+    func seedFromDiskCache(
+        appUserId: String,
+        appVersion: String?,
+        country: String?
+    ) async -> [String: AppActorExperimentAssignment]? {
+        let context = normalizedContext(appUserId: appUserId, appVersion: appVersion, country: country)
+        guard let batch = await loadBatchFromDisk(context: context) else {
+            return nil
+        }
+        if cachedBatchesByContext[context] == nil {
+            cachedBatchesByContext[context] = batch
         }
         lastCacheContext = context
-
-        return try await fetchCoalesced(
-            experimentKey: experimentKey,
-            context: context
-        )
+        return cachedBatchesByContext[context]?.assignments
     }
 
-    /// Returns the cached assignment for the given key, or `nil` if not cached.
-    /// Does not make a network call.
+    /// Returns the in-memory cached assignment for `experimentKey`, or `nil` if unavailable.
     func cached(experimentKey: String) -> AppActorExperimentAssignment? {
         guard let lastCacheContext else { return nil }
-        return cachedAssignmentsByContext[lastCacheContext]?[experimentKey]?.assignment?.toPublic()
+        return cachedBatchesByContext[lastCacheContext]?.assignments[experimentKey]
     }
 
-    /// Clears all cached assignments (both in-memory and disk).
+    /// Selects the winning non-holdout offering target override from a batch of assignments.
+    ///
+    /// Holdout enrollments are skipped so holdout users always retain the default offering.
+    static func resolvedOfferingOverride(
+        in assignments: [String: AppActorExperimentAssignment]
+    ) -> (offeringId: String, assignment: AppActorExperimentAssignment)? {
+        for key in assignments.keys.sorted() {
+            guard let assignment = assignments[key],
+                  !assignment.isHoldout,
+                  case .offering(let offeringId) = assignment.target,
+                  !offeringId.isEmpty else {
+                continue
+            }
+            return (offeringId, assignment)
+        }
+        return nil
+    }
+
+    // MARK: - Exposure Reporting
+
+    /// Reports an explicit exposure once per `(appUserId, experimentId, variantId, assignedAt)`.
+    ///
+    /// Skips holdout enrollments and experiments not requiring explicit exposure reporting.
+    @discardableResult
+    func reportExposureIfNeeded(
+        assignment: AppActorExperimentAssignment,
+        appUserId: String
+    ) async throws -> Bool {
+        guard assignment.needsExplicitExposureReport else { return false }
+        hydrateReportedExposuresIfNeeded()
+
+        let dedupKey = Self.exposureDedupKey(appUserId: appUserId, assignment: assignment)
+        guard !reportedExposureKeys.contains(dedupKey),
+              !inFlightExposureKeys.contains(dedupKey) else {
+            return false
+        }
+
+        inFlightExposureKeys.insert(dedupKey)
+        defer { inFlightExposureKeys.remove(dedupKey) }
+
+        let accepted = try await client.postExperimentExposure(
+            appUserId: appUserId,
+            request: AppActorExperimentExposureRequestDTO(
+                experimentId: assignment.experimentId,
+                variantId: assignment.variantId
+            )
+        )
+        markExposureReported(dedupKey)
+        return accepted
+    }
+
+    // MARK: - Cache Invalidation
+
+    /// Clears cached experiment assignments for `appUserId` (memory + encrypted disk).
     func clearCache(appUserId: String?) async {
         lastRequestId = nil
         guard let appUserId = AppActorPaymentValidation.nonBlankAppUserId(appUserId) else {
@@ -141,130 +207,98 @@ actor AppActorExperimentManager {
             }
             inFlightTasks.removeAll()
             inFlightGenerations.removeAll()
-            cachedAssignmentsByContext.removeAll()
+            cachedBatchesByContext.removeAll()
             lastCacheContext = nil
+            reportedExposureKeys.removeAll()
+            inFlightExposureKeys.removeAll()
+            didHydrateReportedExposures = false
             return
         }
 
-        let taskKeys = inFlightTasks.keys.filter { $0.context.appUserId == appUserId }
-        for key in taskKeys {
-            inFlightTasks[key]?.cancel()
-            inFlightTasks.removeValue(forKey: key)
-            inFlightGenerations.removeValue(forKey: key)
+        let taskContexts = inFlightTasks.keys.filter { $0.appUserId == appUserId }
+        for context in taskContexts {
+            inFlightTasks[context]?.cancel()
+            inFlightTasks.removeValue(forKey: context)
+            inFlightGenerations.removeValue(forKey: context)
         }
-        cachedAssignmentsByContext = cachedAssignmentsByContext.filter { $0.key.appUserId != appUserId }
+        cachedBatchesByContext = cachedBatchesByContext.filter { $0.key.appUserId != appUserId }
         if lastCacheContext?.appUserId == appUserId {
             lastCacheContext = nil
         }
         await etagManager.clearExperiments(appUserId: appUserId)
     }
 
-    func clearCache() async {
-        await clearCache(appUserId: lastCacheContext?.appUserId)
-    }
+    // MARK: - Single-Flight Batch Evaluation
 
-    /// Clears the cached assignment for a specific experiment key.
-    func clearCache(experimentKey: String) async {
-        let taskKeys = inFlightTasks.keys.filter { $0.experimentKey == experimentKey }
-        for key in taskKeys {
-            inFlightTasks[key]?.cancel()
-            inFlightTasks.removeValue(forKey: key)
-            inFlightGenerations.removeValue(forKey: key)
-        }
-
-        let contexts = Array(cachedAssignmentsByContext.keys)
-        for context in contexts {
-            guard cachedAssignmentsByContext[context]?[experimentKey] != nil else { continue }
-            cachedAssignmentsByContext[context]?.removeValue(forKey: experimentKey)
-            await persistToDisk(context: context)
-        }
-    }
-
-    // MARK: - Single-Flight Coalescing (Per-Key)
-
-    private func fetchCoalesced(
-        experimentKey: String,
+    private func fetchBatchCoalesced(
         context: CacheContext
-    ) async throws -> AppActorExperimentAssignment? {
-        let cacheKey = AssignmentCacheKey(experimentKey: experimentKey, context: context)
-        // Coalesce: if there's already an in-flight request for this key, await it
-        if let existing = inFlightTasks[cacheKey] {
+    ) async throws -> [String: AppActorExperimentAssignment] {
+        if let existing = inFlightTasks[context] {
             return try await existing.value
         }
 
         nextInFlightGeneration &+= 1
         let generation = nextInFlightGeneration
-        let task = Task<AppActorExperimentAssignment?, Error> { [weak self] in
+        let task = Task<[String: AppActorExperimentAssignment], Error> { [weak self] in
             guard let self else { throw AppActorError.notConfigured }
             do {
-                return try await self.executeFetch(
-                    experimentKey: experimentKey,
-                    context: context,
-                    cacheKey: cacheKey,
-                    generation: generation
-                )
+                return try await self.executeEvaluate(context: context, generation: generation)
             } catch let error as AppActorError where error.isNetworkOrServerError {
-                // Network / 5xx fallback: return disk-cached assignment if available.
-                // Use hasCachedEntry to distinguish "cached nil" from "cache miss".
-                try await self.ensureFetchStillCurrent(cacheKey: cacheKey, generation: generation)
-                if let (found, assignment) = try await self.loadFromDiskCacheWithPresence(
-                    experimentKey: experimentKey,
-                    context: context,
-                    cacheKey: cacheKey,
-                    generation: generation
-                ) {
-                    Log.sdk.debug("Network/5xx error — returning disk-cached experiment result for '\(experimentKey)' (inExperiment: \(found))")
-                    return assignment
+                try await self.ensureFetchStillCurrent(context: context, generation: generation)
+                if let batch = await self.loadBatchFromDisk(context: context) {
+                    try await self.storeOfflineFallback(batch, context: context, generation: generation)
+                    Log.sdk.debug("Network/5xx error — returning disk-cached experiment assignments (\(batch.assignments.count) key(s))")
+                    return batch.assignments
                 }
                 throw error
             }
         }
 
-        inFlightTasks[cacheKey] = task
-        inFlightGenerations[cacheKey] = generation
+        inFlightTasks[context] = task
+        inFlightGenerations[context] = generation
 
         do {
             let result = try await task.value
-            if inFlightGenerations[cacheKey] == generation {
-                inFlightTasks.removeValue(forKey: cacheKey)
-                inFlightGenerations.removeValue(forKey: cacheKey)
+            if inFlightGenerations[context] == generation {
+                inFlightTasks.removeValue(forKey: context)
+                inFlightGenerations.removeValue(forKey: context)
             }
             return result
         } catch {
-            if inFlightGenerations[cacheKey] == generation {
-                inFlightTasks.removeValue(forKey: cacheKey)
-                inFlightGenerations.removeValue(forKey: cacheKey)
+            if inFlightGenerations[context] == generation {
+                inFlightTasks.removeValue(forKey: context)
+                inFlightGenerations.removeValue(forKey: context)
             }
             throw error
         }
     }
 
-    // MARK: - Fetch
-
-    private func executeFetch(
-        experimentKey: String,
+    private func executeEvaluate(
         context: CacheContext,
-        cacheKey: AssignmentCacheKey,
         generation: UInt64
-    ) async throws -> AppActorExperimentAssignment? {
-        let result = try await client.postExperimentAssignment(
-            experimentKey: experimentKey,
+    ) async throws -> [String: AppActorExperimentAssignment] {
+        let result = try await client.evaluateExperiments(
             appUserId: context.appUserId,
             appVersion: context.appVersion,
             country: context.country
         )
-        try ensureFetchStillCurrent(cacheKey: cacheKey, generation: generation)
+        try ensureFetchStillCurrent(context: context, generation: generation)
 
         guard case .success(let dto, let requestId, let signatureVerified) = result else {
-            return nil
+            return [:]
         }
         lastRequestId = requestId
 
-        if dto.inExperiment,
-           let experiment = dto.experiment,
-           let variant = dto.variant,
-           let assignedAt = dto.assignedAt {
+        var mapped: [String: AppActorExperimentAssignment] = [:]
+        mapped.reserveCapacity(dto.assignments.count)
 
+        for (lookupKey, entry) in dto.assignments {
+            guard entry.inExperiment,
+                  let experiment = entry.experiment,
+                  let variant = entry.variant,
+                  let assignedAt = entry.assignedAt else {
+                continue
+            }
             let assignment = AppActorExperimentAssignment(
                 experimentId: experiment.id,
                 experimentKey: experiment.key,
@@ -272,116 +306,96 @@ actor AppActorExperimentManager {
                 variantKey: variant.key,
                 payload: variant.payload,
                 valueType: AppActorConfigValueType(rawValue: variant.valueType) ?? .string,
-                assignedAt: assignedAt
+                assignedAt: assignedAt,
+                target: AppActorExperimentTarget(dto: variant.target),
+                isHoldout: variant.isHoldout ?? false,
+                exposureMode: experiment.exposureMode,
+                shouldReportExposure: experiment.shouldReportExposure ?? false
             )
-
-            try await storeAssignment(
-                CachedAssignment(assignment: CodableAssignment.from(assignment), cachedAt: dateProvider()),
-                forKey: experimentKey,
-                context: context,
-                verified: signatureVerified,
-                cacheKey: cacheKey,
-                generation: generation
-            )
-
-            Log.sdk.info("Experiment '\(experimentKey)' → variant '\(variant.key)'")
-            return assignment
-        } else {
-            // User not in experiment — cache the nil result to avoid re-fetching
-            try await storeAssignment(
-                CachedAssignment(assignment: nil, cachedAt: dateProvider()),
-                forKey: experimentKey,
-                context: context,
-                cacheKey: cacheKey,
-                generation: generation
-            )
-
-            let reason = dto.reason ?? "unknown"
-            Log.sdk.info("Experiment '\(experimentKey)' → not in experiment (reason: \(reason))")
-            return nil
+            mapped[lookupKey] = assignment
         }
+
+        let batch = CachedBatch(assignments: mapped, cachedAt: dateProvider())
+        try await storeBatch(batch, context: context, verified: signatureVerified, generation: generation)
+        Log.sdk.info("Evaluated \(dto.assignments.count) experiment(s); enrolled in \(mapped.count)")
+        return mapped
     }
 
     // MARK: - Disk Persistence
 
-    /// Adds one assignment to the context's blob, in memory and on disk.
-    ///
-    /// The blob is written whole, so the context's map starts from the one on disk: a map never
-    /// loaded from it would erase what earlier sessions saved. The key goes into the map as it is
-    /// after every await, never into a copy taken before one, which would drop a key a
-    /// concurrent fetch added meanwhile. It is published to memory before the write so that a
-    /// concurrent write carries it too; a clear that wins during the write removes it from memory
-    /// as well, and the file is removed.
-    private func storeAssignment(
-        _ entry: CachedAssignment,
-        forKey experimentKey: String,
+    private func storeBatch(
+        _ batch: CachedBatch,
         context: CacheContext,
-        verified: Bool = false,
-        cacheKey: AssignmentCacheKey,
+        verified: Bool,
         generation: UInt64
     ) async throws {
-        if cachedAssignmentsByContext[context] == nil,
-           let persisted = await loadAllFromDisk(context: context) {
-            try ensureFetchStillCurrent(cacheKey: cacheKey, generation: generation)
-            cachedAssignmentsByContext[context] = persisted.merging(cachedAssignmentsByContext[context] ?? [:]) { _, inMemory in inMemory }
-        }
-        try ensureFetchStillCurrent(cacheKey: cacheKey, generation: generation)
-        cachedAssignmentsByContext[context, default: [:]][experimentKey] = entry
-        let resource = resource(for: context)
-        await etagManager.storeFresh(cachedAssignmentsByContext[context] ?? [:], for: resource, eTag: nil, verified: verified)
+        try ensureFetchStillCurrent(context: context, generation: generation)
+        cachedBatchesByContext[context] = batch
+        let res = resource(for: context)
+        await etagManager.storeFresh(batch, for: res, eTag: nil, verified: verified)
         do {
-            try ensureFetchStillCurrent(cacheKey: cacheKey, generation: generation)
+            try ensureFetchStillCurrent(context: context, generation: generation)
         } catch {
-            await etagManager.clear(resource)
+            cachedBatchesByContext.removeValue(forKey: context)
+            await etagManager.clear(res)
             throw error
         }
         lastCacheContext = context
     }
 
-    /// Persists all cached assignments to disk as a single JSON blob.
-    private func persistToDisk(context: CacheContext, verified: Bool = false) async {
-        let assignments = cachedAssignmentsByContext[context] ?? [:]
-        guard !assignments.isEmpty else {
-            await etagManager.clear(resource(for: context))
-            return
-        }
-        await etagManager.storeFresh(assignments, for: resource(for: context), eTag: nil, verified: verified)
-    }
-
-    /// Loads a specific experiment assignment from disk cache, distinguishing
-    /// "key not in cache" (returns nil) from "cached nil assignment" (returns (true, nil)).
-    /// - Returns: `(keyFound: Bool, assignment: AppActorExperimentAssignment?)` or nil if cache miss.
-    private func loadFromDiskCacheWithPresence(
-        experimentKey: String,
+    private func storeOfflineFallback(
+        _ batch: CachedBatch,
         context: CacheContext,
-        cacheKey: AssignmentCacheKey,
         generation: UInt64
-    ) async throws -> (Bool, AppActorExperimentAssignment?)? {
-        try ensureFetchStillCurrent(cacheKey: cacheKey, generation: generation)
-        guard let entry = await etagManager.cached(
-            [String: CachedAssignment].self,
-            for: resource(for: context)
-        ) else {
-            return nil
-        }
-        try ensureFetchStillCurrent(cacheKey: cacheKey, generation: generation)
-        guard let cached = entry.value[experimentKey] else { return nil }
+    ) throws {
+        try ensureFetchStillCurrent(context: context, generation: generation)
+        cachedBatchesByContext[context] = batch
         lastCacheContext = context
-        // Key exists in cache — return (true, assignment-or-nil)
-        return (true, cached.assignment?.toPublic())
     }
 
-    /// Loads all cached assignments from disk.
-    private func loadAllFromDisk(context: CacheContext) async -> [String: CachedAssignment]? {
-        lastCacheContext = context
-        guard let entry = await etagManager.cached(
-            [String: CachedAssignment].self,
-            for: resource(for: context)
-        ) else {
+    private func loadBatchFromDisk(context: CacheContext) async -> CachedBatch? {
+        guard let entry = await etagManager.cached(CachedBatch.self, for: resource(for: context)) else {
             return nil
         }
         return entry.value
     }
+
+    // MARK: - Exposure Dedup Storage Helpers
+
+    private static func exposureDedupKey(appUserId: String, assignment: AppActorExperimentAssignment) -> String {
+        "\(appUserId):\(assignment.experimentId):\(assignment.variantId):\(assignment.assignedAt)"
+    }
+
+    private func hydrateReportedExposuresIfNeeded() {
+        guard !didHydrateReportedExposures else { return }
+        didHydrateReportedExposures = true
+        guard let raw = storage?.string(forKey: AppActorPaymentStorageKey.reportedExperimentExposures),
+              let data = raw.data(using: .utf8),
+              let decoded = try? JSONDecoder().decode([String].self, from: data) else {
+            return
+        }
+        reportedExposureKeys.formUnion(decoded)
+    }
+
+    private func markExposureReported(_ key: String) {
+        reportedExposureKeys.insert(key)
+        guard let storage else { return }
+        var ordered = (storage.string(forKey: AppActorPaymentStorageKey.reportedExperimentExposures)
+            .flatMap { $0.data(using: .utf8) }
+            .flatMap { try? JSONDecoder().decode([String].self, from: $0) }) ?? []
+        if !ordered.contains(key) {
+            ordered.append(key)
+        }
+        if ordered.count > Self.maxPersistedExposures {
+            ordered.removeFirst(ordered.count - Self.maxPersistedExposures)
+        }
+        if let encoded = try? JSONEncoder().encode(ordered),
+           let raw = String(data: encoded, encoding: .utf8) {
+            storage.set(raw, forKey: AppActorPaymentStorageKey.reportedExperimentExposures)
+        }
+    }
+
+    // MARK: - Context Helpers
 
     private func normalizedContext(appUserId: String, appVersion: String?, country: String?) -> CacheContext {
         CacheContext(
@@ -401,9 +415,9 @@ actor AppActorExperimentManager {
         .experimentsContext(appUserId: context.appUserId, appVersion: context.appVersion, country: context.country)
     }
 
-    private func ensureFetchStillCurrent(cacheKey: AssignmentCacheKey, generation: UInt64) throws {
+    private func ensureFetchStillCurrent(context: CacheContext, generation: UInt64) throws {
         try Task.checkCancellation()
-        guard inFlightGenerations[cacheKey] == generation else {
+        guard inFlightGenerations[context] == generation else {
             throw CancellationError()
         }
     }

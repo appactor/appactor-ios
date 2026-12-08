@@ -73,7 +73,8 @@ extension AppActor {
         }
 
         let offlineNonSubscriptions = await customerManager?.derivedNonSubscriptionsFromStoreKit(
-            offeringsManager: offeringsManager
+            offeringsManager: offeringsManager,
+            appUserId: expectedAppUserId
         ) ?? [:]
         guard !offlineKeys.isEmpty || !offlineNonSubscriptions.isEmpty else {
             return nil
@@ -110,10 +111,19 @@ extension AppActor {
         // Only seed when nothing real is published yet (avoid racing/downgrading bootstrap).
         guard customerInfo.appUserId == nil else { return }
 
-        // 1. Disk cache (survives relaunch) — renders premium instantly.
+        // 1. Disk cache (survives relaunch within offline grace) — renders active premium instantly.
         if let cached = await manager.cachedInfo(appUserId: appUserId) {
-            publishLaunchSeed(cached, expectedAppUserId: appUserId)
-            return
+            if !cached.activeEntitlementKeys.isEmpty {
+                publishLaunchSeed(cached, expectedAppUserId: appUserId)
+                return
+            }
+            // Cached snapshot has no active entitlements (e.g. expired while offline):
+            // check StoreKit 2 first in case a renewal happened offline.
+            let offlineKeys = await manager.activeEntitlementKeysOffline(appUserId: appUserId)
+            if offlineKeys.isEmpty {
+                publishLaunchSeed(cached, expectedAppUserId: appUserId)
+                return
+            }
         }
 
         // 2. Cache miss (e.g. reinstall) → derive from StoreKit so premium still shows. No
@@ -153,6 +163,7 @@ extension AppActor {
 
         if activeEntitlementsChanged {
             self.paymentRemoteConfigs = nil
+            self.paymentCachedExperiments = [:]
             if let remoteConfigManager {
                 await remoteConfigManager.clearCache(appUserId: expectedAppUserId)
             }

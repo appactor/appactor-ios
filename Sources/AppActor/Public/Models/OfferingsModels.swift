@@ -145,8 +145,11 @@ public struct AppActorOfferings: Sendable, Codable {
     /// The current (default) offering, if set.
     public let current: AppActorOffering?
 
-    /// All offerings keyed by their server `id`. For a lookup by key use ``offering(_:)`` or
-    /// the subscript; for a list use ``allOfferings``.
+    /// All offerings keyed by their developer-defined ``AppActorOffering/offeringKey``
+    /// (falling back to server `id` when no lookup key is set).
+    ///
+    /// Matches ``offering(_:)`` and the `offerings["key"]` subscript. For a list sorted with
+    /// current first, use ``allOfferings``.
     public let all: [String: AppActorOffering]
 
     /// Every offering as a list: the current one first, then by ``AppActorOffering/offeringKey``.
@@ -165,9 +168,9 @@ public struct AppActorOfferings: Sendable, Codable {
     /// How this offerings data was verified.
     public let verification: AppActorVerificationResult
 
-    /// Returns the offering with the given ID, or `nil`.
+    /// Returns the offering with the given server ID, or `nil`.
     public func offering(id: String) -> AppActorOffering? {
-        all[id]
+        all.values.first { $0.id == id } ?? all[id]
     }
 
     /// Returns the offering with the given ``AppActorOffering/offeringKey``, or `nil`.
@@ -176,7 +179,7 @@ public struct AppActorOfferings: Sendable, Codable {
     /// let onboarding = offerings.offering("onboarding")
     /// ```
     public func offering(_ offeringKey: String) -> AppActorOffering? {
-        all.values.first { $0.offeringKey == offeringKey }
+        all[offeringKey] ?? all.values.first { $0.offeringKey == offeringKey }
     }
 
     /// `offerings["onboarding"]` — same as ``offering(_:)``.
@@ -193,7 +196,13 @@ public struct AppActorOfferings: Sendable, Codable {
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         self.current = try container.decodeIfPresent(AppActorOffering.self, forKey: .current)
-        self.all = try container.decode([String: AppActorOffering].self, forKey: .all)
+        let decodedAll = try container.decode([String: AppActorOffering].self, forKey: .all)
+        var keyedAll: [String: AppActorOffering] = [:]
+        keyedAll.reserveCapacity(decodedAll.count)
+        for (_, offering) in decodedAll {
+            keyedAll[offering.offeringKey] = offering
+        }
+        self.all = keyedAll
         self.productEntitlements = try container.decodeIfPresent([String: [String]].self, forKey: .productEntitlements)
         self.verification = (try? container.decodeIfPresent(AppActorVerificationResult.self, forKey: .verification)) ?? .notRequested
     }
@@ -216,5 +225,38 @@ public struct AppActorOfferings: Sendable, Codable {
         self.all = all
         self.productEntitlements = productEntitlements
         self.verification = verification
+    }
+
+    /// Returns a copy where the offering matching `targetOfferingId` is promoted to ``current``
+    /// (`isCurrent == true`), keeping every entry in ``all`` intact.
+    func applyingExperimentOfferingOverride(targetOfferingId: String?) -> AppActorOfferings {
+        guard let targetOfferingId, !targetOfferingId.isEmpty,
+              let matched = offering(id: targetOfferingId) else {
+            return self
+        }
+        var updatedAll: [String: AppActorOffering] = [:]
+        updatedAll.reserveCapacity(all.count)
+        var promotedCurrent: AppActorOffering?
+        for (key, offering) in all {
+            let isSelected = (offering.id == matched.id)
+            let updated = AppActorOffering(
+                id: offering.id,
+                displayName: offering.displayName,
+                isCurrent: isSelected,
+                lookupKey: offering.lookupKey,
+                metadata: offering.metadata,
+                packages: offering.packages
+            )
+            updatedAll[key] = updated
+            if isSelected {
+                promotedCurrent = updated
+            }
+        }
+        return AppActorOfferings(
+            current: promotedCurrent ?? matched,
+            all: updatedAll,
+            productEntitlements: productEntitlements,
+            verification: verification
+        )
     }
 }

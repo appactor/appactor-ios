@@ -50,17 +50,15 @@ final class ASAEnableTests: XCTestCase {
         XCTAssertNil(appactor.asaManager)
     }
 
-    // MARK: - Guard: Bootstrap Not Complete
+    // MARK: - Guard: Succeeds Right After Configure Before Bootstrap Completes
 
-    func testEnableASAThrowsWhenBootstrapNotComplete() {
+    func testEnableASASucceedsBeforeBootstrapCompletes() throws {
         let config = AppActorPaymentConfiguration(apiKey: "pk_test_asa_boot")
         appactor.configureForTesting(config: config, client: mockClient, storage: storage)
         appactor.isBootstrapComplete = false
 
-        XCTAssertThrowsError(try appactor.enableAppleSearchAdsTracking()) { error in
-            XCTAssertTrue(error is AppActorError)
-        }
-        XCTAssertNil(appactor.asaManager)
+        try appactor.enableAppleSearchAdsTracking()
+        XCTAssertNotNil(appactor.asaManager)
     }
 
     // MARK: - Guard: Already Enabled (Idempotent)
@@ -127,14 +125,12 @@ final class ASAEnableTests: XCTestCase {
         let deferred = await manager.performAttributionIfNeeded()
         XCTAssertNil(deferred, "Initial attribution should defer while appUserId is unavailable")
         XCTAssertEqual(mockClient.attributionCalls.count, 0)
-        XCTAssertEqual(mockClient.identifyCalls.count, 0)
 
         storage.setAppUserId("recovered-user")
 
         await appactor.runForegroundMaintenance()
 
         XCTAssertEqual(mockClient.attributionCalls.count, 1, "Foreground maintenance should retry deferred attribution once appUserId is available")
-        XCTAssertEqual(mockClient.identifyCalls.count, 0, "Foreground retry should not re-enter identify under RC-style identity")
         XCTAssertEqual(mockClient.attributionCalls.first?.userId, "recovered-user")
     }
 

@@ -72,7 +72,7 @@ final class CustomerInfoTests: XCTestCase {
                     isActive: true,
                     productID: "com.test.annual",
                     originalPurchaseDate: Date(timeIntervalSince1970: 1700000000),
-                    expirationDate: Date(timeIntervalSince1970: 1731536000),
+                    expirationDate: Date(timeIntervalSince1970: 4_098_297_600),
                     ownershipType: .purchased,
                     periodType: .annual,
                     willRenew: true,

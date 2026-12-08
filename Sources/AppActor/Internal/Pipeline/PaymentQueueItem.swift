@@ -46,6 +46,9 @@ struct AppActorPaymentQueueItem: Codable, Sendable {
     /// The product identifier.
     let productId: String
 
+    /// Whether the product is a consumable IAP (`nil` for items persisted before this field was added).
+    var isConsumable: Bool? = nil
+
     /// The original transaction ID for subscription renewals.
     let originalTransactionId: String?
 
@@ -186,18 +189,25 @@ struct AppActorPaymentQueueItem: Codable, Sendable {
         "apple:\(transactionId)"
     }
 
-    /// The posted-ledger key for what this item would tell the server.
-    ///
-    /// `key` for the transaction itself. A JWS with a `revocationDate` (a refund or a Family
-    /// Sharing revoke) gets `revocationLedgerKey`: StoreKit re-delivers an already-posted
-    /// transaction that way, and the server processes the revocation only from the receipt.
-    /// Read from the JWS that gets posted, which `mergeFrom` replaces with the incoming one.
-    var ledgerKey: String {
-        let revocationDate = AppActorASATransactionSupport.decodeJWSPayload(jws)?["revocationDate"]
-        return revocationDate is NSNumber ? revocationLedgerKey : key
+    /// Builds a user-scoped posted-ledger key so switching users on the same device
+    /// never suppresses posts or restores for another account.
+    static func makeLedgerKey(appUserId: String, transactionId: String, isRevoked: Bool = false) -> String {
+        let base = "\(appUserId):apple:\(transactionId)"
+        return isRevoked ? "\(base):revoked" : base
     }
 
-    var revocationLedgerKey: String { "\(key):revoked" }
+    /// The posted-ledger key for what this item would tell the server, scoped by `appUserId`.
+    var ledgerKey: String {
+        Self.makeLedgerKey(appUserId: appUserId, transactionId: transactionId, isRevoked: isRevokedInJWS)
+    }
+
+    var revocationLedgerKey: String {
+        Self.makeLedgerKey(appUserId: appUserId, transactionId: transactionId, isRevoked: true)
+    }
+
+    private var isRevokedInJWS: Bool {
+        AppActorASATransactionSupport.decodeJWSPayload(jws)?["revocationDate"] is NSNumber
+    }
 
     // MARK: - Merge
 
@@ -215,6 +225,7 @@ struct AppActorPaymentQueueItem: Codable, Sendable {
         lastSeenAt = incoming.lastSeenAt
         // Prefer non-nil purchase context from the richer source (e.g. purchase flow
         // re-enqueuing an item that arrived earlier via sweep with nil context).
+        if isConsumable == nil { isConsumable = incoming.isConsumable }
         if offeringId == nil { offeringId = incoming.offeringId }
         if packageId == nil { packageId = incoming.packageId }
         if shouldAdoptClientPurchaseContext(from: incoming.clientPurchaseContext) {

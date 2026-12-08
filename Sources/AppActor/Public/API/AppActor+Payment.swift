@@ -2,6 +2,9 @@ import Foundation
 #if canImport(UIKit)
 import UIKit
 #endif
+#if canImport(AppKit) && !targetEnvironment(macCatalyst)
+import AppKit
+#endif
 
 // MARK: - Payment Identity Extension
 
@@ -9,22 +12,19 @@ extension AppActor {
 
     // MARK: - Configuration
 
-    /// Configures the AppActor Payment identity module and runs the full bootstrap sequence.
+    /// Configures the AppActor Payment module and launches background bootstrap without blocking on the network.
     ///
-    /// Performs local setup (storage, client, managers) synchronously, immediately
-    /// establishes a local app user ID, then awaits the bootstrap sequence:
-    /// watcher start → offerings warm-up → sweep → drain+refresh.
-    ///
-    /// ASA attribution runs independently in the background and does **not** block this call.
+    /// Performs local setup (storage, client, managers), establishes or restores `appUserId`,
+    /// warms disk/StoreKit caches synchronously (zero network calls), and starts the background
+    /// bootstrap sequence (`Transaction.updates` watcher → offerings warm-up → unfinished sweep →
+    /// receipt drain + customer refresh → subscription status sync → experiments evaluation).
     ///
     /// If the app is launched before the first unlock after a reboot and no stored identity
-    /// can be read, this call waits until the device is unlocked: the stored app user ID
-    /// can't be read before then, and a new anonymous ID would split the user's purchases.
+    /// can be read, this call waits until the device is unlocked so a new anonymous ID is not
+    /// minted prematurely.
     ///
-    /// ```swift
-    /// await AppActor.configure(apiKey: "pk_YOUR_PUBLIC_API_KEY")
-    /// // Startup is complete here. A cached appUserId was reused or a new anonymous one was created.
-    /// ```
+    /// - Returns: Immediately once local identity and disk-cache warm complete. Check
+    ///   ``configurationError`` if configuration validation failed.
     public static func configure(
         apiKey: String,
         appUserId: String? = nil,
@@ -51,30 +51,52 @@ extension AppActor {
         await shared.configureAndStart(config)
     }
 
-    /// Configures and runs the startup sequence, after waiting out a startup still in flight.
+    /// Last validation error raised by ``configure(apiKey:appUserId:options:)``, if invalid
+    /// configuration left the SDK unconfigured. Cleared on successful configure or ``reset()``.
+    public var configurationError: AppActorError? {
+        paymentContext.configurationError
+    }
+
+    /// Configures local SDK state and spawns the background startup sequence without blocking
+    /// the caller on network timeouts.
     ///
-    /// A cancelled configure() keeps `.configured` until its startup sees the cancellation and
-    /// reverts to `.idle`, so a configure() in that window (a SwiftUI `.task(id:)` restarted by an
-    /// id change, whichever order SwiftUI cancels and starts them in) waits for it to settle and
-    /// then decides: after a revert it configures, otherwise it is ignored as before.
+    /// If an already-cancelled startup is currently tearing down back to `.idle`, this waits
+    /// until the revert settles so a rapid SwiftUI `.task` restart is not dropped. Healthy
+    /// concurrent startups are not waited on and hit the standard `.configured` guard.
     func configureAndStart(
         _ config: AppActorPaymentConfiguration,
         testClient: (any AppActorPaymentClientProtocol)? = nil
     ) async {
-        // Again after each wake: another waiter may have configured, and its startup be in flight.
         let resets = paymentContext.resetCount
-        while paymentLifecycle == .configured, !isBootstrapComplete {
+        while paymentLifecycle == .configured,
+              paymentContext.isRevertingStartup || (paymentContext.startupTask?.isCancelled ?? false) {
             await waitForStartupToSettle()
             if Task.isCancelled { return }
         }
-        // A reset() while it waited came after it: configuring now would bring back a session
-        // reset() wiped. Ignored, as a configure() during reset() is.
         guard paymentContext.resetCount == resets else {
             Log.sdk.warn("configure() waited out a startup that reset() ended — ignored. Call configure() again.")
             return
         }
         guard configureInternal(config, testClient: testClient) else { return }
-        await runStartupSequence()
+
+        let session = sessionGeneration
+        if let processor = paymentProcessor, let storage = paymentStorage {
+            await processor.reassignUnpostedItemsWithRejectedAppUserId(to: storage.ensureAppUserId())
+        }
+        await wireReceiptCustomerInfoUpdateHandler()
+        await seedCustomerInfoFromCacheOnLaunch()
+        await seedExperimentsFromCacheOnLaunch()
+
+        guard !Task.isCancelled, isSessionCurrent(session), paymentLifecycle == .configured else {
+            await revertLifecycleIfCancelled(session: session)
+            settleStartup()
+            return
+        }
+
+        paymentContext.startupTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.runStartupSequence()
+        }
     }
 
     /// Returns `true` if configuration succeeded, `false` if guards rejected it.
@@ -82,10 +104,12 @@ extension AppActor {
     func configureInternal(_ config: AppActorPaymentConfiguration, testClient: (any AppActorPaymentClientProtocol)? = nil) -> Bool {
         if let validationError = config.validationError {
             let description = validationError.errorDescription ?? validationError.message ?? "Invalid AppActor configuration."
+            paymentContext.configurationError = validationError
             Log.sdk.error("configure() validation failed: \(description)")
-            assertionFailure(description)
+            NSLog("[AppActor] Invalid configuration (SDK remains unconfigured): %@", description)
             return false
         }
+        paymentContext.configurationError = nil
 
         // Guard: state machine — only transition from .idle → .configured
         switch paymentLifecycle {
@@ -147,7 +171,7 @@ extension AppActor {
         self.remoteConfigManager = AppActorRemoteConfigManager(client: client, etagManager: etagManager)
 
         // Initialize experiment manager
-        self.experimentManager = AppActorExperimentManager(client: client, etagManager: etagManager)
+        self.experimentManager = AppActorExperimentManager(client: client, etagManager: etagManager, storage: storage)
 
         // Initialize payment pipeline
         let queueStore = AppActorAtomicJSONQueueStore()
@@ -161,6 +185,7 @@ extension AppActor {
             silentSyncFetcher: silentSyncFetcher
         )
         self.storeKitSilentSyncFetcher = silentSyncFetcher
+        self.subscriptionStatusSyncCoordinator = AppActorSubscriptionStatusSyncCoordinator(storage: storage)
 
         // Establish the canonical local identity synchronously so configure()
         // returns with appUserId/isAnonymous immediately usable.
@@ -176,6 +201,7 @@ extension AppActor {
             || (publishedAppUserId != nil && publishedAppUserId != storage.currentAppUserId) {
             customerInfo = .empty
             paymentRemoteConfigs = nil
+            paymentCachedExperiments = [:]
         }
         storage.ensureAppAccountToken()
         storage.clearLegacyIdentityState()
@@ -193,14 +219,15 @@ extension AppActor {
         return true
     }
 
-    /// Registers NotificationCenter observers for background/foreground transitions.
-    /// Removes any previous observers to avoid duplicates on re-configure.
+    /// Registers NotificationCenter observers for background/foreground transitions across
+    /// both iOS/tvOS (UIKit) and macOS (AppKit). Removes any previous observers first.
     func registerLifecycleObservers() {
-        // Remove previous observers
         for observer in lifecycleObservers {
             NotificationCenter.default.removeObserver(observer)
         }
         lifecycleObservers = []
+
+        var registered: [NSObjectProtocol] = []
 
         #if canImport(UIKit) && !os(watchOS)
         let bgObserver = NotificationCenter.default.addObserver(
@@ -208,37 +235,66 @@ extension AppActor {
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            guard let self, let manager = self.offeringsManager else { return }
-            Task { await manager.setBackground(true) }
-            self.stalenessTimerTask?.cancel()
-            self.stalenessTimerTask = nil
-            Log.sdk.debug("App entered background — offerings TTL set to 24h, staleness timer stopped")
+            MainActor.assumeIsolated {
+                self?.handleDidEnterBackground()
+            }
         }
-
         let fgObserver = NotificationCenter.default.addObserver(
-            forName: UIApplication.willEnterForegroundNotification,
+            forName: UIApplication.didBecomeActiveNotification,
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            guard let self, self.paymentLifecycle == .configured,
-                  self.isBootstrapComplete else { return }
-            if let manager = self.offeringsManager {
-                Task { await manager.setBackground(false) }
+            MainActor.assumeIsolated {
+                self?.handleDidBecomeActive()
             }
-            // Cancel any previous foreground task before starting a new one.
-            // Track this task so reset() can cancel+await it for
-            // deterministic shutdown (prevents stale writes during reset).
-            self.foregroundTask?.cancel()
-            self.foregroundTask = Task { [weak self] in
-                guard let self else { return }
-                await self.runForegroundMaintenance()
-            }
-            Log.sdk.debug("App entering foreground — offerings TTL set to 5m, draining receipts")
-            self.startStalenessTimer()
         }
-
-        lifecycleObservers = [bgObserver, fgObserver]
+        registered.append(contentsOf: [bgObserver, fgObserver])
+        #elseif canImport(AppKit) && !targetEnvironment(macCatalyst)
+        let bgObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didResignActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.handleDidEnterBackground()
+            }
+        }
+        let fgObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.handleDidBecomeActive()
+            }
+        }
+        registered.append(contentsOf: [bgObserver, fgObserver])
         #endif
+
+        lifecycleObservers = registered
+    }
+
+    private func handleDidEnterBackground() {
+        if let manager = offeringsManager {
+            Task { await manager.setBackground(true) }
+        }
+        stalenessTimerTask?.cancel()
+        stalenessTimerTask = nil
+        Log.sdk.debug("App entered background — offerings TTL set to 24h, staleness timer stopped")
+    }
+
+    private func handleDidBecomeActive() {
+        guard paymentLifecycle == .configured, isBootstrapComplete else { return }
+        if let manager = offeringsManager {
+            Task { await manager.setBackground(false) }
+        }
+        foregroundTask?.cancel()
+        foregroundTask = Task { [weak self] in
+            guard let self else { return }
+            await self.runForegroundMaintenance()
+        }
+        Log.sdk.debug("App became active — offerings TTL set to 5m, running foreground sync")
+        startStalenessTimer()
     }
 
     /// Starts (or restarts) the periodic staleness timer for long foreground sessions.
@@ -263,8 +319,12 @@ extension AppActor {
     }
 
     /// Runs the foreground maintenance sequence shared by lifecycle notifications
-    /// and tests that need to validate foreground behavior without UIKit hooks.
-    func runForegroundMaintenance() async {
+    /// and tests that need to validate foreground behavior without UIKit/AppKit hooks.
+    func runForegroundMaintenance(force: Bool = false) async {
+        guard !paymentContext.isForegroundMaintenanceInFlight else { return }
+        paymentContext.isForegroundMaintenanceInFlight = true
+        defer { paymentContext.isForegroundMaintenanceInFlight = false }
+
         // Retry deferred ASA work using the current local app user ID.
         if let asaManager = self.asaManager {
             await asaManager.performAttributionIfNeeded()
@@ -273,13 +333,27 @@ extension AppActor {
         }
         guard !Task.isCancelled else { return }
 
-        // Always drain pending receipts on foreground
+        // Throttled unfinished sweep on foreground return so missed/external transactions are surfaced
+        if let watcher = self.transactionWatcher {
+            await watcher.sweepUnfinishedIfNeeded(
+                minimumInterval: force ? 0 : AppActorTransactionWatcher.foregroundSweepCooldown
+            )
+        }
+        guard !Task.isCancelled else { return }
+
+        // Drain pending receipts on foreground
         if let processor = self.paymentProcessor {
             if let appUserId = paymentStorage?.currentAppUserId {
                 await processor.reassignUnpostedItemsWithRejectedAppUserId(to: appUserId)
             }
             await processor.drainAll()
         }
+        guard !Task.isCancelled else { return }
+
+        // Inspect Product.SubscriptionInfo.status + signedRenewalInfo + revocations for webhook-less changes
+        await syncSubscriptionStatusesOnLifecycle(force: force)
+        guard !Task.isCancelled else { return }
+
         try? await flushPendingCustomerAttributeWritesForAllUsers()
         guard !Task.isCancelled else { return }
 
@@ -296,70 +370,37 @@ extension AppActor {
         }
     }
 
-    // MARK: - Identify
-
-    /// Identifies the current user with the payment backend for internal bootstrap flows.
-    ///
-    /// If no `app_user_id` is stored, generates an anonymous one.
-    /// Sends device metadata for tracking.
-    ///
-    /// - Returns: The server-authoritative `AppActorCustomerInfo` with entitlements and subscriptions.
-    @discardableResult
-    func identify() async throws -> AppActorCustomerInfo {
-        guard paymentLifecycle == .configured else {
-            throw AppActorError.notConfigured
+    func syncSubscriptionStatusesOnLifecycle(force: Bool = false) async {
+        guard paymentLifecycle == .configured,
+              let coordinator = subscriptionStatusSyncCoordinator,
+              let client = paymentClient,
+              let customerManager,
+              let silentSyncFetcher = storeKitSilentSyncFetcher,
+              let storage = paymentStorage,
+              let appUserId = storage.currentAppUserId else {
+            return
         }
-        guard let client = paymentClient, let storage = paymentStorage,
-              paymentConfig != nil else {
-            throw AppActorError.notConfigured
-        }
-
-        // Ensure IDs exist
-        let currentId = storage.ensureAppUserId()
-
-        // Ensure appAccountToken exists for StoreKit purchase binding
-        storage.ensureAppAccountToken()
-
-        let resolved = AppActorAutoDeviceInfo.resolve(
-            override: nil,
-            sdkVersion: AppActorSDK.version
+        let session = sessionGeneration
+        let offeringsSnapshot = paymentOfferings ?? paymentContext.baseOfferings
+        let knownGroupIds = Set(
+            (offeringsSnapshot?.all.values.flatMap(\.packages).compactMap(\.subscriptionGroupId)) ?? []
         )
-
-        let request = AppActorIdentifyRequest(
-            appUserId: currentId,
-            platform: resolved.platform,
-            appVersion: resolved.appVersion,
-            sdkVersion: resolved.sdkVersion,
-            deviceLocale: resolved.deviceLocale,
-            deviceModel: resolved.deviceModel,
-            osVersion: resolved.osVersion,
-            platformFlavor: paymentConfig?.options.platformFlavor,
-            platformVersion: paymentConfig?.options.platformVersion
-        )
-
-        let result = try await client.identify(request)
-
-        // Track request_id
-        storage.setLastRequestId(result.requestId)
-
-        // Server may normalize the app_user_id — overwrite if different
-        if result.appUserId != currentId {
-            storage.setAppUserId(result.appUserId)
+        if let updated = await coordinator.syncIfNeeded(
+            appUserId: appUserId,
+            expectedAppAccountToken: storage.appAccountToken,
+            knownGroupIds: knownGroupIds,
+            silentSyncFetcher: silentSyncFetcher,
+            client: client,
+            processor: paymentProcessor,
+            customerManager: customerManager,
+            force: force,
+            isIdentityCurrent: { @MainActor [weak self] in
+                guard let self else { return false }
+                return self.isSessionCurrent(session) && self.paymentStorage?.currentAppUserId == appUserId
+            }
+        ) {
+            await setCustomerInfoIfIdentityMatches(updated, expectedAppUserId: appUserId)
         }
-
-        // Seed customer cache with the snapshot from identify
-        // so that subsequent calls can benefit from ETag/304 responses
-        let verification = AppActorVerificationResult.from(signatureVerified: result.signatureVerified)
-        let verifiedInfo = result.customerInfo.withVerification(verification)
-
-        if let manager = customerManager {
-            await manager.seedCache(info: verifiedInfo, eTag: result.customerETag, appUserId: result.appUserId, verified: result.signatureVerified)
-        }
-
-        self.customerInfo = verifiedInfo
-        Log.identity.debug("Identified as \(String(result.appUserId.prefix(8)))…")
-        Log.identity.info("👤 Identity established")
-        return verifiedInfo
     }
 
     // MARK: - Login
@@ -430,6 +471,9 @@ extension AppActor {
         let etagMgr = paymentETagManager
         let rcManager = remoteConfigManager
         let expManager = experimentManager
+        foregroundTask?.cancel()
+        await customerManager?.cancelInFlight()
+        await paymentProcessor?.clearPostedLedger(forAppUserId: currentId)
         await etagMgr?.clear(.customer(appUserId: currentId))
         for appUserId in Set([currentId, loginResult.appUserId]) {
             await rcManager?.clearCache(appUserId: appUserId)
@@ -453,6 +497,10 @@ extension AppActor {
         storage.clearAppAccountToken()
         storage.ensureAppAccountToken()
         self.paymentRemoteConfigs = nil
+        self.paymentCachedExperiments = [:]
+        if let base = paymentContext.baseOfferings {
+            self.paymentOfferings = base
+        }
 
         let loginVerification = AppActorVerificationResult.from(signatureVerified: loginResult.signatureVerified)
         let verifiedLoginInfo = loginResult.customerInfo.withVerification(loginVerification)
@@ -505,8 +553,13 @@ extension AppActor {
         }
 
         // Buffer incoming transactions during identity transition
-        if let watcher = transactionWatcher {
-            await watcher.beginIdentityTransition(appUserId: storage.ensureAppUserId())
+        let session = sessionGeneration
+        let watcher = transactionWatcher
+        await watcher?.beginIdentityTransition(appUserId: storage.ensureAppUserId())
+
+        func sessionEnded() async -> AppActorError {
+            await endIdentityTransition(of: watcher)
+            return AppActorError.notConfigured
         }
 
         do {
@@ -517,31 +570,35 @@ extension AppActor {
             }
             try await flushCustomerAttributesBestEffortBeforeIdentityTransition(appUserId: storage.ensureAppUserId())
         } catch {
-            if let watcher = transactionWatcher {
-                await watcher.endIdentityTransition()
-            }
+            await endIdentityTransition(of: watcher)
             throw error
         }
+        guard isSessionCurrent(session) else { throw await sessionEnded() }
 
         // Clear user-specific caches on identity switch.
         // Offerings are project-level and preserved across identity changes.
         let currentId = storage.currentAppUserId ?? ""
-        // A customer fetch still in flight for this user would write their cache back after the
-        // delete below, fresh for another 24 h.
+        // A customer or foreground fetch still in flight for this user would write their cache
+        // or fingerprints back after the deletes below.
+        let etagMgr = paymentETagManager
+        let rcManager = remoteConfigManager
+        let expManager = experimentManager
+        foregroundTask?.cancel()
         await customerManager?.cancelInFlight()
-        if let etagMgr = paymentETagManager {
-            await etagMgr.clear(.customer(appUserId: currentId))
-        }
-        if let rcManager = remoteConfigManager {
-            await rcManager.clearCache(appUserId: currentId)
-        }
-        if let expManager = experimentManager {
-            await expManager.clearCache(appUserId: currentId)
-        }
+        await paymentProcessor?.clearPostedLedger(forAppUserId: currentId.isEmpty ? nil : currentId)
+        await etagMgr?.clear(.customer(appUserId: currentId))
+        await rcManager?.clearCache(appUserId: currentId)
+        await expManager?.clearCache(appUserId: currentId)
+        guard isSessionCurrent(session) else { throw await sessionEnded() }
         if !currentId.isEmpty {
             storage.setAutomaticProfileContextFingerprint(nil, appUserId: currentId)
+            AppActorSubscriptionStatusSyncCoordinator.clearFingerprints(storage: storage, appUserId: currentId)
         }
         self.paymentRemoteConfigs = nil
+        self.paymentCachedExperiments = [:]
+        if let base = paymentContext.baseOfferings {
+            self.paymentOfferings = base
+        }
 
         // Rotate appAccountToken for the new local identity.
         storage.clearAppAccountToken()
@@ -557,9 +614,7 @@ extension AppActor {
         Log.identity.info("👤 Logout complete")
 
         // End identity transition — flush buffered transactions with their captured appUserId
-        if let watcher = transactionWatcher {
-            await watcher.endIdentityTransition()
-        }
+        await endIdentityTransition(of: watcher)
 
         if let newAppUserId = storage.currentAppUserId {
             scheduleAutomaticProfileContextSyncAfterIdentityTransition(appUserId: newAppUserId)
@@ -605,6 +660,7 @@ extension AppActor {
         // until their retry cycle ends (about 96 s on a stalled network).
         asaTask?.cancel()
         foregroundTask?.cancel()
+        paymentContext.startupTask?.cancel()
         stalenessTimerTask?.cancel()
         offeringsPrefetchTask?.cancel()
         profileContextSyncTask?.cancel()
@@ -612,11 +668,15 @@ extension AppActor {
         await offeringsManager?.cancelInFlight()
         await asaTask?.value
         await foregroundTask?.value
+        await paymentContext.startupTask?.value
         await stalenessTimerTask?.value
         await offeringsPrefetchTask?.value
         await profileContextSyncTask?.value
         asaTask = nil
         foregroundTask = nil
+        paymentContext.startupTask = nil
+        paymentContext.isRevertingStartup = false
+        paymentContext.configurationError = nil
         stalenessTimerTask = nil
         offeringsPrefetchTask = nil
         profileContextSyncTask = nil
@@ -646,6 +706,7 @@ extension AppActor {
         if let storage = paymentStorage {
             if let outgoingId = storage.currentAppUserId {
                 storage.setAutomaticProfileContextFingerprint(nil, appUserId: outgoingId)
+                AppActorSubscriptionStatusSyncCoordinator.clearFingerprints(storage: storage, appUserId: outgoingId)
             }
             storage.remove(forKey: AppActorPaymentStorageKey.appUserId)
             storage.remove(forKey: AppActorPaymentStorageKey.lastRequestId)
@@ -657,6 +718,7 @@ extension AppActor {
             storage.remove(forKey: AppActorPaymentStorageKey.customerAttributesQueue)
             storage.remove(forKey: AppActorPaymentStorageKey.pendingPurchaseContexts)
             storage.remove(forKey: AppActorPaymentStorageKey.foldedAnonymousAppUser)
+            storage.remove(forKey: AppActorPaymentStorageKey.reportedExperimentExposures)
             storage.clearLegacyIdentityState()
         }
 
@@ -668,7 +730,9 @@ extension AppActor {
         paymentClient = nil
         paymentStorage = nil
         paymentOfferings = nil
+        paymentContext.baseOfferings = nil
         paymentRemoteConfigs = nil
+        paymentCachedExperiments = [:]
         paymentETagManager = nil
 
         offeringsManager = nil
@@ -676,10 +740,13 @@ extension AppActor {
         remoteConfigManager = nil
         experimentManager = nil
         asaManager = nil
+        subscriptionStatusSyncCoordinator = nil
+        paymentContext.isForegroundMaintenanceInFlight = false
         customerAttributesManager.resetToDefaultStorage(clearQueue: true)
 
         AppActorAtomicJSONQueueStore.deletePersistedFile()
         AppActorASAFileEventStore.deletePersistedFile()
+        AppActorClock.reset()
 
         // ── Phase 4: State transition complete ──
         isBootstrapComplete = false

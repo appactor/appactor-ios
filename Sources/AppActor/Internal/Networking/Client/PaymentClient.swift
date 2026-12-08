@@ -4,7 +4,6 @@ import Foundation
 
 /// Abstraction for payment HTTP calls. Enables testing with mocks.
 protocol AppActorPaymentClientProtocol: Sendable {
-    func identify(_ request: AppActorIdentifyRequest) async throws -> AppActorIdentifyResult
     func login(_ request: AppActorLoginRequest) async throws -> AppActorLoginResult
     func getOfferings(eTag: String?) async throws -> AppActorOfferingsFetchResult
     func getCustomer(appUserId: String, eTag: String?) async throws -> AppActorCustomerFetchResult
@@ -18,7 +17,8 @@ protocol AppActorPaymentClientProtocol: Sendable {
     func patchAttribution(appUserId: String, request: AppActorUpdateAttributionRequest) async throws -> AppActorMutationResult
 
     // Experiments
-    func postExperimentAssignment(experimentKey: String, appUserId: String, appVersion: String?, country: String?) async throws -> AppActorExperimentFetchResult
+    func evaluateExperiments(appUserId: String, appVersion: String?, country: String?) async throws -> AppActorExperimentsEvaluateFetchResult
+    func postExperimentExposure(appUserId: String, request: AppActorExperimentExposureRequestDTO) async throws -> Bool
 
     // ASA (Apple Search Ads)
     func postASAAttribution(_ request: AppActorASAAttributionRequest) async throws -> AppActorASAAttributionResponseDTO
@@ -85,46 +85,6 @@ final class AppActorPaymentClient: AppActorPaymentClientProtocol, Sendable {
     }
 
     // MARK: - Public API
-
-    func identify(_ request: AppActorIdentifyRequest) async throws -> AppActorIdentifyResult {
-        let path = "/v1/payment/identify"
-        let url = baseURL.appendingPathComponent(path)
-        var urlRequest = URLRequest(url: url)
-        urlRequest.httpMethod = "POST"
-        urlRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        let nonce = applyAuth(to: &urlRequest, path: path)
-        urlRequest.httpBody = try encoder.encode(request)
-        urlRequest.timeoutInterval = 30
-
-        Log.network.debug("identify request → \(Self.loggedPath(path))")
-
-        return try await performRetryableRequest(urlRequest, path: path, sentNonce: nonce) { data, http, signatureVerified, requestId in
-            guard (200..<300).contains(http.statusCode) else {
-                throw AppActorError.serverError(httpStatus: http.statusCode, code: "UNEXPECTED_STATUS", message: nil, details: nil, requestId: requestId)
-            }
-            let dto: AppActorIdentifyResponseDTO
-            do {
-                dto = try self.decoder.decode(AppActorIdentifyResponseDTO.self, from: data)
-            } catch {
-                Log.network.error("Decode failed for \(Self.loggedPath(path)): \(error)")
-                throw AppActorError.decodingError(error, requestId: requestId)
-            }
-            let customerInfo = AppActorCustomerInfo(
-                dto: dto.customer,
-                appUserId: dto.appUserId,
-                requestDate: dto.requestDate,
-                requestId: dto.requestId
-            )
-            let responseETag = self.normalizeETag(http.value(forHTTPHeaderField: "ETag"))
-            return AppActorIdentifyResult(
-                appUserId: dto.appUserId,
-                customerInfo: customerInfo,
-                customerETag: responseETag,
-                requestId: dto.requestId ?? requestId,
-                signatureVerified: signatureVerified
-            )
-        }
-    }
 
     func login(_ request: AppActorLoginRequest) async throws -> AppActorLoginResult {
         let path = "/v1/payment/login"
@@ -212,8 +172,8 @@ final class AppActorPaymentClient: AppActorPaymentClientProtocol, Sendable {
             path: path,
             sentNonce: nonce,
             eTag: eTag,
-            additionalNonRetryHandler: { statusCode, data, requestId in
-                guard statusCode == 404 else { return nil }
+            additionalNonRetryHandler: { statusCode, data, signatureVerified, requestId in
+                guard statusCode == 404, signatureVerified else { return nil }
                 Log.network.error("404 \(Self.loggedPath(path)): customer not found")
                 throw AppActorError.customerNotFound(appUserId: appUserId, requestId: requestId)
             },
@@ -302,13 +262,12 @@ final class AppActorPaymentClient: AppActorPaymentClientProtocol, Sendable {
 
     // MARK: - Experiments
 
-    func postExperimentAssignment(
-        experimentKey: String,
+    func evaluateExperiments(
         appUserId: String,
         appVersion: String?,
         country: String?
-    ) async throws -> AppActorExperimentFetchResult {
-        let path = "/v1/experiments/\(encodedPathSegment(experimentKey))/assignments"
+    ) async throws -> AppActorExperimentsEvaluateFetchResult {
+        let path = "/v1/experiments/evaluate"
         guard var components = URLComponents(url: try url(encodedPath: path), resolvingAgainstBaseURL: false) else {
             throw AppActorError.networkError(URLError(.badURL))
         }
@@ -328,23 +287,60 @@ final class AppActorPaymentClient: AppActorPaymentClientProtocol, Sendable {
         let nonce = applyAuth(to: &urlRequest, path: path)
         urlRequest.timeoutInterval = 30
 
-        Log.network.debug("experiment assignment → \(Self.loggedPath(path))")
+        Log.network.debug("experiments evaluate → \(Self.loggedPath(path))")
 
         return try await performRetryableRequest(urlRequest, path: path, sentNonce: nonce) { data, http, signatureVerified, requestId in
             guard (200..<300).contains(http.statusCode) else {
                 throw AppActorError.serverError(httpStatus: http.statusCode, code: "UNEXPECTED_STATUS", message: nil, details: nil, requestId: requestId)
             }
-            let dto: AppActorExperimentAssignmentDTO
             do {
                 let envelope = try self.decoder.decode(
-                    AppActorPaymentResponse<AppActorExperimentAssignmentDTO>.self, from: data
+                    AppActorPaymentResponse<AppActorExperimentsEvaluateResponseDTO>.self, from: data
                 )
-                dto = envelope.data
+                return .success(envelope.data, requestId: envelope.requestId ?? requestId, signatureVerified: signatureVerified)
             } catch {
                 Log.network.error("Decode failed for \(Self.loggedPath(path)): \(error)")
                 throw AppActorError.decodingError(error, requestId: requestId)
             }
-            return .success(dto, requestId: requestId, signatureVerified: signatureVerified)
+        }
+    }
+
+    func postExperimentExposure(
+        appUserId: String,
+        request: AppActorExperimentExposureRequestDTO
+    ) async throws -> Bool {
+        let path = "/v1/experiments/exposures"
+        guard var components = URLComponents(url: try url(encodedPath: path), resolvingAgainstBaseURL: false) else {
+            throw AppActorError.networkError(URLError(.badURL))
+        }
+        setQuery([URLQueryItem(name: "app_user_id", value: appUserId)], on: &components)
+
+        guard let url = components.url else {
+            throw AppActorError.networkError(URLError(.badURL))
+        }
+        var urlRequest = URLRequest(url: url)
+        urlRequest.httpMethod = "POST"
+        urlRequest.setValue("application/json", forHTTPHeaderField: "Accept")
+        urlRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let nonce = applyAuth(to: &urlRequest, path: path)
+        urlRequest.httpBody = try encoder.encode(request)
+        urlRequest.timeoutInterval = 30
+
+        Log.network.debug("experiment exposure → \(Self.loggedPath(path))")
+
+        return try await performRetryableRequest(urlRequest, path: path, sentNonce: nonce) { data, http, _, requestId in
+            guard (200..<300).contains(http.statusCode) else {
+                throw AppActorError.serverError(httpStatus: http.statusCode, code: "UNEXPECTED_STATUS", message: nil, details: nil, requestId: requestId)
+            }
+            do {
+                let envelope = try self.decoder.decode(
+                    AppActorPaymentResponse<AppActorExperimentExposureResponseDTO>.self, from: data
+                )
+                return envelope.data.accepted
+            } catch {
+                Log.network.error("Decode failed for \(Self.loggedPath(path)): \(error)")
+                throw AppActorError.decodingError(error, requestId: requestId)
+            }
         }
     }
 
@@ -382,17 +378,35 @@ final class AppActorPaymentClient: AppActorPaymentClientProtocol, Sendable {
                 }
 
             case 429:
-                let serverError = makeServerError(statusCode: 429, data: data, http: http, requestId: requestId)
+                let serverError = makeServerError(
+                    statusCode: 429,
+                    data: data,
+                    http: http,
+                    requestId: requestId,
+                    signatureVerified: signatureVerified
+                )
                 Log.network.warn("Rate limited on \(Self.loggedPath(path)), retryAfter=\(serverError.retryAfterSeconds.map { "\($0)s" } ?? "–")")
                 throw serverError
 
             case 400..<500:
-                let serverError = makeServerError(statusCode: http.statusCode, data: data, http: http, requestId: requestId)
-                Log.network.error("\(http.statusCode) \(Self.loggedPath(path)): code=\(serverError.code ?? "nil") message=\(serverError.message ?? "nil")")
+                let serverError = makeServerError(
+                    statusCode: http.statusCode,
+                    data: data,
+                    http: http,
+                    requestId: requestId,
+                    signatureVerified: signatureVerified
+                )
+                Log.network.error("\(http.statusCode) \(Self.loggedPath(path)) (signed=\(signatureVerified)): code=\(serverError.code ?? "nil") message=\(serverError.message ?? "nil")")
                 throw serverError
 
             default:
-                throw makeServerError(statusCode: http.statusCode, data: data, http: http, requestId: requestId)
+                throw makeServerError(
+                    statusCode: http.statusCode,
+                    data: data,
+                    http: http,
+                    requestId: requestId,
+                    signatureVerified: signatureVerified
+                )
             }
         } catch let error as AppActorError {
             throw error
@@ -440,6 +454,7 @@ final class AppActorPaymentClient: AppActorPaymentClientProtocol, Sendable {
                 restoredCount: envelope.data.restoredCount,
                 transferred: envelope.data.transferred,
                 recordedTransactionIds: Set(envelope.data.items.filter(\.isRecorded).map(\.transactionId)),
+                conflictTransactionIds: Set(envelope.data.items.filter(\.isConflict).map(\.transactionId)),
                 requestId: envelope.requestId ?? requestId,
                 customerETag: responseETag,
                 signatureVerified: signatureVerified
@@ -541,7 +556,7 @@ final class AppActorPaymentClient: AppActorPaymentClientProtocol, Sendable {
         urlRequest.timeoutInterval = 30
 
         do {
-            let (data, http, _) = try await performRawRequest(urlRequest, path: path, sentNonce: nonce)
+            let (data, http, signatureVerified) = try await performRawRequest(urlRequest, path: path, sentNonce: nonce)
             let requestId = extractRequestId(from: data)
 
             switch http.statusCode {
@@ -554,17 +569,35 @@ final class AppActorPaymentClient: AppActorPaymentClientProtocol, Sendable {
                 }
 
             case 429:
-                let serverError = makeServerError(statusCode: 429, data: data, http: http, requestId: requestId)
+                let serverError = makeServerError(
+                    statusCode: 429,
+                    data: data,
+                    http: http,
+                    requestId: requestId,
+                    signatureVerified: signatureVerified
+                )
                 Log.network.warn("Rate limited on \(Self.loggedPath(path)), retryAfter=\(serverError.retryAfterSeconds.map { "\($0)s" } ?? "–")")
                 throw serverError
 
             case 400..<500:
-                let serverError = makeServerError(statusCode: http.statusCode, data: data, http: http, requestId: requestId)
+                let serverError = makeServerError(
+                    statusCode: http.statusCode,
+                    data: data,
+                    http: http,
+                    requestId: requestId,
+                    signatureVerified: signatureVerified
+                )
                 Log.network.error("\(http.statusCode) \(Self.loggedPath(path)): code=\(serverError.code ?? "nil") message=\(serverError.message ?? "nil")")
                 throw serverError
 
             default:
-                throw makeServerError(statusCode: http.statusCode, data: data, http: http, requestId: requestId)
+                throw makeServerError(
+                    statusCode: http.statusCode,
+                    data: data,
+                    http: http,
+                    requestId: requestId,
+                    signatureVerified: signatureVerified
+                )
             }
         } catch let error as AppActorError {
             throw error
@@ -593,7 +626,7 @@ final class AppActorPaymentClient: AppActorPaymentClientProtocol, Sendable {
         urlRequest.timeoutInterval = 30
 
         do {
-            let (data, http, _) = try await performRawRequest(urlRequest, path: path, sentNonce: nonce)
+            let (data, http, signatureVerified) = try await performRawRequest(urlRequest, path: path, sentNonce: nonce)
             let requestId = extractRequestId(from: data)
 
             switch http.statusCode {
@@ -601,13 +634,31 @@ final class AppActorPaymentClient: AppActorPaymentClientProtocol, Sendable {
                 return AppActorMutationResult(requestId: requestId)
 
             case 429:
-                throw makeServerError(statusCode: 429, data: data, http: http, requestId: requestId)
+                throw makeServerError(
+                    statusCode: 429,
+                    data: data,
+                    http: http,
+                    requestId: requestId,
+                    signatureVerified: signatureVerified
+                )
 
             case 400..<500:
-                throw makeServerError(statusCode: http.statusCode, data: data, http: http, requestId: requestId)
+                throw makeServerError(
+                    statusCode: http.statusCode,
+                    data: data,
+                    http: http,
+                    requestId: requestId,
+                    signatureVerified: signatureVerified
+                )
 
             default:
-                throw makeServerError(statusCode: http.statusCode, data: data, http: http, requestId: requestId)
+                throw makeServerError(
+                    statusCode: http.statusCode,
+                    data: data,
+                    http: http,
+                    requestId: requestId,
+                    signatureVerified: signatureVerified
+                )
             }
         } catch let error as AppActorError {
             throw error
@@ -756,10 +807,12 @@ final class AppActorPaymentClient: AppActorPaymentClientProtocol, Sendable {
         // Log rate-limit headers for observability
         logRateLimitHeaders(from: http, path: path)
 
-        // Verify response signature for successful responses, including 304 validators.
+        // Verify response signature for 2xx, 304 validators, and 4xx error envelopes.
         var signatureVerified = false
-        if verifySignatures && ((200..<300).contains(http.statusCode) || http.statusCode == 304) {
-            let result = ResponseSignatureVerifier.verify(
+        let isSuccessOrValidator = (200..<300).contains(http.statusCode) || http.statusCode == 304
+        let isClientError = (400..<500).contains(http.statusCode)
+        if verifySignatures && (isSuccessOrValidator || isClientError) {
+            let result = ResponseSignatureVerifier.verifyWithClockCalibration(
                 response: http,
                 body: data,
                 sentNonce: sentNonce,
@@ -774,6 +827,10 @@ final class AppActorPaymentClient: AppActorPaymentClientProtocol, Sendable {
                 signatureVerified = true
                 Log.signing.debug("Signature verified for \(Self.loggedPath(path))")
             case .unsigned, .signatureMissing:
+                guard isSuccessOrValidator else {
+                    Log.signing.debug("Unsigned \(http.statusCode) response on \(Self.loggedPath(path)) — treated as unverified")
+                    break
+                }
                 if http.statusCode == 304 {
                     Log.signing.warn("304 response signature missing for \(Self.loggedPath(path)); forcing fresh validation")
                     break
@@ -787,21 +844,30 @@ final class AppActorPaymentClient: AppActorPaymentClientProtocol, Sendable {
                 }
                 Log.signing.debug("Unsigned response accepted for \(Self.loggedPath(path)) (signatures not required)")
             case .signatureInvalid:
+                guard isSuccessOrValidator else {
+                    Log.signing.warn("Invalid signature on \(http.statusCode) response for \(Self.loggedPath(path))")
+                    break
+                }
                 Log.signing.error("Response signature INVALID for \(Self.loggedPath(path))")
                 throw AppActorError.signatureError(.signatureVerificationFailed, requestId: requestId)
             case .timestampOutOfRange:
+                guard isSuccessOrValidator else { break }
                 Log.signing.error("Response timestamp out of range for \(Self.loggedPath(path))")
                 throw AppActorError.signatureError(.signatureTimestampOutOfRange, requestId: requestId)
             case .nonceMismatch:
+                guard isSuccessOrValidator else { break }
                 Log.signing.error("Response nonce mismatch for \(Self.loggedPath(path))")
                 throw AppActorError.signatureError(.nonceMismatch, requestId: requestId)
             case .publicKeyUnavailable:
+                guard isSuccessOrValidator else { break }
                 Log.signing.error("Ed25519 public key unavailable")
                 throw AppActorError.signatureError(.signatureVerificationFailed, requestId: requestId)
             case .intermediateCertInvalid:
+                guard isSuccessOrValidator else { break }
                 Log.signing.error("Intermediate key certification invalid for \(Self.loggedPath(path))")
                 throw AppActorError.signatureError(.intermediateCertInvalid, requestId: requestId)
             case .intermediateKeyExpired:
+                guard isSuccessOrValidator else { break }
                 Log.signing.error("Intermediate signing key expired for \(Self.loggedPath(path))")
                 throw AppActorError.signatureError(.intermediateKeyExpired, requestId: requestId)
             }
@@ -837,7 +903,7 @@ final class AppActorPaymentClient: AppActorPaymentClientProtocol, Sendable {
         path: String,
         sentNonce: String?,
         eTag: String? = nil,
-        additionalNonRetryHandler: ((_ statusCode: Int, _ data: Data, _ requestId: String?) throws -> T?)? = nil,
+        additionalNonRetryHandler: ((_ statusCode: Int, _ data: Data, _ signatureVerified: Bool, _ requestId: String?) throws -> T?)? = nil,
         onSuccess: (_ data: Data, _ http: HTTPURLResponse, _ signatureVerified: Bool, _ requestId: String?) throws -> T
     ) async throws -> T {
         var mutableRequest = urlRequest
@@ -912,19 +978,42 @@ final class AppActorPaymentClient: AppActorPaymentClientProtocol, Sendable {
                     return try onSuccess(data, http, signatureVerified, requestId)
 
                 case 429:
-                    let serverError = makeServerError(statusCode: 429, data: data, http: http, requestId: requestId)
+                    let serverError = makeServerError(
+                        statusCode: 429,
+                        data: data,
+                        http: http,
+                        requestId: requestId,
+                        signatureVerified: signatureVerified
+                    )
                     retryAfterOverride = serverError.retryAfterSeconds
                     lastError = serverError
                     Log.network.warn("Rate limited on \(Self.loggedPath(path)), retrying…")
                     continue
 
+                case 408:
+                    lastError = makeServerError(
+                        statusCode: 408,
+                        data: data,
+                        http: http,
+                        requestId: requestId,
+                        signatureVerified: signatureVerified
+                    )
+                    Log.network.warn("Request timeout (408) on \(Self.loggedPath(path)), retrying…")
+                    continue
+
                 case 400..<500:
                     // Check custom handler first (e.g. 404 for customer)
                     if let handler = additionalNonRetryHandler,
-                       let result = try handler(http.statusCode, data, requestId) {
+                       let result = try handler(http.statusCode, data, signatureVerified, requestId) {
                         return result
                     }
-                    let serverError = makeServerError(statusCode: http.statusCode, data: data, http: http, requestId: requestId)
+                    let serverError = makeServerError(
+                        statusCode: http.statusCode,
+                        data: data,
+                        http: http,
+                        requestId: requestId,
+                        signatureVerified: signatureVerified
+                    )
                     // The server asks the SDK to re-drive a login that met another identity merge
                     // in progress: retried like a 5xx (Android does the same).
                     if serverError.isConcurrentIdentityMergeConflict {
@@ -937,7 +1026,13 @@ final class AppActorPaymentClient: AppActorPaymentClientProtocol, Sendable {
 
                 default:
                     // 5xx — retry
-                    lastError = makeServerError(statusCode: http.statusCode, data: data, http: http, requestId: requestId)
+                    lastError = makeServerError(
+                        statusCode: http.statusCode,
+                        data: data,
+                        http: http,
+                        requestId: requestId,
+                        signatureVerified: signatureVerified
+                    )
                     Log.network.warn("\(http.statusCode) \(Self.loggedPath(path)), retrying…")
                     continue
                 }
@@ -992,7 +1087,8 @@ final class AppActorPaymentClient: AppActorPaymentClientProtocol, Sendable {
         statusCode: Int,
         data: Data,
         http: HTTPURLResponse,
-        requestId: String?
+        requestId: String?,
+        signatureVerified: Bool = false
     ) -> AppActorError {
         let errorInfo = parseErrorEnvelope(from: data)
 
@@ -1007,7 +1103,8 @@ final class AppActorPaymentClient: AppActorPaymentClientProtocol, Sendable {
                 details: errorInfo?.details,
                 requestId: requestId,
                 scope: errorInfo?.scope,
-                retryAfterSeconds: retryAfter
+                retryAfterSeconds: retryAfter,
+                isSignatureVerified: signatureVerified
             )
 
         case 400..<500:
@@ -1018,7 +1115,8 @@ final class AppActorPaymentClient: AppActorPaymentClientProtocol, Sendable {
                 details: errorInfo?.details,
                 requestId: requestId,
                 scope: errorInfo?.scope,
-                retryAfterSeconds: errorInfo?.retryAfterSeconds
+                retryAfterSeconds: errorInfo?.retryAfterSeconds,
+                isSignatureVerified: signatureVerified
             )
 
         default:
@@ -1027,7 +1125,8 @@ final class AppActorPaymentClient: AppActorPaymentClientProtocol, Sendable {
                 code: errorInfo?.code ?? "INTERNAL_ERROR",
                 message: errorInfo?.message,
                 details: errorInfo?.details,
-                requestId: requestId
+                requestId: requestId,
+                isSignatureVerified: signatureVerified
             )
         }
     }

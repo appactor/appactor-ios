@@ -84,8 +84,32 @@ public struct AppActorEntitlementInfo: Sendable, Identifiable, Codable, Equatabl
     /// The entitlement identifier (e.g. `"premium"`).
     public let id: String
 
-    /// Whether the entitlement is currently active.
-    public let isActive: Bool
+    /// Whether the entitlement is currently active against calibrated time.
+    ///
+    /// When `subscriptionStatus == .gracePeriod`, `gracePeriodExpiresAt` extends the active
+    /// window past `expirationDate` (or honors the stored grant flag when `gracePeriodExpiresAt`
+    /// is omitted). Otherwise, when `expirationDate` is present, this returns `false` once expired
+    /// even if read from an offline cache snapshot. Lifetime entitlements (`expirationDate == nil`)
+    /// stay active whenever the underlying grant flag is `true`.
+    public var isActive: Bool {
+        isActive(at: AppActorClock.calibratedNow())
+    }
+
+    private let storedIsActive: Bool
+
+    func isActive(at date: Date) -> Bool {
+        guard storedIsActive else { return false }
+        if subscriptionStatus == .gracePeriod {
+            if let gracePeriodExpiresAt {
+                return max(expirationDate ?? .distantPast, gracePeriodExpiresAt) > date
+            }
+            return true
+        }
+        if let expirationDate {
+            return expirationDate > date
+        }
+        return true
+    }
 
     /// The product ID that granted this entitlement.
     public let productID: String?
@@ -187,7 +211,7 @@ public struct AppActorEntitlementInfo: Sendable, Identifiable, Codable, Equatabl
         activePromotionalOfferId: String? = nil
     ) {
         self.id = id
-        self.isActive = isActive
+        self.storedIsActive = isActive
         self.productID = productID
         self.originalPurchaseDate = originalPurchaseDate
         self.expirationDate = expirationDate
@@ -224,7 +248,7 @@ public struct AppActorEntitlementInfo: Sendable, Identifiable, Codable, Equatabl
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = (try? c.decodeIfPresent(String.self, forKey: .id)) ?? ""
-        isActive = (try? c.decodeIfPresent(Bool.self, forKey: .isActive)) ?? false
+        storedIsActive = (try? c.decodeIfPresent(Bool.self, forKey: .isActive)) ?? false
         productID = try? c.decodeIfPresent(String.self, forKey: .productID)
         originalPurchaseDate = try? c.decodeIfPresent(Date.self, forKey: .originalPurchaseDate)
         expirationDate = try? c.decodeIfPresent(Date.self, forKey: .expirationDate)
@@ -245,5 +269,31 @@ public struct AppActorEntitlementInfo: Sendable, Identifiable, Codable, Equatabl
         grantedBy = try? c.decodeIfPresent(String.self, forKey: .grantedBy)
         activePromotionalOfferType = try? c.decodeIfPresent(String.self, forKey: .activePromotionalOfferType)
         activePromotionalOfferId = try? c.decodeIfPresent(String.self, forKey: .activePromotionalOfferId)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(storedIsActive, forKey: .isActive)
+        try c.encodeIfPresent(productID, forKey: .productID)
+        try c.encodeIfPresent(originalPurchaseDate, forKey: .originalPurchaseDate)
+        try c.encodeIfPresent(expirationDate, forKey: .expirationDate)
+        try c.encode(ownershipType, forKey: .ownershipType)
+        try c.encode(periodType, forKey: .periodType)
+        try c.encode(willRenew, forKey: .willRenew)
+        try c.encodeIfPresent(subscriptionStatus, forKey: .subscriptionStatus)
+        try c.encodeIfPresent(store, forKey: .store)
+        try c.encodeIfPresent(basePlanId, forKey: .basePlanId)
+        try c.encodeIfPresent(offerId, forKey: .offerId)
+        try c.encodeIfPresent(isSandbox, forKey: .isSandbox)
+        try c.encodeIfPresent(cancellationReason, forKey: .cancellationReason)
+        try c.encodeIfPresent(gracePeriodExpiresAt, forKey: .gracePeriodExpiresAt)
+        try c.encodeIfPresent(billingIssueDetectedAt, forKey: .billingIssueDetectedAt)
+        try c.encodeIfPresent(unsubscribeDetectedAt, forKey: .unsubscribeDetectedAt)
+        try c.encodeIfPresent(renewedAt, forKey: .renewedAt)
+        try c.encodeIfPresent(startsAt, forKey: .startsAt)
+        try c.encodeIfPresent(grantedBy, forKey: .grantedBy)
+        try c.encodeIfPresent(activePromotionalOfferType, forKey: .activePromotionalOfferType)
+        try c.encodeIfPresent(activePromotionalOfferId, forKey: .activePromotionalOfferId)
     }
 }

@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 
 // MARK: - Storage Protocol
 
@@ -17,6 +18,7 @@ enum AppActorPaymentStorageKey {
     static let customerAttributesQueue = "appactor_customer_attributes_queue_v1"
     static let pendingPurchaseContexts = "appactor_pending_purchase_contexts_v1"
     static let foldedAnonymousAppUser = "appactor_folded_anonymous_app_user_v1"
+    static let reportedExperimentExposures = "appactor_reported_experiment_exposures_v1"
     /// Per-user fingerprint of the last successfully delivered automatic device-attribute
     /// bucket. Lets cold start skip the redundant attribute PATCH when nothing changed.
     static let automaticProfileContextFingerprintPrefix = "appactor_profile_context_fp_v1_"
@@ -219,6 +221,22 @@ extension AppActorPaymentStorage {
 
     // MARK: - App Account Token
 
+    /// Derives a deterministic UUID for `appUserId` so purchases on the same account always
+    /// share the same `appAccountToken` across reinstalls and user switches without leaking
+    /// offline entitlements across distinct accounts on the same device.
+    static func deterministicAppAccountToken(for appUserId: String) -> UUID {
+        let digest = Array(SHA256.hash(data: Data("appactor:app-account-token:v1:\(appUserId)".utf8)))
+        var bytes: uuid_t = (
+            digest[0], digest[1], digest[2], digest[3],
+            digest[4], digest[5], digest[6], digest[7],
+            digest[8], digest[9], digest[10], digest[11],
+            digest[12], digest[13], digest[14], digest[15]
+        )
+        bytes.6 = (bytes.6 & 0x0F) | 0x40
+        bytes.8 = (bytes.8 & 0x3F) | 0x80
+        return UUID(uuid: bytes)
+    }
+
     /// Returns the stored `appAccountToken` UUID, or `nil` if none exists.
     var appAccountToken: UUID? {
         guard let raw = string(forKey: AppActorPaymentStorageKey.appAccountToken) else { return nil }
@@ -235,16 +253,17 @@ extension AppActorPaymentStorage {
         remove(forKey: AppActorPaymentStorageKey.appAccountToken)
     }
 
-    /// Ensures an `appAccountToken` exists, generating one if needed.
+    /// Ensures the deterministic `appAccountToken` exists for the active `appUserId`.
     @discardableResult
     func ensureAppAccountToken() -> UUID {
-        if let existing = appAccountToken {
-            return existing
+        let userId = currentAppUserId ?? ensureAppUserId()
+        let expected = Self.deterministicAppAccountToken(for: userId)
+        if appAccountToken == expected {
+            return expected
         }
-        let token = UUID()
-        setAppAccountToken(token)
-        Log.identity.debug("Generated new appAccountToken: \(String(token.uuidString.lowercased().prefix(8)))…")
-        return token
+        setAppAccountToken(expected)
+        Log.identity.debug("Ensured deterministic appAccountToken: \(String(expected.uuidString.lowercased().prefix(8)))…")
+        return expected
     }
 
     // MARK: - Cache Hygiene

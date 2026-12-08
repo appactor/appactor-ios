@@ -51,6 +51,10 @@ actor AppActorASAManager {
         self.sdkVersion = sdkVersion
     }
 
+    var asaOptionsSnapshot: (autoTrackPurchases: Bool, trackInSandbox: Bool) {
+        (options.autoTrackPurchases, options.trackInSandbox)
+    }
+
     // MARK: - Attribution
 
     /// Performs ASA attribution if not already completed for this install.
@@ -318,6 +322,26 @@ actor AppActorASAManager {
         countryCode: String?,
         storekit2Json: [String: Any]?
     ) async {
+        await enqueuePurchaseEventCodable(
+            userId: userId,
+            productId: productId,
+            transactionId: transactionId,
+            originalTransactionId: originalTransactionId,
+            purchaseDate: purchaseDate,
+            countryCode: countryCode,
+            storekit2Json: storekit2Json?.asAnyCodable
+        )
+    }
+
+    func enqueuePurchaseEventCodable(
+        userId: String,
+        productId: String,
+        transactionId: String?,
+        originalTransactionId: String?,
+        purchaseDate: Date,
+        countryCode: String?,
+        storekit2Json: [String: AnyCodable]?
+    ) async {
         // Lifetime dedup by originalTransactionId (subscription-level).
         // Checks both pending events AND previously sent events in storage.
         // Renewals share the same originalTransactionId, so only the initial
@@ -348,7 +372,7 @@ actor AppActorASAManager {
             originalTransactionId: originalTransactionId,
             purchaseDate: iso8601.string(from: purchaseDate),
             countryCode: countryCode,
-            storekit2Json: storekit2Json?.asAnyCodable,
+            storekit2Json: storekit2Json,
             appVersion: AppActorAutoDeviceInfo.appVersion,
             osVersion: AppActorAutoDeviceInfo.osVersion,
             libVersion: sdkVersion

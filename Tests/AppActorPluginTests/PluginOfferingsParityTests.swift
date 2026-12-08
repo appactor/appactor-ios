@@ -35,7 +35,7 @@ final class PluginOfferingsParityTests: XCTestCase {
         )
         let offerings = AppActorOfferings(
             current: offering,
-            all: [offering.id: offering],
+            all: [offering.offeringKey: offering],
             productEntitlements: ["com.app.monthly": ["premium"]],
             verification: .verified
         )
@@ -59,7 +59,7 @@ final class PluginOfferingsParityTests: XCTestCase {
         )
 
         let all = try XCTUnwrap(json["all"] as? [String: Any])
-        let allMain = try XCTUnwrap(all["off_main"] as? [String: Any])
+        let allMain = try XCTUnwrap(all["default_offering"] as? [String: Any])
         let allPackages = try XCTUnwrap(allMain["packages"] as? [[String: Any]])
         XCTAssertEqual(allPackages[0]["lookup_key"] as? String, "pro_monthly")
     }
@@ -82,7 +82,7 @@ final class PluginOfferingsParityTests: XCTestCase {
         )
         AppActor.shared.paymentOfferings = AppActorOfferings(
             current: offering,
-            all: [offering.id: offering],
+            all: [offering.offeringKey: offering],
             productEntitlements: nil,
             verification: .verified
         )
@@ -120,7 +120,7 @@ final class PluginOfferingsParityTests: XCTestCase {
         )
         AppActor.shared.paymentOfferings = AppActorOfferings(
             current: offering,
-            all: [offering.id: offering],
+            all: [offering.offeringKey: offering],
             productEntitlements: nil,
             verification: .verified
         )

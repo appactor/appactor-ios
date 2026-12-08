@@ -42,6 +42,9 @@ actor AppActorTransactionWatcher {
     private var listenerTask: Task<Void, Never>?
     private var asaManager: AppActorASAManager?
     private var asaTrackInSandbox = false
+    static let foregroundSweepCooldown: TimeInterval = 60
+    private var isSweeping = false
+    private var lastSweepAt: Date?
 
     // MARK: - Identity Transition Buffer
 
@@ -225,7 +228,21 @@ actor AppActorTransactionWatcher {
         }
     }
 
-    /// Scans `Transaction.unfinished` at app launch to catch missed transactions.
+    /// Runs `sweepUnfinished()` if not currently sweeping and the cooldown interval has elapsed.
+    @discardableResult
+    func sweepUnfinishedIfNeeded(
+        minimumInterval: TimeInterval = foregroundSweepCooldown,
+        now: Date = Date()
+    ) async -> Bool {
+        guard !isSweeping else { return false }
+        if let lastSweepAt, now.timeIntervalSince(lastSweepAt) < minimumInterval {
+            return false
+        }
+        await sweepUnfinished(now: now)
+        return true
+    }
+
+    /// Scans `Transaction.unfinished` at app launch or foreground return to catch missed transactions.
     ///
     /// Every verified transaction — including revoked and expired — is enqueued for
     /// server validation and finished only after the server accepts it (Adapty /
@@ -234,7 +251,14 @@ actor AppActorTransactionWatcher {
     /// no-op round-trip, whereas a transaction that is never posted is never finished
     /// and is re-delivered here on every launch. Unverified transactions can never be
     /// posted, so they are finished right away instead of accumulating.
-    func sweepUnfinished() async {
+    func sweepUnfinished(now: Date = Date()) async {
+        guard !isSweeping else { return }
+        isSweeping = true
+        defer {
+            isSweeping = false
+            lastSweepAt = now
+        }
+
         var verifiedCount = 0
         var finishedUnverifiedCount = 0
         for await result in Transaction.unfinished {
@@ -455,34 +479,16 @@ actor AppActorTransactionWatcher {
         )
         await processor.enqueue(item: item, transaction: transaction)
 
-        // Only initial purchase events should flow into ASA.
-        // Restore/currentEntitlement scans are state recovery, not new conversions.
-        if let asaManager {
-            let reason = AppActorASATransactionSupport.resolveReason(
-                for: transaction,
-                jwsPayload: jwsPayload
-            )
-
-            guard AppActorASATransactionSupport.isEligibleForASAPurchaseEvent(
-                source: source,
-                isRevoked: transaction.revocationDate != nil,
-                ownershipType: transaction.ownershipType,
-                environment: environment,
-                reason: reason,
-                trackInSandbox: asaTrackInSandbox
-            ) else {
-                return
-            }
-
-            await asaManager.enqueuePurchaseEvent(
-                userId: appUserId,
-                productId: transaction.productID,
-                transactionId: String(transaction.id),
-                originalTransactionId: String(transaction.originalID),
-                purchaseDate: transaction.purchaseDate,
-                countryCode: transaction.storefrontCountryCode,
-                storekit2Json: jwsPayload
-            )
-        }
+        // Dispatch ASA tracking off the Transaction.updates / sweep hot loop so network I/O
+        // never stalls transaction delivery. ASAManager deduplicates by originalTransactionId.
+        AppActorASATransactionSupport.schedulePurchaseEventIfEligible(
+            asaManager: asaManager,
+            transaction: transaction,
+            jwsPayload: jwsPayload,
+            source: source,
+            appUserId: appUserId,
+            trackInSandbox: asaTrackInSandbox,
+            environment: environment
+        )
     }
 }

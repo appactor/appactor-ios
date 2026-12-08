@@ -29,7 +29,12 @@ extension AppActor {
         self.paymentOfferings = nil
         self.remoteConfigManager = remoteConfigManager ?? AppActorRemoteConfigManager(client: client, etagManager: etagManager)
         self.paymentRemoteConfigs = nil
-        self.experimentManager = experimentManager ?? AppActorExperimentManager(client: client, etagManager: etagManager)
+        self.experimentManager = experimentManager ?? AppActorExperimentManager(
+            client: client,
+            etagManager: etagManager,
+            storage: storage
+        )
+        self.paymentCachedExperiments = [:]
         self.customerManager = customerManager ?? AppActorCustomerManager(
             client: client,
             etagManager: etagManager
@@ -47,6 +52,7 @@ extension AppActor {
             silentSyncFetcher: storeKitFetcher
         )
         self.storeKitSilentSyncFetcher = storeKitFetcher
+        self.subscriptionStatusSyncCoordinator = AppActorSubscriptionStatusSyncCoordinator(storage: storage)
 
         self.asaManager = nil
 

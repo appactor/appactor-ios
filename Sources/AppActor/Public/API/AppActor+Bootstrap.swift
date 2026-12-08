@@ -2,6 +2,8 @@ import Foundation
 import StoreKit
 #if canImport(UIKit) && !os(watchOS)
 import UIKit
+#elseif canImport(AppKit) && !targetEnvironment(macCatalyst)
+import AppKit
 #endif
 
 // MARK: - Bootstrap & Startup Sequence
@@ -89,6 +91,10 @@ extension AppActor {
         // Not in the background: the background observer that stops it may have fired already,
         // before there was a timer, and a background launch gets it on its first foreground.
         if stalenessTimerTask == nil, UIApplication.shared.applicationState != .background {
+            startStalenessTimer()
+        }
+        #elseif canImport(AppKit) && !targetEnvironment(macCatalyst)
+        if stalenessTimerTask == nil, NSApplication.shared.isActive {
             startStalenessTimer()
         }
         #endif
@@ -245,7 +251,7 @@ extension AppActor {
     }
 
     /// Resumes every configure() waiting in `waitForStartupToSettle()`.
-    private func settleStartup() {
+    func settleStartup() {
         let waiters = paymentContext.startupWaiters.values
         paymentContext.startupWaiters.removeAll()
         waiters.forEach { $0.resume() }
@@ -268,8 +274,10 @@ extension AppActor {
     ///
     /// Stops the transaction watcher and payment processor to prevent orphan actors
     /// from running in the background after a cancelled bootstrap.
-    private func revertLifecycleIfCancelled(session: UInt64) async {
+    func revertLifecycleIfCancelled(session: UInt64) async {
         guard isSessionCurrent(session) else { return }
+        paymentContext.isRevertingStartup = true
+        defer { paymentContext.isRevertingStartup = false }
         // Captured: reset() and a configure() after it can run during the awaits below, and the
         // next session's watcher, processor and prefetch must not be the ones stopped.
         let prefetch = offeringsPrefetchTask
@@ -306,9 +314,11 @@ extension AppActor {
         Task { [weak self] in
             await prefetch.value
             guard let offerings = await manager.settledOfferings(),
-                  let self, self.isSessionCurrent(session), self.offeringsManager === manager,
-                  self.paymentOfferings == nil else { return }
-            self.paymentOfferings = offerings
+                  let self, self.isSessionCurrent(session), self.offeringsManager === manager else { return }
+            self.paymentContext.baseOfferings = offerings
+            if self.paymentOfferings == nil {
+                self.paymentOfferings = self.applyingExperimentOfferingOverride(to: offerings, reportExposure: false)
+            }
         }
     }
 
@@ -369,6 +379,33 @@ extension AppActor {
             Log.sdk.warn("Bootstrap customer refresh failed: \(error.localizedDescription)")
         }
         logStep("drainReceiptQueueAndRefreshCustomer")
+
+        guard !Task.isCancelled, isSessionCurrent(session) else { return }
+        if let prefetch = self.offeringsPrefetchTask,
+           let manager = self.offeringsManager {
+            await prefetch.value
+            if let offerings = await manager.settledOfferings(),
+               self.isSessionCurrent(session) {
+                self.paymentContext.baseOfferings = offerings
+                if self.paymentOfferings == nil {
+                    self.paymentOfferings = self.applyingExperimentOfferingOverride(to: offerings, reportExposure: false)
+                }
+            }
+        }
+
+        guard !Task.isCancelled, isSessionCurrent(session) else { return }
+        await syncSubscriptionStatusesOnLifecycle(force: true)
+        logStep("subscriptionStatusSync")
+
+        guard !Task.isCancelled, isSessionCurrent(session) else { return }
+        do {
+            try await refreshExperimentsForBootstrap()
+        } catch is CancellationError {
+            return
+        } catch {
+            Log.sdk.debug("Bootstrap experiment evaluation failed: \(error.localizedDescription)")
+        }
+        logStep("experiments")
 
         let totalMs = Int((CFAbsoluteTimeGetCurrent() - start) * 1000)
         Log.sdk.info("  ⏱ bootstrap: \(totalMs) ms")

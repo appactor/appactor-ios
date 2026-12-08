@@ -159,19 +159,28 @@ extension AppActor {
                     handledForegroundTransactionId = String(transaction.id)
                     let appTransaction = await storeKitSilentSyncFetcher?.appTransaction()
 
-                    // ASA purchase event tracking is handled centrally by
-                    // TransactionWatcher via Transaction.updates — no manual
-                    // enqueue needed here. Watcher start is kicked off in
-                    // configureInternal() before bootstrap, so it will
-                    // be listening well before any user-initiated purchase
-                    // can complete (StoreKit dialog requires human interaction).
-
                     let jws = verificationResult.jwsRepresentation
+                    let jwsPayload = AppActorASATransactionSupport.decodeJWSPayload(jws)
+                    if let asaManager {
+                        let asaOpts = await asaManager.asaOptionsSnapshot
+                        if asaOpts.autoTrackPurchases {
+                            AppActorASATransactionSupport.schedulePurchaseEventIfEligible(
+                                asaManager: asaManager,
+                                transaction: transaction,
+                                jwsPayload: jwsPayload,
+                                source: .purchase,
+                                appUserId: purchaseAppUserId,
+                                trackInSandbox: asaOpts.trackInSandbox
+                            )
+                        }
+                    }
+
                     let item = AppActorPaymentProcessor.makePaymentQueueItem(
                         from: transaction,
                         jws: jws,
                         source: .purchase,
                         appUserId: purchaseAppUserId,
+                        jwsPayload: jwsPayload,
                         signedAppTransactionInfo: appTransaction?.jwsRepresentation,
                         offeringId: offeringId,
                         packageId: packageId,
@@ -218,22 +227,22 @@ extension AppActor {
                             requestId: requestId
                         )
                     case .queued:
-                        // Server didn't confirm in time — compute offline entitlements
-                        // from StoreKit transactions. Receipt stays queued for background retry.
-                        if let offlineInfo = await queuedPurchaseOfflineCustomerInfo(appUserId: purchaseAppUserId) {
-                            await setCustomerInfoIfIdentityMatches(offlineInfo, expectedAppUserId: purchaseAppUserId)
-                            purchaseResult = .success(
-                                customerInfo: offlineInfo,
-                                purchaseInfo: purchaseInfo(for: transaction)
-                            )
+                        // Server didn't confirm in time — surface `.queued` instead of `.success`
+                        // so callers never treat an unconfirmed/queued transaction as server-confirmed.
+                        let isConsumable = transaction.productType == .consumable
+                        let offlineInfo: AppActorCustomerInfo? = if !isConsumable,
+                            let derived = await queuedPurchaseOfflineCustomerInfo(appUserId: purchaseAppUserId) {
+                            derived
                         } else {
-                            // No offline entitlements available — fall through to error
-                            throw AppActorError.clientError(
-                                kind: .receiptQueuedForRetry,
-                                code: "RECEIPT_QUEUED",
-                                message: "Purchase succeeded but server did not confirm in time. Receipt is queued for automatic retry."
-                            )
+                            nil
                         }
+                        if let offlineInfo {
+                            await setCustomerInfoIfIdentityMatches(offlineInfo, expectedAppUserId: purchaseAppUserId)
+                        }
+                        purchaseResult = .queued(
+                            customerInfo: offlineInfo,
+                            purchaseInfo: purchaseInfo(for: transaction)
+                        )
                     }
 
                 case .unverified(_, let error):
@@ -274,7 +283,8 @@ extension AppActor {
             transactionId: String(transaction.id),
             originalTransactionId: String(transaction.originalID),
             purchaseDate: transaction.purchaseDate,
-            isSandbox: isSandbox(transaction)
+            isSandbox: isSandbox(transaction),
+            quantity: transaction.purchasedQuantity
         )
     }
 

@@ -250,18 +250,18 @@ final class PaymentClientSignatureTests: XCTestCase {
         )
     }
 
-    func testExperimentPathEncodesTheKeyOnce() async throws {
+    func testEvaluateExperimentsPathAndQuery() async throws {
         PaymentClientURLProtocol.handler = { request in
             (HTTPURLResponse(url: request.url!, statusCode: 404, httpVersion: "HTTP/1.1", headerFields: [:])!, Data())
         }
 
-        _ = try? await makeClient().postExperimentAssignment(experimentKey: "a|b/c", appUserId: "user_1", appVersion: nil, country: nil)
+        _ = try? await makeClient().evaluateExperiments(appUserId: "user_1", appVersion: "1.2.3", country: "TR")
 
         let requests = PaymentClientURLProtocol.lock.withLock { PaymentClientURLProtocol.requests }
         XCTAssertEqual(requests.count, 1)
         let components = URLComponents(url: requests[0].url!, resolvingAgainstBaseURL: false)
-        XCTAssertEqual(components?.percentEncodedPath, "/v1/experiments/a%7Cb%2Fc/assignments")
-        XCTAssertEqual(components?.percentEncodedQuery, "app_user_id=user_1")
+        XCTAssertEqual(components?.percentEncodedPath, "/v1/experiments/evaluate")
+        XCTAssertEqual(components?.percentEncodedQuery, "app_user_id=user_1&app_version=1.2.3&country=TR")
     }
 
     func testRestoreReportsOnlyRecordedTransactions() async throws {
@@ -384,8 +384,8 @@ final class PaymentClientSignatureTests: XCTestCase {
             PaymentClientURLProtocol.handler = { request in
                 (HTTPURLResponse(url: request.url!, statusCode: 404, httpVersion: "HTTP/1.1", headerFields: [:])!, Data())
             }
-            _ = try? await makeClient().postExperimentAssignment(
-                experimentKey: "paywall", appUserId: appUserId, appVersion: nil, country: nil
+            _ = try? await makeClient().evaluateExperiments(
+                appUserId: appUserId, appVersion: nil, country: nil
             )
             let request = try XCTUnwrap(PaymentClientURLProtocol.lock.withLock { PaymentClientURLProtocol.requests.first })
             XCTAssertFalse(sentQuery(request)?.contains("+") ?? true, appUserId)
@@ -399,8 +399,8 @@ final class PaymentClientSignatureTests: XCTestCase {
         PaymentClientURLProtocol.handler = { request in
             (HTTPURLResponse(url: request.url!, statusCode: 404, httpVersion: "HTTP/1.1", headerFields: [:])!, Data())
         }
-        _ = try? await makeClient().postExperimentAssignment(
-            experimentKey: "paywall", appUserId: "ana+ios@x.com", appVersion: nil, country: nil
+        _ = try? await makeClient().evaluateExperiments(
+            appUserId: "ana+ios@x.com", appVersion: nil, country: nil
         )
         let request = try XCTUnwrap(PaymentClientURLProtocol.lock.withLock { PaymentClientURLProtocol.requests.first })
         XCTAssertEqual(request.value(forHTTPHeaderField: "X-AppActor-Signature-Binding"), "request")
@@ -412,12 +412,12 @@ final class PaymentClientSignatureTests: XCTestCase {
         let absolute = try XCTUnwrap(request.url?.absoluteString)
         let pathStart = try XCTUnwrap(absolute.range(of: "/v1/")).lowerBound
         let serverTarget = String(absolute[pathStart...])
-        XCTAssertEqual(serverTarget, "/v1/experiments/paywall/assignments?app_user_id=ana%2Bios@x.com")
+        XCTAssertEqual(serverTarget, "/v1/experiments/evaluate?app_user_id=ana%2Bios@x.com")
         let sdkTarget = AppActorPaymentClient.signatureRequestTarget(for: request, fallbackPath: "/")
         XCTAssertEqual(sdkTarget, serverTarget)
 
         let key = Curve25519.Signing.PrivateKey()
-        let body = Data(#"{"data":{"inExperiment":false}}"#.utf8)
+        let body = Data(#"{"data":{"assignments":{}}}"#.utf8)
         let timestamp = String(Int(Date().timeIntervalSince1970))
         func response(signedFor target: String) throws -> HTTPURLResponse {
             let binding = ResponseSignatureVerifier.requestBinding(method: "POST", target: target, body: nil)
@@ -444,7 +444,7 @@ final class PaymentClientSignatureTests: XCTestCase {
         }
         XCTAssertEqual(verify(try response(signedFor: serverTarget)), .success)
         XCTAssertEqual(
-            verify(try response(signedFor: "/v1/experiments/paywall/assignments?app_user_id=ana+ios@x.com")),
+            verify(try response(signedFor: "/v1/experiments/evaluate?app_user_id=ana+ios@x.com")),
             .signatureInvalid,
             "the target with a raw '+' is another request"
         )
@@ -508,5 +508,65 @@ final class PaymentClientSignatureTests: XCTestCase {
     func testConfigurationTrimsTheApiKeyLikeTheServer() {
         let config = AppActorPaymentConfiguration(apiKey: " \u{FEFF}pk_live_key\t\n")
         XCTAssertEqual(config.apiKey, "pk_live_key")
+    }
+
+    // MARK: - F-03 / F-04: Unsigned 404 & 4xx on getCustomer / performMutation / postASA
+
+    func testUnsigned404GetCustomerIsTransientInsteadOfCustomerNotFound() async throws {
+        PaymentClientURLProtocol.handler = { request in
+            let body = #"{"error":{"code":"NOT_FOUND","message":"Captive portal 404"},"requestId":"req_cp"}"#
+            return (HTTPURLResponse(url: request.url!, statusCode: 404, httpVersion: "HTTP/1.1", headerFields: [:])!, Data(body.utf8))
+        }
+
+        do {
+            _ = try await makeClient(requireSignatures: true).getCustomer(appUserId: "user_1", eTag: nil)
+            XCTFail("Expected unsigned 404 to throw")
+        } catch let error as AppActorError {
+            XCTAssertEqual(error.kind, .server)
+            XCTAssertEqual(error.httpStatus, 404)
+            XCTAssertFalse(error.isSignatureVerified)
+            XCTAssertTrue(error.isTransient, "Unsigned 404 must be transient so offline cache & StoreKit fallback remain usable")
+        }
+    }
+
+    func testUnsigned400OnPerformMutationAndPostASAPreservesSignatureVerifiedFalse() async throws {
+        PaymentClientURLProtocol.handler = { request in
+            let body = #"{"error":{"code":"BAD_REQUEST","message":"Proxy error"},"requestId":"req_proxy"}"#
+            return (HTTPURLResponse(url: request.url!, statusCode: 400, httpVersion: "HTTP/1.1", headerFields: [:])!, Data(body.utf8))
+        }
+        let client = makeClient(requireSignatures: true)
+
+        do {
+            _ = try await client.patchAttributes(
+                appUserId: "user_1",
+                request: AppActorSetAttributesRequest(attributes: ["k": .string("v")])
+            )
+            XCTFail("Expected unsigned 400 mutation error")
+        } catch let error as AppActorError {
+            XCTAssertFalse(error.isSignatureVerified)
+            XCTAssertTrue(error.isTransient)
+            XCTAssertFalse(error.isPermanentClientError)
+        }
+
+        do {
+            _ = try await client.postASAAttribution(
+                AppActorASAAttributionRequest(
+                    userId: "user_1",
+                    attributionToken: "tok",
+                    osVersion: "18.0",
+                    appVersion: "1.0",
+                    libVersion: "1.0.0",
+                    firstInstallOnDevice: true,
+                    firstInstallOnAccount: true,
+                    installDate: "2026-12-01",
+                    asaAttributionResponse: nil
+                )
+            )
+            XCTFail("Expected unsigned 400 ASA error")
+        } catch let error as AppActorError {
+            XCTAssertFalse(error.isSignatureVerified)
+            XCTAssertTrue(error.isTransient)
+            XCTAssertFalse(error.isPermanentClientError)
+        }
     }
 }

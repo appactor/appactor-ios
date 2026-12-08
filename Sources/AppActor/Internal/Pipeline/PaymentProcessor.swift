@@ -233,6 +233,10 @@ actor AppActorPaymentProcessor {
         store.isPosted(key: item.ledgerKey)
     }
 
+    func isPostedInLedger(key: String) -> Bool {
+        store.isPosted(key: key)
+    }
+
     /// Moves receipts an older SDK queued under an app user ID the server rejects, and never
     /// got to post, to `appUserId`. Posted under that ID they would be refused and finished,
     /// the purchase never recorded, so the drain leaves them until this runs: at launch, and
@@ -375,9 +379,16 @@ actor AppActorPaymentProcessor {
         for key in keys {
             store.markPosted(key: key)
         }
-        for item in existingItems where keysToReconcile.contains(item.key) && item.phase != .deadLettered {
+        for item in existingItems
+        where (keysToReconcile.contains(item.ledgerKey) || keysToReconcile.contains(item.key))
+            && item.phase != .deadLettered {
             store.remove(key: item.key)
         }
+    }
+
+    /// Clears posted-ledger entries scoped to `appUserId` (used on identity switches).
+    func clearPostedLedger(forAppUserId appUserId: String? = nil) {
+        store.clearPostedLedger(forAppUserId: appUserId)
     }
 
     /// Sets the pipeline event handler.
@@ -513,80 +524,29 @@ actor AppActorPaymentProcessor {
             let response = try await client.postReceipt(request)
             await handleResponse(item: item, response: response)
         } catch let paymentError as AppActorError where paymentError.kind == .decoding {
-            // HTTP 200 but response body couldn't be decoded — contract mismatch.
-            // Won't self-resolve, so dead-letter aggressively after `maxDecodeRetryAttempts`.
-            var updated = item
-            updated.attemptCount += 1
-            updated.claimedAt = nil
-
-            if updated.attemptCount >= Self.maxDecodeRetryAttempts {
-                // Mark as posted to prevent re-enqueue if StoreKit re-delivers
-                // this transaction after finish(). Decode mismatch = permanently
-                // unprocessable (server contract incompatible).
-                store.markPosted(key: item.ledgerKey)
-                updated.phase = .deadLettered
-                updated.lastError = "decode_mismatch (dead-lettered after \(updated.attemptCount) attempts)"
-                store.update(updated)
-
-                // Finish the StoreKit transaction to prevent infinite re-enqueue loops.
-                // Keep the item in the store for diagnostics (phase=.deadLettered).
-                await finishTransaction(updated)
-
-                Log.receipts.error(
-                    "[key=\(item.key)] Decode mismatch — dead-lettered after \(updated.attemptCount) attempts: "
-                    + "\(paymentError.localizedDescription)"
-                )
-                emitEvent(.deadLettered(
-                    transactionId: item.transactionId,
-                    attemptCount: updated.attemptCount,
-                    lastErrorCode: "DECODE_MISMATCH"
-                ), item: item)
-                resumeContinuation(key: item.key, result: .queued)
-            } else {
-                updated.phase = .needsPost
-                updated.nextRetryAt = Date().addingTimeInterval(Self.backoffDelay(attempt: updated.attemptCount))
-                updated.lastError = "decode_mismatch: \(paymentError.localizedDescription)"
-                store.update(updated)
-
-                Log.receipts.warn(
-                    "[key=\(item.key)] Decode mismatch (attempt \(updated.attemptCount)/\(Self.maxDecodeRetryAttempts)): "
-                    + "\(paymentError.localizedDescription)"
-                )
-                emitEvent(.retryScheduled(
-                    transactionId: item.transactionId,
-                    attempt: updated.attemptCount,
-                    nextAttemptAt: updated.nextRetryAt,
-                    errorCode: "DECODE_MISMATCH"
-                ), item: item)
-                resumeContinuation(key: item.key, result: .queued)
-            }
+            // HTTP 200 decoding error: keep unfinished and retryable instead of dead-lettering
+            // or calling transaction.finish() so paid purchases are never silently lost.
+            let delay = Self.unverifiedResponseBackoffDelay(attempt: item.attemptCount + 1)
+            Log.receipts.warn("[key=\(item.key)] Decode mismatch (attempt \(item.attemptCount + 1)) — keeping unfinished for retry: \(paymentError.localizedDescription)")
+            scheduleRetry(
+                item: item,
+                backoff: delay,
+                errorDescription: "decode_mismatch: \(paymentError.localizedDescription)",
+                errorCode: "DECODE_MISMATCH"
+            )
         } catch {
-            var updated = item
-            updated.attemptCount += 1
-            updated.claimedAt = nil
-
             if let appError = error as? AppActorError, appError.isRetryableReceiptClientError {
-                updated.phase = .needsPost
-                updated.nextRetryAt = Date().addingTimeInterval(
-                    Self.retryDelay(
-                        attempt: updated.attemptCount,
-                        serverRetryAfter: appError.retryAfterSeconds
-                    )
-                )
-                updated.lastError = error.localizedDescription
-                store.update(updated)
-
+                let delay = Self.retryDelay(attempt: item.attemptCount + 1, serverRetryAfter: appError.retryAfterSeconds)
                 Log.receipts.warn("[key=\(item.key)] Deferred client error treated as retryable: \(error.localizedDescription)")
-                emitEvent(.retryScheduled(
-                    transactionId: item.transactionId,
-                    attempt: updated.attemptCount,
-                    nextAttemptAt: updated.nextRetryAt,
-                    errorCode: appError.code
-                ), item: item)
-                resumeContinuation(key: item.key, result: .queued)
+                scheduleRetry(item: item, backoff: delay, errorDescription: error.localizedDescription, errorCode: appError.code)
             } else if let appError = error as? AppActorError, appError.isPermanentClientError {
-                // Permanent client errors (4xx excluding 429 and allow-listed identity races)
-                // will never succeed on retry — dead-letter immediately.
+                // Only verified payload rejections (400, non-merge 409, 413, 422) dead-letter permanently.
+                // Consumable purchases NEVER call finishTransaction or markPosted on HTTP 4xx failures so
+                // paid consumable tokens are never destroyed without explicit backend fulfillment.
+                var updated = item
+                updated.attemptCount += 1
+                updated.claimedAt = nil
+                let isConsumable = item.isConsumable == true
                 let rejectionErrorCode = appError.code ?? "HTTP_\(appError.httpStatus ?? 0)"
                 let rejectionResult = AppActorReceiptPostResult.permanentlyRejected(
                     errorCode: rejectionErrorCode,
@@ -594,13 +554,17 @@ actor AppActorPaymentProcessor {
                     requestId: appError.requestId
                 )
                 rememberCompletedResult(key: item.key, result: rejectionResult)
-                store.markPosted(key: item.ledgerKey)
+                if !isConsumable {
+                    store.markPosted(key: item.ledgerKey)
+                }
                 updated.phase = .deadLettered
                 updated.lastError = "permanent_client_error: \(error.localizedDescription)"
                 store.update(updated)
-                await finishTransaction(updated)
+                if !isConsumable {
+                    await finishTransaction(updated)
+                }
 
-                Log.receipts.warn("[key=\(item.key)] Permanent client error (HTTP \(appError.httpStatus ?? 0)) — dead-lettered")
+                Log.receipts.warn("[key=\(item.key)] Permanent client error (HTTP \(appError.httpStatus ?? 0)) — dead-lettered (consumable=\(isConsumable))")
                 emitEvent(.permanentlyRejected(
                     transactionId: item.transactionId,
                     errorCode: rejectionErrorCode
@@ -611,53 +575,27 @@ actor AppActorPaymentProcessor {
                     lastErrorCode: rejectionErrorCode
                 ), item: item)
                 resumeContinuation(key: item.key, result: rejectionResult)
+            } else if let appError = error as? AppActorError, appError.isSignatureError {
+                let delay = Self.unverifiedResponseBackoffDelay(attempt: item.attemptCount + 1)
+                Log.receipts.warn("[key=\(item.key)] Signature/clock verification failed (queued for retry): \(error.localizedDescription)")
+                scheduleRetry(item: item, backoff: delay, errorDescription: error.localizedDescription, errorCode: appError.code)
             } else if let appError = error as? AppActorError, appError.isTransient {
                 let effectiveErrorCode = appError.code ?? (appError.httpStatus == 429 ? "RATE_LIMIT_EXCEEDED" : nil)
-                let backoff = Self.retryDelay(
-                    attempt: updated.attemptCount,
-                    serverRetryAfter: appError.retryAfterSeconds
-                )
+                let delay = Self.retryDelay(attempt: item.attemptCount + 1, serverRetryAfter: appError.retryAfterSeconds)
                 if Self.isRateLimitCode(effectiveErrorCode) {
-                    let cooldownDate = Date().addingTimeInterval(backoff)
+                    let cooldownDate = Date().addingTimeInterval(delay)
                     rateLimitCooldownUntil = cooldownDate
                     store.setRateLimitCooldown(cooldownDate)
                     Log.receipts.debug("[key=\(item.key)] Rate-limit cooldown set until \(cooldownDate)")
                 }
-                updated.phase = .needsPost
-                updated.nextRetryAt = Date().addingTimeInterval(backoff)
-                updated.lastError = error.localizedDescription
-                store.update(updated)
-
                 Log.receipts.warn("[key=\(item.key)] Transient receipt POST failure (queued for retry): \(error.localizedDescription)")
-                emitEvent(.retryScheduled(
-                    transactionId: item.transactionId,
-                    attempt: updated.attemptCount,
-                    nextAttemptAt: updated.nextRetryAt,
-                    errorCode: effectiveErrorCode
-                ), item: item)
-                resumeContinuation(key: item.key, result: .queued)
+                scheduleRetry(item: item, backoff: delay, errorDescription: error.localizedDescription, errorCode: effectiveErrorCode)
             } else {
-                // A 2xx whose signature can't be verified (a device clock off by more than the
-                // allowed drift, a proxy rewriting responses) or an error outside AppActorError:
-                // never finished, and retried on its own curve, not every 3 s forever. A cancelled
-                // POST says nothing about the response and keeps the short schedule.
-                updated.phase = .needsPost
-                updated.nextRetryAt = Date().addingTimeInterval(
-                    error is CancellationError
-                        ? Self.backoffDelay(attempt: updated.attemptCount)
-                        : Self.unverifiedResponseBackoffDelay(attempt: updated.attemptCount)
-                )
-                updated.lastError = error.localizedDescription
-                store.update(updated)
-
+                let delay = error is CancellationError
+                    ? Self.backoffDelay(attempt: item.attemptCount + 1)
+                    : Self.unverifiedResponseBackoffDelay(attempt: item.attemptCount + 1)
                 Log.receipts.warn("[key=\(item.key)] Receipt POST failed (queued for retry): \(error.localizedDescription)")
-                emitEvent(.retryScheduled(
-                    transactionId: item.transactionId,
-                    attempt: updated.attemptCount,
-                    nextAttemptAt: updated.nextRetryAt,
-                    errorCode: nil
-                ), item: item)
-                resumeContinuation(key: item.key, result: .queued)
+                scheduleRetry(item: item, backoff: delay, errorDescription: error.localizedDescription, errorCode: (error as? AppActorError)?.code)
             }
         }
 
@@ -668,6 +606,23 @@ actor AppActorPaymentProcessor {
     private func handleResponse(item: AppActorPaymentQueueItem, response: AppActorReceiptPostResponse) async {
         switch response.status {
         case "ok":
+            if item.isConsumable == true {
+                guard response.finishTransaction == true, response.customer != nil else {
+                    let delay = Self.retryDelay(
+                        attempt: item.attemptCount + 1,
+                        serverRetryAfter: response.retryAfterSeconds
+                    )
+                    Log.receipts.warn("[key=\(item.key)] Consumable OK response missing explicit finishTransaction=true or customer confirmation — leaving unfinished")
+                    scheduleRetry(
+                        item: item,
+                        backoff: delay,
+                        errorDescription: "consumable_confirmation_missing",
+                        errorCode: "CONSUMABLE_UNCONFIRMED"
+                    )
+                    return
+                }
+            }
+
             let verification = AppActorVerificationResult.from(signatureVerified: response.signatureVerified)
             let shouldFinish = response.finishTransaction ?? true
             if shouldFinish {
@@ -718,42 +673,46 @@ actor AppActorPaymentProcessor {
             }
 
         default:
-            // retryable_error or unknown status
-            var updated = item
-            updated.attemptCount += 1
             let errorCode = response.error?.code
-
-            // Check for rate limit — apply + persist cooldown (survives restart)
+            let backoff = Self.retryDelay(
+                attempt: item.attemptCount + 1,
+                serverRetryAfter: response.retryAfterSeconds
+            )
             if Self.isRateLimitCode(errorCode) {
-                let cooldown = Self.retryDelay(attempt: updated.attemptCount, serverRetryAfter: response.retryAfterSeconds)
-                let cooldownDate = Date().addingTimeInterval(cooldown)
+                let cooldownDate = Date().addingTimeInterval(backoff)
                 rateLimitCooldownUntil = cooldownDate
                 store.setRateLimitCooldown(cooldownDate)
                 Log.receipts.debug("[key=\(item.key)] Rate-limit cooldown set until \(cooldownDate)")
             }
-
-            let backoff = Self.retryDelay(
-                attempt: updated.attemptCount,
-                serverRetryAfter: response.retryAfterSeconds
-            )
-            updated.phase = .needsPost
-            updated.claimedAt = nil
-            updated.nextRetryAt = Date().addingTimeInterval(backoff)
-            updated.lastError = response.status == "retryable_error"
+            let reason = response.status == "retryable_error"
                 ? "retryable_error\(errorCode.map { ": \($0)" } ?? "")"
                 : "unknown status: \(response.status)"
-            store.update(updated)
-
-            Log.receipts.debug("[key=\(item.key)] Retry scheduled (attempt \(updated.attemptCount), code: \(errorCode ?? "none"))")
-
-            emitEvent(.retryScheduled(
-                transactionId: item.transactionId,
-                attempt: updated.attemptCount,
-                nextAttemptAt: updated.nextRetryAt,
-                errorCode: errorCode
-            ), item: item)
-            resumeContinuation(key: item.key, result: .queued)
+            Log.receipts.debug("[key=\(item.key)] Retry scheduled (attempt \(item.attemptCount + 1), code: \(errorCode ?? "none"))")
+            scheduleRetry(item: item, backoff: backoff, errorDescription: reason, errorCode: errorCode)
         }
+    }
+
+    private func scheduleRetry(
+        item: AppActorPaymentQueueItem,
+        backoff: TimeInterval,
+        errorDescription: String,
+        errorCode: String?
+    ) {
+        var updated = item
+        updated.attemptCount += 1
+        updated.claimedAt = nil
+        updated.phase = .needsPost
+        updated.nextRetryAt = Date().addingTimeInterval(backoff)
+        updated.lastError = errorDescription
+        store.update(updated)
+
+        emitEvent(.retryScheduled(
+            transactionId: item.transactionId,
+            attempt: updated.attemptCount,
+            nextAttemptAt: updated.nextRetryAt,
+            errorCode: errorCode
+        ), item: item)
+        resumeContinuation(key: item.key, result: .queued)
     }
 
     // MARK: - Finish + Remove
@@ -872,6 +831,7 @@ actor AppActorPaymentProcessor {
             signedAppTransactionInfo: signedAppTransactionInfo,
             appUserId: appUserId,
             productId: transaction.productID,
+            isConsumable: transaction.productType == .consumable,
             originalTransactionId: String(transaction.originalID),
             storefront: storefront,
             offeringId: offeringId,

@@ -22,7 +22,6 @@ private func makePackage(
         customTypeIdentifier: nil,
         productId: productId,
         localizedPriceString: localizedPriceString,
-        product: nil,
         displayName: displayName,
         metadata: nil,
         position: position,
@@ -392,78 +391,6 @@ final class OfferingsManagerTests: XCTestCase {
         clock.advance(by: 5 * 60)
         _ = try await manager.getOfferings()
         XCTAssertEqual(networkCalls, 2, "Default .freshIfStale policy should fetch again once cache is stale")
-    }
-
-    func testReturnCachedThenRefreshReturnsStaleImmediately() async throws {
-        let emptyDto = AppActorOfferingsResponseDTO(currentOffering: nil, offerings: [])
-
-        var networkCalls = 0
-        client.getOfferingsHandler = { _ in
-            networkCalls += 1
-            if networkCalls == 1 {
-                return .fresh(emptyDto, eTag: nil, requestId: "req_1", signatureVerified: false)
-            }
-            try await Task.sleep(nanoseconds: 300_000_000)
-            return .fresh(emptyDto, eTag: nil, requestId: "req_2", signatureVerified: false)
-        }
-
-        let clock = MockDateProvider()
-        let manager = AppActorOfferingsManager(
-            client: client, productFetcher: fetcher, etagManager: etagManager,
-            dateProvider: { clock.now }
-        )
-
-        _ = try await manager.getOfferings()
-        XCTAssertEqual(networkCalls, 1)
-
-        clock.advance(by: 10 * 60)
-        let start = Date()
-        _ = try await manager.getOfferings(fetchPolicy: .returnCachedThenRefresh)
-        let elapsed = Date().timeIntervalSince(start)
-
-        XCTAssertLessThan(elapsed, 0.1, "SWR policy should return stale cache without waiting for revalidation")
-
-        try await Task.sleep(nanoseconds: 400_000_000)
-        XCTAssertEqual(networkCalls, 2, "Background revalidation should still happen after returning stale cache")
-    }
-
-    func testCacheOnlyThrowsWhenNoSuitableCacheExists() async {
-        let manager = AppActorOfferingsManager(
-            client: client, productFetcher: fetcher, etagManager: etagManager
-        )
-
-        do {
-            _ = try await manager.getOfferings(fetchPolicy: .cacheOnly)
-            XCTFail("Expected cache-only miss to throw")
-        } catch let error as AppActorError {
-            XCTAssertEqual(error.kind, .validation)
-            XCTAssertEqual(error.code, "OFFERINGS_CACHE_MISS")
-        } catch {
-            XCTFail("Unexpected error: \(error)")
-        }
-    }
-
-    func testCacheOnlyRejectsWrongLocaleDiskCache() async {
-        let dto = makeDTO(offeringId: "wrong-locale")
-        let payload = AppActorOfferingsManager.CachedPayload(
-            dto: dto,
-            preferredLocales: ["fr-FR"]
-        )
-        await etagManager.storeFresh(payload, for: .offerings, eTag: "fr_hash")
-
-        let manager = AppActorOfferingsManager(
-            client: client, productFetcher: fetcher, etagManager: etagManager
-        )
-
-        do {
-            _ = try await manager.getOfferings(fetchPolicy: .cacheOnly)
-            XCTFail("Expected locale-mismatched cache to be rejected")
-        } catch let error as AppActorError {
-            XCTAssertEqual(error.kind, .validation)
-            XCTAssertEqual(error.code, "OFFERINGS_CACHE_MISS")
-        } catch {
-            XCTFail("Unexpected error: \(error)")
-        }
     }
 
     // MARK: - Single-Flight (N Calls -> 1 Network)
@@ -855,11 +782,12 @@ final class OfferingsManagerTests: XCTestCase {
 
         let offerings = AppActorOfferings(
             current: offering1,
-            all: ["o1": offering1, "o2": offering2],
+            all: ["premium": offering1, "basic": offering2],
             productEntitlements: [:]
         )
 
         XCTAssertEqual(offerings.current?.id, "o1")
+        XCTAssertEqual(offerings.all["basic"]?.id, "o2")
         XCTAssertEqual(offerings.offering(id: "o2")?.displayName, "Basic")
         XCTAssertEqual(offerings.offering("premium")?.id, "o1")
         XCTAssertNil(offerings.offering(id: "nonexistent"))
@@ -1418,7 +1346,7 @@ final class OfferingsManagerTests: XCTestCase {
         }
         """
 
-        let offeringsCacheFile = cacheDir.appendingPathComponent("\(AppActorCacheResource.offerings.cacheKey).json")
+        let offeringsCacheFile = cacheDir.appendingPathComponent("\(AppActorCacheResource.offerings.cacheKey).cache")
 
         func writeLegacyOfferingsFile() throws {
             let entry = AppActorCacheEntry(
@@ -1430,7 +1358,9 @@ final class OfferingsManagerTests: XCTestCase {
             )
             let enc = JSONEncoder()
             enc.dateEncodingStrategy = .secondsSince1970
-            try enc.encode(entry).write(to: offeringsCacheFile, options: .atomic)
+            let encoded = try enc.encode(entry)
+            let sealed = try XCTUnwrap(AppActorCacheCrypto.seal(encoded, cacheKey: AppActorCacheResource.offerings.cacheKey))
+            try sealed.write(to: offeringsCacheFile, options: .atomic)
             XCTAssertTrue(FileManager.default.fileExists(atPath: offeringsCacheFile.path))
         }
 
@@ -1444,25 +1374,14 @@ final class OfferingsManagerTests: XCTestCase {
             "Legacy pre-bump cache file must be cleared from disk on rejection"
         )
 
-        // 2. cacheOnly rejects legacy cache with OFFERINGS_CACHE_MISS
-        try writeLegacyOfferingsFile()
-        let manager2 = AppActorOfferingsManager(client: client, productFetcher: fetcher, etagManager: etagManager)
-        do {
-            _ = try await manager2.getOfferings(fetchPolicy: .cacheOnly)
-            XCTFail("Expected OFFERINGS_CACHE_MISS for legacy keyless cache")
-        } catch let error as AppActorError {
-            XCTAssertEqual(error.code, "OFFERINGS_CACHE_MISS")
-        }
-        XCTAssertFalse(FileManager.default.fileExists(atPath: offeringsCacheFile.path))
-
-        // 3. Offline launch with legacy cache does NOT serve old keyless offerings
+        // 2. Offline launch with legacy cache does NOT serve old keyless offerings
         try writeLegacyOfferingsFile()
         client.getOfferingsHandler = { _ in
             throw AppActorError.networkError(URLError(.notConnectedToInternet))
         }
         let manager3 = AppActorOfferingsManager(client: client, productFetcher: fetcher, etagManager: etagManager)
         do {
-            _ = try await manager3.getOfferings(fetchPolicy: .freshIfStale)
+            _ = try await manager3.getOfferings()
             XCTFail("Offline launch must not fall back to legacy keyless disk cache")
         } catch let error as AppActorError {
             XCTAssertTrue(error.isNetworkOrServerError)
@@ -1471,14 +1390,14 @@ final class OfferingsManagerTests: XCTestCase {
         XCTAssertNil(cachedAfterOffline)
         XCTAssertEqual(fetcher.fetchCalls.count, 0, "StoreKit enrichment must never run for rejected legacy cache")
 
-        // 4. Offline bootstrap prefetch does NOT serve legacy cache
+        // 3. Offline bootstrap prefetch does NOT serve legacy cache
         try writeLegacyOfferingsFile()
         let manager4 = AppActorOfferingsManager(client: client, productFetcher: fetcher, etagManager: etagManager)
         await manager4.prefetchForBootstrap()
         let settled = await manager4.settledOfferings()
         XCTAssertNil(settled, "Offline bootstrap prefetch must not warm rejected legacy keyless cache")
 
-        // 5. Online launch ignores legacy ETag (sends nil), fetches fresh 200, writes v2 cache
+        // 4. Online launch ignores legacy ETag (sends nil), fetches fresh 200, writes v2 cache
         try writeLegacyOfferingsFile()
         var receivedETags: [String?] = []
         let freshDTO = AppActorOfferingsResponseDTO(
@@ -1491,7 +1410,7 @@ final class OfferingsManagerTests: XCTestCase {
             return .fresh(freshDTO, eTag: "W/\"fresh-v2-etag\"", requestId: "req_upgrade", signatureVerified: true)
         }
         let manager5 = AppActorOfferingsManager(client: client, productFetcher: fetcher, etagManager: etagManager)
-        _ = try await manager5.getOfferings(fetchPolicy: .freshIfStale)
+        _ = try await manager5.getOfferings()
         XCTAssertEqual(receivedETags, [nil], "Upgraded SDK must NOT send the legacy keyless cache's ETag")
 
         let upgradedEntry = await etagManager.cached(AppActorOfferingsManager.CachedPayload.self, for: .offerings)
@@ -1519,7 +1438,7 @@ final class OfferingsManagerTests: XCTestCase {
             ),
         ]
 
-        let offeringsCacheFile = cacheDir.appendingPathComponent("\(AppActorCacheResource.offerings.cacheKey).json")
+        let offeringsCacheFile = cacheDir.appendingPathComponent("\(AppActorCacheResource.offerings.cacheKey).cache")
         let enc = JSONEncoder()
         enc.dateEncodingStrategy = .secondsSince1970
 
@@ -1531,7 +1450,9 @@ final class OfferingsManagerTests: XCTestCase {
                 responseVerified: true,
                 verificationResult: .verified
             )
-            try enc.encode(entry).write(to: offeringsCacheFile, options: .atomic)
+            let encoded = try enc.encode(entry)
+            let sealed = try XCTUnwrap(AppActorCacheCrypto.seal(encoded, cacheKey: AppActorCacheResource.offerings.cacheKey))
+            try sealed.write(to: offeringsCacheFile, options: .atomic)
 
             let manager = AppActorOfferingsManager(client: client, productFetcher: fetcher, etagManager: etagManager)
             let loaded = await manager.loadFromDiskCache()

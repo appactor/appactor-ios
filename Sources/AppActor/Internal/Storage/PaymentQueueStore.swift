@@ -52,6 +52,10 @@ protocol AppActorPaymentQueueStoreProtocol: AnyObject, Sendable {
     /// Marks a key as successfully posted with the current timestamp.
     func markPosted(key: String)
 
+    /// Removes posted-ledger entries for `appUserId` (and any legacy unscoped entries),
+    /// or clears all entries when `appUserId` is `nil`.
+    func clearPostedLedger(forAppUserId appUserId: String?)
+
     /// Removes ledger entries older than the given retention interval.
     func purgeExpiredLedgerEntries(olderThan retention: TimeInterval)
 
@@ -316,6 +320,20 @@ final class AppActorAtomicJSONQueueStore: AppActorPaymentQueueStoreProtocol, @un
             ledger = Dictionary(uniqueKeysWithValues: sorted.prefix(Self.maxLedgerEntries).map { ($0.key, $0.value) })
         }
 
+        postedLedger = ledger
+        let map = loadFromDisk()
+        writeToDisk(map)
+    }
+
+    func clearPostedLedger(forAppUserId appUserId: String?) {
+        var ledger = loadLedger()
+        guard !isFileUnreadable else { return }
+        if let appUserId {
+            let userPrefix = "\(appUserId):"
+            ledger = ledger.filter { !$0.key.hasPrefix(userPrefix) && !$0.key.hasPrefix("apple:") }
+        } else {
+            ledger.removeAll()
+        }
         postedLedger = ledger
         let map = loadFromDisk()
         writeToDisk(map)

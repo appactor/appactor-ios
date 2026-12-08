@@ -69,6 +69,9 @@ struct AppActorRestoreItemDTO: Decodable, Sendable {
 
     /// Whether the restore settled this transaction (`recordedTransactionIds`).
     var isRecorded: Bool { status == "restored" || status == "noop" }
+
+    /// Whether the restore reported an ownership conflict for this transaction.
+    var isConflict: Bool { status == "conflict" }
 }
 
 // MARK: - Internal Result
@@ -79,7 +82,28 @@ struct AppActorRestoreResult: Sendable {
     let restoredCount: Int
     let transferred: Bool
     let recordedTransactionIds: Set<String>
+    let conflictTransactionIds: Set<String>
     let requestId: String?
     let customerETag: String?
     let signatureVerified: Bool
+
+    init(
+        customerInfo: AppActorCustomerInfo,
+        restoredCount: Int,
+        transferred: Bool,
+        recordedTransactionIds: Set<String>,
+        conflictTransactionIds: Set<String> = [],
+        requestId: String?,
+        customerETag: String?,
+        signatureVerified: Bool
+    ) {
+        self.customerInfo = customerInfo
+        self.restoredCount = restoredCount
+        self.transferred = transferred
+        self.recordedTransactionIds = recordedTransactionIds
+        self.conflictTransactionIds = conflictTransactionIds
+        self.requestId = requestId
+        self.customerETag = customerETag
+        self.signatureVerified = signatureVerified
+    }
 }

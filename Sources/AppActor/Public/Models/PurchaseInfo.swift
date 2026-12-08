@@ -8,6 +8,7 @@ public struct AppActorPurchaseInfo: Sendable, Codable, Equatable {
     public let originalTransactionId: String?
     public let purchaseDate: Date?
     public let isSandbox: Bool
+    public let quantity: Int
 
     public init(
         store: AppActorStore,
@@ -15,7 +16,8 @@ public struct AppActorPurchaseInfo: Sendable, Codable, Equatable {
         transactionId: String? = nil,
         originalTransactionId: String? = nil,
         purchaseDate: Date? = nil,
-        isSandbox: Bool = false
+        isSandbox: Bool = false,
+        quantity: Int = 1
     ) {
         self.store = store
         self.productId = productId
@@ -23,5 +25,21 @@ public struct AppActorPurchaseInfo: Sendable, Codable, Equatable {
         self.originalTransactionId = originalTransactionId
         self.purchaseDate = purchaseDate
         self.isSandbox = isSandbox
+        self.quantity = quantity
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case store, productId, transactionId, originalTransactionId, purchaseDate, isSandbox, quantity
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        store = try c.decode(AppActorStore.self, forKey: .store)
+        productId = try c.decode(String.self, forKey: .productId)
+        transactionId = try c.decodeIfPresent(String.self, forKey: .transactionId)
+        originalTransactionId = try c.decodeIfPresent(String.self, forKey: .originalTransactionId)
+        purchaseDate = try c.decodeIfPresent(Date.self, forKey: .purchaseDate)
+        isSandbox = (try? c.decodeIfPresent(Bool.self, forKey: .isSandbox)) ?? false
+        quantity = (try? c.decodeIfPresent(Int.self, forKey: .quantity)) ?? 1
     }
 }

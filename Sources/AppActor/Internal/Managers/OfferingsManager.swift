@@ -95,7 +95,6 @@ actor AppActorOfferingsManager {
     private var inFlightTask: Task<AppActorOfferings, Error>?
     private var networkStageTask: Task<NetworkStagePayload, Error>?
     private var enrichmentTask: Task<AppActorOfferings, Error>?
-    private var revalidationTask: Task<Void, Never>?
     private var isBackground: Bool = false
     /// Generation counter incremented on `clearCache()` to prevent stale task writes.
     private var cacheGeneration: UInt64 = 0
@@ -151,56 +150,17 @@ actor AppActorOfferingsManager {
         return age < ttl
     }
 
-    private func startRevalidationIfNeeded() {
-        guard revalidationTask == nil, inFlightTask == nil else { return }
-        revalidationTask = Task { [weak self] in
-            guard let self else { return }
-            _ = try? await self.fetchCoalesced()
-            await self.clearRevalidationTask()
-        }
-    }
-
     // MARK: - Public API
 
-    /// Returns offerings, using the requested fetch policy to decide how stale cache is handled.
-    func getOfferings(
-        fetchPolicy: AppActorOfferingsFetchPolicy = .freshIfStale
-    ) async throws -> AppActorOfferings {
+    /// Returns offerings, using a fresh in-memory cache when within TTL or fetching coalesced fresh data.
+    func getOfferings() async throws -> AppActorOfferings {
         // Fresh cache → return immediately
         if let cached = suitableInMemoryCache(), isCacheFresh() {
             return cached
         }
 
-        switch fetchPolicy {
-        case .freshIfStale:
-            // No suitable fresh cache → wait for a fresh fetch.
-            if let enrichmentTask = enrichmentTask {
-                return try await enrichmentTask.value
-            }
-            return try await fetchCoalesced()
-
-        case .returnCachedThenRefresh:
-            if let cached = suitableInMemoryCache() {
-                startRevalidationIfNeeded()
-                return cached
-            }
-            if let disk = await loadFromDiskCache() {
-                startRevalidationIfNeeded()
-                return disk
-            }
-
-        case .cacheOnly:
-            if let cached = suitableInMemoryCache() {
-                return cached
-            }
-            if let disk = await loadFromDiskCache() {
-                return disk
-            }
-            throw AppActorError.offeringsCacheMiss()
-        }
-
-        // No cache at all → must wait
-        if let enrichmentTask = enrichmentTask {
+        // Wait for any in-flight StoreKit enrichment (e.g., started during bootstrap)
+        if let enrichmentTask {
             return try await enrichmentTask.value
         }
 
@@ -209,6 +169,14 @@ actor AppActorOfferingsManager {
 
     /// Returns the current in-memory cached offerings, or `nil`.
     var cached: AppActorOfferings? { cachedOfferings }
+
+    /// Seeds the fresh in-memory cache so tests can exercise `AppActor.offerings()` without
+    /// hitting live StoreKit product lookups.
+    func seedCachedOfferingsForTesting(_ offerings: AppActorOfferings) {
+        self.cachedOfferings = offerings
+        self.cachedAt = dateProvider()
+        self.cachedLocales = currentPreferredLocales()
+    }
 
     /// The last `request_id` from an offerings response.
     var requestId: String? { lastRequestId }
@@ -246,11 +214,9 @@ actor AppActorOfferingsManager {
         inFlightTask?.cancel()
         networkStageTask?.cancel()
         enrichmentTask?.cancel()
-        revalidationTask?.cancel()
         inFlightTask = nil
         networkStageTask = nil
         enrichmentTask = nil
-        revalidationTask = nil
     }
 
     func currentProductEntitlements() async -> [String: [String]] {
@@ -358,10 +324,6 @@ actor AppActorOfferingsManager {
 
         inFlightTask = task
         return try await task.value
-    }
-
-    private func clearRevalidationTask() {
-        revalidationTask = nil
     }
 
     /// Only clears inFlightTask if the generation matches (clearCache hasn't been called).
@@ -622,6 +584,11 @@ actor AppActorOfferingsManager {
         let displayName: String
         let description: String
         let subscriptionGroupId: String?
+        let subscriptionPeriod: AppActorSubscriptionPeriod?
+        let introductoryOffer: AppActorSubscriptionOffer?
+        let isEligibleForIntroOffer: Bool
+        let promotionalOffers: [AppActorSubscriptionOffer]
+        let storeProduct: Product?
 
         init(
             displayPrice: String,
@@ -629,7 +596,12 @@ actor AppActorOfferingsManager {
             currencyCode: String,
             displayName: String,
             description: String,
-            subscriptionGroupId: String? = nil
+            subscriptionGroupId: String? = nil,
+            subscriptionPeriod: AppActorSubscriptionPeriod? = nil,
+            introductoryOffer: AppActorSubscriptionOffer? = nil,
+            isEligibleForIntroOffer: Bool = false,
+            promotionalOffers: [AppActorSubscriptionOffer] = [],
+            storeProduct: Product? = nil
         ) {
             self.displayPrice = displayPrice
             self.price = price
@@ -637,16 +609,32 @@ actor AppActorOfferingsManager {
             self.displayName = displayName
             self.description = description
             self.subscriptionGroupId = subscriptionGroupId
+            self.subscriptionPeriod = subscriptionPeriod
+            self.introductoryOffer = introductoryOffer
+            self.isEligibleForIntroOffer = isEligibleForIntroOffer
+            self.promotionalOffers = promotionalOffers
+            self.storeProduct = storeProduct
         }
 
-        init(product: Product) {
+        init(product: Product) async {
+            let subscription = product.subscription
+            let eligible = if let subscription {
+                await subscription.isEligibleForIntroOffer
+            } else {
+                false
+            }
             self.init(
                 displayPrice: product.displayPrice,
                 price: product.price,
                 currencyCode: product.priceFormatStyle.currencyCode,
                 displayName: product.displayName,
                 description: product.description,
-                subscriptionGroupId: product.subscription?.subscriptionGroupID
+                subscriptionGroupId: subscription?.subscriptionGroupID,
+                subscriptionPeriod: subscription.map { AppActorSubscriptionPeriod(storeKitPeriod: $0.subscriptionPeriod) },
+                introductoryOffer: subscription?.introductoryOffer.map { AppActorSubscriptionOffer(storeKitOffer: $0) },
+                isEligibleForIntroOffer: eligible,
+                promotionalOffers: subscription?.promotionalOffers.map { AppActorSubscriptionOffer(storeKitOffer: $0) } ?? [],
+                storeProduct: product
             )
         }
     }
@@ -674,7 +662,11 @@ actor AppActorOfferingsManager {
             throw AppActorError.storeKitProductsMissing(requestedIds: allIds)
         }
 
-        let productInfos = productMap.mapValues(EnrichedProductInfo.init(product:))
+        var productInfos: [String: EnrichedProductInfo] = [:]
+        productInfos.reserveCapacity(productMap.count)
+        for (id, product) in productMap {
+            productInfos[id] = await EnrichedProductInfo(product: product)
+        }
         return Self.buildOfferings(from: dto, products: productInfos, verification: verification)
     }
 
@@ -732,7 +724,12 @@ actor AppActorOfferingsManager {
                     productType: productRef.productType,
                     productName: productRef.displayName ?? skProduct.displayName,
                     productDescription: skProduct.description,
-                    subscriptionGroupId: skProduct.subscriptionGroupId
+                    subscriptionGroupId: skProduct.subscriptionGroupId,
+                    subscriptionPeriod: skProduct.subscriptionPeriod,
+                    introductoryOffer: skProduct.introductoryOffer,
+                    isEligibleForIntroOffer: skProduct.isEligibleForIntroOffer,
+                    promotionalOffers: skProduct.promotionalOffers,
+                    storeProduct: skProduct.storeProduct
                 ))
             }
 
@@ -759,7 +756,7 @@ actor AppActorOfferingsManager {
                 packages: enrichedPackages
             )
 
-            allOfferings[offering.id] = offering
+            allOfferings[offering.offeringKey] = offering
 
             if offeringDTO.isCurrent {
                 currentOffering = offering
@@ -767,7 +764,9 @@ actor AppActorOfferingsManager {
         }
 
         if currentOffering == nil, let serverCurrent = dto.currentOffering {
-            currentOffering = allOfferings[serverCurrent.id]
+            let trimmedKey = serverCurrent.lookupKey.trimmingCharacters(in: .whitespacesAndNewlines)
+            let lookupKey = trimmedKey.isEmpty ? serverCurrent.id : trimmedKey
+            currentOffering = allOfferings[lookupKey] ?? allOfferings.values.first { $0.id == serverCurrent.id }
         }
 
         return AppActorOfferings(current: currentOffering, all: allOfferings, productEntitlements: dto.productEntitlements, verification: verification)

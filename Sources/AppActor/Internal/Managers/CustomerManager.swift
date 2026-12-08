@@ -10,11 +10,14 @@ actor AppActorCustomerManager {
 
     /// TTL used for foreground staleness checks (matches OfferingsManager pattern).
     static let foregroundTTL: TimeInterval = 5 * 60
+    /// Bounded 3-day offline grace window for cached customer snapshots.
+    static let defaultOfflineCacheGraceTTL: TimeInterval = 3 * 24 * 60 * 60
 
     private let client: any AppActorPaymentClientProtocol
     private let etagManager: AppActorETagManager
     private let entitlementChecker: any AppActorStoreKitEntitlementCheckerProtocol
     private let cacheTTL: TimeInterval
+    private let offlineCacheGraceTTL: TimeInterval
 
     /// The app user ID this manager is currently caching for.
     private var currentAppUserId: String?
@@ -33,12 +36,14 @@ actor AppActorCustomerManager {
         client: any AppActorPaymentClientProtocol,
         etagManager: AppActorETagManager,
         entitlementChecker: any AppActorStoreKitEntitlementCheckerProtocol = AppActorStoreKitEntitlementChecker(),
-        cacheTTL: TimeInterval = 24 * 60 * 60
+        cacheTTL: TimeInterval = 24 * 60 * 60,
+        offlineCacheGraceTTL: TimeInterval = defaultOfflineCacheGraceTTL
     ) {
         self.client = client
         self.etagManager = etagManager
         self.entitlementChecker = entitlementChecker
         self.cacheTTL = cacheTTL
+        self.offlineCacheGraceTTL = offlineCacheGraceTTL
     }
 
     /// The currently cached customer info, if any.
@@ -47,11 +52,12 @@ actor AppActorCustomerManager {
         return await cachedInfo(appUserId: userId)
     }
 
-    /// Reads the persisted customer cache for a specific user, without rebinding the
-    /// manager's active user (a pure read), labelled with the verification its cache entry was
-    /// stored with, which a fetched snapshot is stored without.
+    /// Reads the persisted customer cache for a specific user within the offline grace window,
+    /// without rebinding the manager's active user (a pure read).
     func cachedInfo(appUserId: String) async -> AppActorCustomerInfo? {
-        guard let cached = await etagManager.cached(AppActorCustomerInfo.self, for: .customer(appUserId: appUserId)) else {
+        let resource = AppActorCacheResource.customer(appUserId: appUserId)
+        guard await etagManager.isWithinOfflineGrace(for: resource, ttl: offlineCacheGraceTTL),
+              let cached = await etagManager.cached(AppActorCustomerInfo.self, for: resource) else {
             return nil
         }
         return cached.value.withVerification(cached.verification)
@@ -206,8 +212,8 @@ actor AppActorCustomerManager {
     ///
     /// - Returns: Set of entitlement keys that are active offline.
     func activeEntitlementKeysOffline(appUserId: String?) async -> Set<String> {
-        // 1. SK2 product IDs + offerings mapping → derive entitlement keys
-        let derivedKeys = await derivedEntitlementKeysFromStoreKit()
+        // 1. SK2 product IDs + offerings mapping → derive entitlement keys (scoped by appAccountToken when user known)
+        let derivedKeys = await derivedEntitlementKeysFromStoreKit(appUserId: appUserId)
         if !derivedKeys.isEmpty {
             return derivedKeys
         }
@@ -221,8 +227,9 @@ actor AppActorCustomerManager {
         return []
     }
 
-    private func derivedEntitlementKeysFromStoreKit() async -> Set<String> {
-        let activeIds = await entitlementChecker.activeProductIds()
+    private func derivedEntitlementKeysFromStoreKit(appUserId: String?) async -> Set<String> {
+        let expectedToken = appUserId.map { AppActorUserDefaultsPaymentStorage.deterministicAppAccountToken(for: $0) }
+        let activeIds = await entitlementChecker.activeProductIds(expectedAppAccountToken: expectedToken)
         guard !activeIds.isEmpty else {
             return []
         }
@@ -241,11 +248,13 @@ actor AppActorCustomerManager {
     }
 
     func derivedNonSubscriptionsFromStoreKit(
-        offeringsManager: AppActorOfferingsManager?
+        offeringsManager: AppActorOfferingsManager?,
+        appUserId: String
     ) async -> [String: [AppActorNonSubscription]] {
         guard let offeringsManager else { return [:] }
 
-        let activeIds = await entitlementChecker.activeProductIds()
+        let expectedToken = AppActorUserDefaultsPaymentStorage.deterministicAppAccountToken(for: appUserId)
+        let activeIds = await entitlementChecker.activeProductIds(expectedAppAccountToken: expectedToken)
         guard !activeIds.isEmpty else {
             return [:]
         }
@@ -275,7 +284,9 @@ actor AppActorCustomerManager {
 
     private func cachedActiveEntitlementKeys(appUserId: String) async -> Set<String>? {
         let resource = AppActorCacheResource.customer(appUserId: appUserId)
-        guard await etagManager.isFresh(for: resource, ttl: cacheTTL),
+        let effectiveTTL = min(cacheTTL, offlineCacheGraceTTL)
+        guard await etagManager.isFresh(for: resource, ttl: effectiveTTL),
+              await etagManager.isWithinOfflineGrace(for: resource, ttl: offlineCacheGraceTTL),
               let cached = await etagManager.cached(AppActorCustomerInfo.self, for: resource) else {
             return nil
         }

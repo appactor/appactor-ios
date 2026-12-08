@@ -23,27 +23,30 @@ AppActor handles in-app purchases, subscriptions, and entitlements so you can fo
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/appactor/appactor-ios.git", from: "0.2.2")
+    .package(url: "https://github.com/appactor/appactor-ios.git", from: "0.2.3")
 ]
 ```
 
 ### CocoaPods
 
 ```ruby
-pod 'AppActor', '~> 0.2.2'
+pod 'AppActor', '~> 0.2.3'
 ```
 
 ## Quick Start
 
 ```swift
-// Configure once
+// Configure once (non-blocking: returns once local identity & disk cache are ready)
 await AppActor.configure(apiKey: "pk_YOUR_API_KEY")
 
-// Fetch offerings
+// Fetch offerings (automatically applies offering-targeted A/B experiments)
 let offerings = try await AppActor.shared.offerings()
 
 // Make a purchase
-let result = try await AppActor.shared.purchase(package: offerings.current?.monthly!)
+if let package = offerings.current?.monthly {
+    let result = try await AppActor.shared.purchase(package: package)
+    _ = result
+}
 
 // Check entitlements
 let isPremium = AppActor.shared.customerInfo.hasActiveEntitlement("premium")
@@ -54,12 +57,13 @@ let isPremium = AppActor.shared.customerInfo.hasActiveEntitlement("premium")
 ```swift
 // All offerings, or one by its offering key (the dashboard "lookup key")
 let offerings = try await AppActor.shared.offerings()
-offerings.current                         // the current offering
+offerings.current                         // the current offering (or experiment target offering)
 offerings.allOfferings                    // [AppActorOffering], current first
 offerings["onboarding"]                   // by offeringKey
+offerings.all["onboarding"]               // keyed by offeringKey (matches subscript)
 let onboarding = try await AppActor.shared.offering("onboarding")   // fetch + lookup in one call
 
-// Experiments — never optional, so no unwrapping
+// Experiments — 5-minute cached batch evaluated via POST /v1/experiments/evaluate, never optional
 let paywall = try await AppActor.shared.experiment("paywall_test")
 if paywall.isVariant("annual_first") { showAnnualFirst() }
 paywall.variantKey                        // "control", "annual_first", … or nil when not enrolled

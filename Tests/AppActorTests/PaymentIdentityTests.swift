@@ -48,104 +48,7 @@ final class PaymentIdentityTests: XCTestCase {
         super.tearDown()
     }
 
-    // MARK: - Identify
-
-    func testIdentifyGeneratesAnonIdWhenMissing() async throws {
-        let info = try await appactor.identify()
-
-        XCTAssertEqual(mockClient.identifyCalls.count, 1)
-        let request = mockClient.identifyCalls[0]
-        XCTAssertTrue(request.appUserId.hasPrefix("appactor-anon-"))
-        XCTAssertEqual(request.platform, "ios")
-        XCTAssertEqual(info.appUserId, request.appUserId)
-    }
-
-    func testIdentifyUsesExistingAppUserId() async throws {
-        storage.setAppUserId("existing_user_42")
-
-        let info = try await appactor.identify()
-
-        XCTAssertEqual(mockClient.identifyCalls.count, 1)
-        XCTAssertEqual(mockClient.identifyCalls[0].appUserId, "existing_user_42")
-        XCTAssertEqual(info.appUserId, "existing_user_42")
-    }
-
-    func testIdentifyOverwritesLocalIdWhenServerDiffers() async throws {
-        storage.setAppUserId("original_id")
-
-        mockClient.identifyHandler = { _ in
-            AppActorIdentifyResult(
-                appUserId: "server_normalized_id",
-                customerInfo: AppActorCustomerInfo(appUserId: "server_normalized_id"),
-                customerETag: nil,
-                requestId: "req_1",
-                signatureVerified: false
-            )
-        }
-
-        let info = try await appactor.identify()
-
-        XCTAssertEqual(info.appUserId, "server_normalized_id")
-        XCTAssertEqual(storage.currentAppUserId, "server_normalized_id")
-    }
-
-    func testIdentifyStoresCustomerCache() async throws {
-        let entitlement = AppActorEntitlementInfo(id: "premium", isActive: true)
-        mockClient.identifyHandler = { request in
-            AppActorIdentifyResult(
-                appUserId: request.appUserId,
-                customerInfo: AppActorCustomerInfo(
-                    entitlements: ["premium": entitlement],
-                    appUserId: request.appUserId
-                ),
-                customerETag: "hash_abc",
-                requestId: "req_2",
-                signatureVerified: false
-            )
-        }
-
-        let _ = try await appactor.identify()
-
-        // Customer cache should be seeded
-        let appUserId = storage.currentAppUserId!
-        let cached = await appactor.paymentETagManager?.cached(AppActorCustomerInfo.self, for: .customer(appUserId: appUserId))
-        XCTAssertNotNil(cached, "Customer cache should be populated after identify")
-        XCTAssertEqual(cached?.value.appUserId, appUserId)
-        XCTAssertEqual(cached?.eTag, "hash_abc")
-        XCTAssertEqual(cached?.value.entitlements.count, 1)
-        XCTAssertEqual(cached?.value.entitlements["premium"]?.id, "premium")
-    }
-
-    func testIdentifySendsConsistentAppUserId() async throws {
-        let _ = try await appactor.identify()
-
-        let request = mockClient.identifyCalls[0]
-        XCTAssertNotNil(request.appUserId)
-
-        // Subsequent call should send the same app_user_id
-        let _ = try await appactor.identify()
-        XCTAssertEqual(
-            mockClient.identifyCalls[0].appUserId,
-            mockClient.identifyCalls[1].appUserId
-        )
-    }
-
-    func testIdentifyTracksRequestId() async throws {
-        mockClient.identifyHandler = { request in
-            AppActorIdentifyResult(
-                appUserId: request.appUserId,
-                customerInfo: AppActorCustomerInfo(appUserId: request.appUserId),
-                customerETag: nil,
-                requestId: "req_tracked_123",
-                signatureVerified: false
-            )
-        }
-
-        let _ = try await appactor.identify()
-
-        XCTAssertEqual(storage.lastRequestId, "req_tracked_123")
-        XCTAssertEqual(appactor.lastPaymentRequestId, "req_tracked_123")
-    }
+    // MARK: - Identity Options
 
     func testPurchaseOptionsAlwaysEnsureAppAccountToken() {
         let existingToken = storage.appAccountToken
@@ -157,21 +60,6 @@ final class PaymentIdentityTests: XCTestCase {
         XCTAssertEqual(prepared.token.uuidString.lowercased(), storage.appAccountToken?.uuidString.lowercased())
         XCTAssertEqual(prepared.token, existingToken)
         XCTAssertEqual(prepared.options.count, 1)
-    }
-
-    func testIdentifyThrowsWhenNotConfigured() async {
-        appactor.paymentConfig = nil
-        appactor.paymentClient = nil
-        appactor.paymentStorage = nil
-
-        do {
-            let _ = try await appactor.identify()
-            XCTFail("Should have thrown")
-        } catch let error as AppActorError {
-            XCTAssertEqual(error.kind, .notConfigured)
-        } catch {
-            XCTFail("Unexpected error: \(error)")
-        }
     }
 
     // MARK: - Login
@@ -193,9 +81,7 @@ final class PaymentIdentityTests: XCTestCase {
 
         let info = try await appactor.logIn(newAppUserId: "target_user")
 
-        // configureForTesting seeds a local anonymous identity and confirms it for the processor,
-        // so logIn can go straight to the login call without a pre-login identify request.
-        XCTAssertEqual(mockClient.identifyCalls.count, 0)
+        // configureForTesting seeds a local anonymous identity, so logIn goes straight to login.
         XCTAssertEqual(mockClient.loginCalls.count, 1)
         XCTAssertEqual(info.appUserId, "target_user")
     }
@@ -302,7 +188,6 @@ final class PaymentIdentityTests: XCTestCase {
         XCTAssertNotNil(newId)
         XCTAssertTrue(newId!.hasPrefix("appactor-anon-"))
         XCTAssertNotEqual(newId, "logged_in_user")
-        XCTAssertEqual(mockClient.identifyCalls.count, 0)
     }
 
     func testLogoutReturnsTrueWithoutServerCall() async throws {
@@ -349,7 +234,7 @@ final class PaymentIdentityTests: XCTestCase {
         storage.setAppUserId("user")
         let result = try await appactor.logOut()
         XCTAssertTrue(result)
-        XCTAssertEqual(mockClient.identifyCalls.count, 0)
+        XCTAssertTrue(appactor.isAnonymous)
     }
 
     func testLogoutDoesNotPostASAUserIdUpdate() async throws {
@@ -381,7 +266,7 @@ final class PaymentIdentityTests: XCTestCase {
                     "premium": {
                         "isActive": true,
                         "productId": "com.app.monthly",
-                        "expiresAt": "2025-07-15T12:00:00Z",
+                        "expiresAt": "2099-07-15T12:00:00Z",
                         "purchaseDate": "2025-06-15T12:00:00Z"
                     }
                 },
@@ -389,7 +274,7 @@ final class PaymentIdentityTests: XCTestCase {
                     "com.app.monthly": {
                         "productId": "com.app.monthly",
                         "isActive": true,
-                        "expiresAt": "2025-07-15T12:00:00Z",
+                        "expiresAt": "2099-07-15T12:00:00Z",
                         "purchaseDate": "2025-06-15T12:00:00Z",
                         "periodType": "normal",
                         "store": "app_store"
@@ -400,7 +285,7 @@ final class PaymentIdentityTests: XCTestCase {
         """.data(using: .utf8)!
 
         let decoder = JSONDecoder()
-        let response = try decoder.decode(AppActorIdentifyResponseDTO.self, from: json)
+        let response = try decoder.decode(AppActorLoginResponseDTO.self, from: json)
 
         XCTAssertEqual(response.appUserId, "user_abc123")
         XCTAssertEqual(response.requestId, "req_xyz789")
@@ -433,7 +318,7 @@ final class PaymentIdentityTests: XCTestCase {
         """.data(using: .utf8)!
 
         let decoder = JSONDecoder()
-        let response = try decoder.decode(AppActorIdentifyResponseDTO.self, from: json)
+        let response = try decoder.decode(AppActorLoginResponseDTO.self, from: json)
 
         XCTAssertEqual(response.appUserId, "anon_user")
         XCTAssertNil(response.requestDate)
@@ -474,7 +359,7 @@ final class PaymentIdentityTests: XCTestCase {
         }
         """.data(using: .utf8)!
 
-        let response = try JSONDecoder().decode(AppActorIdentifyResponseDTO.self, from: json)
+        let response = try JSONDecoder().decode(AppActorLoginResponseDTO.self, from: json)
 
         XCTAssertEqual(response.appUserId, "user_abc123")
         XCTAssertEqual(response.requestId, "req_user_v2")
@@ -732,8 +617,8 @@ final class PaymentIdentityTests: XCTestCase {
     // MARK: - Reset
 
     func testResetPaymentClearsIdentity() async throws {
-        // Establish identity first
-        let _ = try await appactor.identify()
+        storage.setAppUserId("reset_user_id")
+        storage.setLastRequestId("req_before_reset")
         XCTAssertNotNil(storage.currentAppUserId)
 
         await appactor.reset()
@@ -744,13 +629,16 @@ final class PaymentIdentityTests: XCTestCase {
     }
 
     func testResetPaymentClearsCustomerCache() async throws {
-        // Seed some customer cache data via identify
-        let _ = try await appactor.identify()
-
-        // Verify etagManager has cached data
         let appUserId = storage.currentAppUserId!
+        await appactor.customerManager?.seedCache(
+            info: AppActorCustomerInfo(appUserId: appUserId),
+            eTag: "etag_before_reset",
+            appUserId: appUserId,
+            verified: false
+        )
+
         let cached = await appactor.paymentETagManager?.cached(AppActorCustomerInfo.self, for: .customer(appUserId: appUserId))
-        XCTAssertNotNil(cached, "Cache should be populated after identify")
+        XCTAssertNotNil(cached, "Cache should be populated before reset")
 
         await appactor.reset()
 
@@ -759,7 +647,7 @@ final class PaymentIdentityTests: XCTestCase {
     }
 
     func testResetPaymentClearsInMemoryState() async throws {
-        let _ = try await appactor.identify()
+        let _ = try await appactor.logIn(newAppUserId: "logged_in_before_reset")
         XCTAssertNotNil(appactor.customerInfo.appUserId)
         XCTAssertNotNil(appactor.appUserId)
 
@@ -772,14 +660,14 @@ final class PaymentIdentityTests: XCTestCase {
     }
 
     func testResetPaymentRequiresReconfigure() async {
-        let _ = try? await appactor.identify()
+        _ = try? await appactor.getCustomerInfo()
 
         await appactor.reset()
 
-        // After reset, all SDK calls should throw paymentNotConfigured
+        // After reset, all SDK calls should throw notConfigured
         do {
-            let _ = try await appactor.identify()
-            XCTFail("Should have thrown paymentNotConfigured after reset")
+            let _ = try await appactor.getCustomerInfo()
+            XCTFail("Should have thrown notConfigured after reset")
         } catch let error as AppActorError {
             XCTAssertEqual(error.kind, .notConfigured)
         } catch {
@@ -789,10 +677,8 @@ final class PaymentIdentityTests: XCTestCase {
 
     func testResetIsStrongerThanLogout() async throws {
         // Must be identified (non-anonymous) to logout
-        storage.setAppUserId("real-user-123")
-        let _ = try await appactor.identify()
-        let appUserId = storage.currentAppUserId
-        XCTAssertNotNil(appUserId, "app_user_id should exist after identify")
+        _ = try await appactor.logIn(newAppUserId: "real-user-123")
+        XCTAssertEqual(storage.currentAppUserId, "real-user-123")
 
         // Logout generates a new anonymous ID (preserves SDK state)
         let _ = try await appactor.logOut()
@@ -844,20 +730,20 @@ final class PaymentIdentityTests: XCTestCase {
         XCTAssertNil(AppActorPaymentConfiguration.validationError(apiKey: "pk_test", appUserId: "auth0|abc"))
     }
 
-    // MARK: - Identify → Customer Cache Integration
+    // MARK: - Login → Customer Cache Integration
 
-    /// After identify(), getCustomerInfo() fetches fresh data from server.
-    /// The identify-seeded ETag is sent as a conditional request.
-    func testIdentifyThenFetchCustomerInfoUsesETag() async throws {
+    /// After logIn(), getCustomerInfo() fetches fresh data from server.
+    /// The login-seeded ETag is sent as a conditional request.
+    func testLogInThenFetchCustomerInfoUsesETag() async throws {
         let entitlement = AppActorEntitlementInfo(id: "premium", isActive: true)
-        mockClient.identifyHandler = { request in
-            AppActorIdentifyResult(
-                appUserId: request.appUserId,
+        mockClient.loginHandler = { request in
+            AppActorLoginResult(
+                appUserId: request.newAppUserId,
                 customerInfo: AppActorCustomerInfo(
                     entitlements: ["premium": entitlement],
-                    appUserId: request.appUserId
+                    appUserId: request.newAppUserId
                 ),
-                customerETag: "hash_from_identify",
+                customerETag: "hash_from_login",
                 requestId: "req_id_1",
                 signatureVerified: false
             )
@@ -873,36 +759,35 @@ final class PaymentIdentityTests: XCTestCase {
             return .fresh(info, eTag: "new_hash", requestId: "req_2", signatureVerified: false)
         }
 
-        // Step 1: identify seeds the cache (including ETag)
-        let _ = try await appactor.identify()
+        // Step 1: logIn seeds the cache (including ETag)
+        let _ = try await appactor.logIn(newAppUserId: "logged_in_etag_user")
 
         // Step 2: getCustomerInfo always goes to network
         let customerInfo = try await appactor.getCustomerInfo()
 
-        XCTAssertEqual(customerInfo.appUserId, storage.currentAppUserId)
+        XCTAssertEqual(customerInfo.appUserId, "logged_in_etag_user")
         XCTAssertEqual(customerInfo.entitlements.count, 1)
         XCTAssertTrue(customerInfo.hasActiveEntitlement("premium"))
 
-        // ETag from identify should be sent for conditional request (304 optimization)
-        XCTAssertEqual(capturedETag, "hash_from_identify", "getCustomerInfo() should send ETag from identify for 304 optimization")
+        // ETag from logIn should be sent for conditional request (304 optimization)
+        XCTAssertEqual(capturedETag, "hash_from_login", "getCustomerInfo() should send ETag from logIn for 304 optimization")
     }
 
-    /// Identify should store the eTag from ETag header even when customer has empty entitlements.
-    func testIdentifyStoresHashEvenWithEmptyCustomer() async throws {
-        mockClient.identifyHandler = { request in
-            AppActorIdentifyResult(
-                appUserId: request.appUserId,
-                customerInfo: AppActorCustomerInfo(appUserId: request.appUserId),
+    /// logIn should store the eTag from ETag header even when customer has empty entitlements.
+    func testLogInStoresHashEvenWithEmptyCustomer() async throws {
+        mockClient.loginHandler = { request in
+            AppActorLoginResult(
+                appUserId: request.newAppUserId,
+                customerInfo: AppActorCustomerInfo(appUserId: request.newAppUserId),
                 customerETag: "empty_customer_hash",
                 requestId: "req_empty",
                 signatureVerified: false
             )
         }
 
-        let _ = try await appactor.identify()
+        let _ = try await appactor.logIn(newAppUserId: "empty_login_user")
 
-        let appUserId = storage.currentAppUserId!
-        let cached = await appactor.paymentETagManager?.cached(AppActorCustomerInfo.self, for: .customer(appUserId: appUserId))
+        let cached = await appactor.paymentETagManager?.cached(AppActorCustomerInfo.self, for: .customer(appUserId: "empty_login_user"))
         XCTAssertNotNil(cached)
         XCTAssertEqual(cached?.eTag, "empty_customer_hash")
         XCTAssertEqual(cached?.value.entitlements.count, 0)
@@ -1125,5 +1010,57 @@ final class PaymentIdentityTests: XCTestCase {
 
         let info = await task.value
         XCTAssertNil(info)
+    }
+
+    func testLoginCancelsInFlightCustomerFetchPreventingCacheResurrection() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("AppActorLoginRaceTest-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let etagManager = AppActorETagManager(diskStore: AppActorCacheDiskStore(directory: dir))
+        let customerManager = AppActorCustomerManager(client: mockClient, etagManager: etagManager)
+        appactor.configureForTesting(
+            config: AppActorPaymentConfiguration(
+                apiKey: "pk_test_123",
+                baseURL: URL(string: "https://api.test.appactor.com")!
+            ),
+            client: mockClient,
+            storage: storage,
+            etagManager: etagManager,
+            customerManager: customerManager
+        )
+        storage.setAppUserId("anon_race")
+
+        mockClient.getCustomerHandler = { appUserId, _ in
+            try await Task.sleep(nanoseconds: 80_000_000)
+            let pro = AppActorEntitlementInfo(id: "pro", isActive: true, productID: "com.app.pro")
+            return .fresh(
+                AppActorCustomerInfo(entitlements: ["pro": pro], appUserId: appUserId),
+                eTag: "etag_anon",
+                requestId: "req_slow",
+                signatureVerified: true
+            )
+        }
+        mockClient.loginHandler = { request in
+            AppActorLoginResult(
+                appUserId: request.newAppUserId,
+                customerInfo: AppActorCustomerInfo(entitlements: [:], appUserId: request.newAppUserId),
+                customerETag: "etag_login",
+                requestId: "req_login",
+                signatureVerified: true
+            )
+        }
+
+        let inFlightFetch = Task {
+            try? await customerManager.getCustomerInfo(appUserId: "anon_race")
+        }
+        try await Task.sleep(nanoseconds: 15_000_000)
+
+        _ = try await appactor.logIn(newAppUserId: "logged_in_user")
+        _ = await inFlightFetch.value
+
+        let resurrectedAnon = await customerManager.cachedInfo(appUserId: "anon_race")
+        XCTAssertNil(resurrectedAnon, "logIn() must cancel in-flight customer fetches so old user's cache does not resurrect")
     }
 }

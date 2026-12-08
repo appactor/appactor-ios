@@ -135,40 +135,16 @@ final class PaymentLiveIdentityTests: XCTestCase {
         super.tearDown()
     }
 
-    // MARK: - 1) Live Identify
-
-    func testLiveIdentify() async throws {
-        try XCTSkipUnless(Self.isEnabled)
-
-        LiveTestLog.log("=== testLiveIdentify ===")
-
-        // Fresh anon ID (storage is empty)
-        XCTAssertNil(storage.currentAppUserId, "Storage should start empty")
-
-        let info = try await appactor.identify()
-
-        LiveTestLog.log("Returned user: appUserId=\(info.appUserId ?? "nil")")
-
-        // Assertions
-        XCTAssertTrue(info.appUserId?.hasPrefix("appactor-anon-") == true,
-                       "Anon ID should start with appactor-anon-, got: \(info.appUserId ?? "nil")")
-        XCTAssertEqual(appactor.appUserId, info.appUserId)
-        XCTAssertNotNil(appactor.customerInfo.appUserId)
-        XCTAssertNotNil(appactor.lastPaymentRequestId, "request_id should be tracked")
-
-        LiveTestLog.log("=== testLiveIdentify PASSED ===")
-    }
-
-    // MARK: - 2) Live Login
+    // MARK: - 1) Live Login
 
     func testLiveLoginAliasBehavior() async throws {
         try XCTSkipUnless(Self.isEnabled)
 
         LiveTestLog.log("=== testLiveLoginAliasBehavior ===")
 
-        // Step 1: Identify to get an anonymous baseline
-        let anonInfo = try await appactor.identify()
-        LiveTestLog.log("Step 1 - Identified as anon: \(anonInfo.appUserId ?? "nil")")
+        // Step 1: Get initial anonymous customer baseline
+        let anonInfo = try await appactor.getCustomerInfo()
+        LiveTestLog.log("Step 1 - Initial anon user: \(anonInfo.appUserId ?? "nil")")
         XCTAssertTrue(anonInfo.appUserId?.hasPrefix("appactor-anon-") == true)
 
         // Step 2: Login with a unique test user ID
@@ -182,39 +158,35 @@ final class PaymentLiveIdentityTests: XCTestCase {
                        "SDK currentAppUserId should be \(testUserId), got: \(appactor.appUserId ?? "nil")")
         XCTAssertFalse(appactor.isAnonymous)
 
-        // Step 3: Re-identify should return the same user
-        let refreshed = try await appactor.identify()
-        LiveTestLog.log("Step 3 - Re-identify returned: \(refreshed.appUserId ?? "nil")")
+        // Step 3: Subsequent getCustomerInfo should return the same user
+        let refreshed = try await appactor.getCustomerInfo()
+        LiveTestLog.log("Step 3 - Refreshed returned: \(refreshed.appUserId ?? "nil")")
         XCTAssertEqual(refreshed.appUserId, testUserId,
-                       "Re-identify should return same user ID")
+                       "Customer refresh should return same user ID")
 
         LiveTestLog.log("=== testLiveLoginAliasBehavior PASSED ===")
     }
 
-    // MARK: - 3) Live Logout
+    // MARK: - 2) Live Logout
 
     func testLiveLogout() async throws {
         try XCTSkipUnless(Self.isEnabled)
 
         LiveTestLog.log("=== testLiveLogout ===")
 
-        // Step 1: Identify
-        let info = try await appactor.identify()
-        LiveTestLog.log("Step 1 - Identified as: \(info.appUserId ?? "nil")")
-
-        // Step 2: Login to a named user
+        // Step 1: Login to a named user
         let namedId = "logout_test_\(UUID().uuidString.prefix(8).lowercased())"
         let _ = try await appactor.logIn(newAppUserId: namedId)
-        LiveTestLog.log("Step 2 - Logged in as: \(namedId)")
+        LiveTestLog.log("Step 1 - Logged in as: \(namedId)")
         XCTAssertEqual(appactor.appUserId, namedId)
 
-        // Step 3: Logout
-        LiveTestLog.log("Step 3 - Logging out...")
+        // Step 2: Logout
+        LiveTestLog.log("Step 2 - Logging out...")
         let result = try await appactor.logOut()
-        LiveTestLog.log("Step 3 - Logout completed locally: \(result)")
+        LiveTestLog.log("Step 2 - Logout completed locally: \(result)")
 
         let postLogoutId = appactor.appUserId
-        LiveTestLog.log("Step 3 - Post-logout currentAppUserId: \(postLogoutId ?? "nil")")
+        LiveTestLog.log("Step 2 - Post-logout currentAppUserId: \(postLogoutId ?? "nil")")
 
         // Assertions
         XCTAssertNotNil(postLogoutId, "Should have a new anon ID after logout")
