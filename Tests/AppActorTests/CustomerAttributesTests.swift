@@ -911,4 +911,27 @@ extension CustomerAttributesTests {
         XCTAssertNil(manager.pendingBucket(appUserId: "user_b")?.attribution, "The older queued attribution is not sent")
         XCTAssertEqual(manager.mergeCustomAttribution(appUserId: "user_b", patch: AppActorAttribution()).campaignName, "summer")
     }
+
+    func testUnsigned400DoesNotDropQueuedCustomerAttributes() async throws {
+        let unsigned400 = AppActorError.serverError(
+            httpStatus: 400,
+            code: "PROXY_BAD_REQUEST",
+            message: nil,
+            details: nil,
+            requestId: nil,
+            isSignatureVerified: false
+        )
+        let rejectingClient = MockPaymentClient()
+        rejectingClient.patchAttributesHandler = { _, _ in throw unsigned400 }
+        let manager = AppActorCustomerAttributesManager(storage: InMemoryPaymentStorage(), client: rejectingClient)
+        try manager.enqueueAttributes(appUserId: "user_1", attributes: ["plan": .string("pro")])
+
+        try await manager.flush(appUserId: "user_1")
+
+        XCTAssertEqual(
+            manager.pendingBucket(appUserId: "user_1")?.attributes["plan"],
+            .string("pro"),
+            "Unsigned 400 from a proxy/captive portal must remain queued for retry"
+        )
+    }
 }

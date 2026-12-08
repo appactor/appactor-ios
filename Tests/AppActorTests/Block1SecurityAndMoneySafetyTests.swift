@@ -517,4 +517,141 @@ final class Block1SecurityAndMoneySafetyTests: XCTestCase {
         XCTAssertFalse(isFresh, "Cache timestamps >5m ahead of current calibrated clock must not stay fresh")
         XCTAssertFalse(withinGrace, "Cache timestamps >5m ahead of current calibrated clock must not extend offline grace")
     }
+
+    // MARK: - 6. Billing Grace Period Dynamic Active Status (F-01) & Keychain Resilience (F-05)
+
+    func testGracePeriodEntitlementIsActiveUntilGracePeriodExpiresAt() {
+        let now = Date()
+
+        let activeGrace = AppActorEntitlementInfo(
+            id: "pro",
+            isActive: true,
+            productID: "com.app.monthly",
+            expirationDate: now.addingTimeInterval(-3600),
+            subscriptionStatus: .gracePeriod,
+            gracePeriodExpiresAt: now.addingTimeInterval(3600)
+        )
+        XCTAssertTrue(activeGrace.isActive(at: now))
+        XCTAssertTrue(AppActorCustomerInfo(entitlements: ["pro": activeGrace]).hasActiveEntitlement("pro"))
+
+        let expiredGrace = AppActorEntitlementInfo(
+            id: "pro",
+            isActive: true,
+            productID: "com.app.monthly",
+            expirationDate: now.addingTimeInterval(-7200),
+            subscriptionStatus: .gracePeriod,
+            gracePeriodExpiresAt: now.addingTimeInterval(-60)
+        )
+        XCTAssertFalse(expiredGrace.isActive(at: now))
+
+        let fallbackGraceWithoutTimestamp = AppActorEntitlementInfo(
+            id: "pro",
+            isActive: true,
+            productID: "com.app.monthly",
+            expirationDate: now.addingTimeInterval(-3600),
+            subscriptionStatus: .gracePeriod,
+            gracePeriodExpiresAt: nil
+        )
+        XCTAssertTrue(fallbackGraceWithoutTimestamp.isActive(at: now))
+
+        let inactiveGraceFlag = AppActorEntitlementInfo(
+            id: "pro",
+            isActive: false,
+            productID: "com.app.monthly",
+            expirationDate: now.addingTimeInterval(-3600),
+            subscriptionStatus: .gracePeriod,
+            gracePeriodExpiresAt: now.addingTimeInterval(3600)
+        )
+        XCTAssertFalse(inactiveGraceFlag.isActive(at: now))
+
+        let billingRetryWithFutureGraceTimestamp = AppActorEntitlementInfo(
+            id: "pro",
+            isActive: true,
+            productID: "com.app.monthly",
+            expirationDate: now.addingTimeInterval(-3600),
+            subscriptionStatus: .billingRetry,
+            gracePeriodExpiresAt: now.addingTimeInterval(3600)
+        )
+        XCTAssertFalse(billingRetryWithFutureGraceTimestamp.isActive(at: now))
+    }
+
+    func testLockedKeychainPreservesEncryptedDiskCacheAndRecoversWhenUnlocked() async throws {
+        final class MockKeychainStore: AppActorCacheKeychainStore, @unchecked Sendable {
+            private let lock = NSLock()
+            var isLocked = false
+            var rawItem: Data?
+
+            func readKey() -> AppActorCacheKeyReadResult {
+                lock.withLock {
+                    if isLocked { return .unavailable(errSecInteractionNotAllowed) }
+                    guard let rawItem else { return .notFound }
+                    guard rawItem.count == 32 else { return .corrupt }
+                    return .found(SymmetricKey(data: rawItem))
+                }
+            }
+
+            func writeKey(_ key: SymmetricKey) -> AppActorCacheKeyWriteResult {
+                lock.withLock {
+                    if isLocked { return .unavailable(errSecInteractionNotAllowed) }
+                    if rawItem != nil { return .duplicateItem }
+                    rawItem = key.withUnsafeBytes { Data($0) }
+                    return .success
+                }
+            }
+
+            func deleteKey() {
+                lock.withLock { rawItem = nil }
+            }
+        }
+
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("AppActorLockedKeychainTest-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let keychain = MockKeychainStore()
+        let engineUnlocked = AppActorCacheCryptoEngine(keychain: keychain)
+        let storeUnlocked = AppActorCacheDiskStore(directory: dir, crypto: engineUnlocked)
+        let resource = AppActorCacheResource.customer(appUserId: "user_locked_kc")
+        let entry = AppActorCacheEntry(
+            data: try JSONEncoder().encode(AppActorCustomerInfo(appUserId: "user_locked_kc")),
+            eTag: "etag_kc",
+            cachedAt: Date(),
+            verifiedAt: Date(),
+            responseVerified: true,
+            verificationResult: .verified
+        )
+        await storeUnlocked.save(entry, for: resource)
+        let fileURL = dir.appendingPathComponent("\(resource.cacheKey).cache")
+        let originalBytes = try Data(contentsOf: fileURL)
+
+        // Simulate cold launch while device Keychain is locked (errSecInteractionNotAllowed)
+        keychain.isLocked = true
+        let engineWhileLocked = AppActorCacheCryptoEngine(keychain: keychain)
+        let storeWhileLocked = AppActorCacheDiskStore(directory: dir, crypto: engineWhileLocked)
+
+        let lockedLoad = await storeWhileLocked.load(resource)
+        XCTAssertNil(lockedLoad)
+        await storeWhileLocked.clearAllUnverified()
+        await storeWhileLocked.clearUnverifiedSaltRouteEntries()
+        XCTAssertTrue(FileManager.default.fileExists(atPath: fileURL.path), "Locked Keychain must never delete encrypted cache")
+
+        // Attempting to write while locked must NOT overwrite the existing valid file with an ephemeral key
+        let dummyEntry = AppActorCacheEntry(data: Data("{}".utf8), eTag: nil, cachedAt: Date(), verifiedAt: Date(), responseVerified: true, verificationResult: .verified)
+        await storeWhileLocked.save(dummyEntry, for: resource)
+        XCTAssertEqual(try Data(contentsOf: fileURL), originalBytes)
+
+        // Unlock Keychain on the same engine instance -> recovers existing encrypted entry seamlessly
+        keychain.isLocked = false
+        let loaded = await storeWhileLocked.load(resource)
+        XCTAssertNotNil(loaded)
+        XCTAssertEqual(loaded?.eTag, "etag_kc")
+
+        // Corrupt Keychain item length is replaced cleanly on next seal
+        keychain.rawItem = Data([1, 2, 3, 4])
+        let corruptRecoveryEngine = AppActorCacheCryptoEngine(keychain: keychain)
+        let sealed = try XCTUnwrap(corruptRecoveryEngine.seal(Data("hello".utf8), cacheKey: "k"))
+        XCTAssertEqual(corruptRecoveryEngine.open(sealed, cacheKey: "k"), Data("hello".utf8))
+        XCTAssertEqual(keychain.rawItem?.count, 32)
+    }
 }

@@ -86,8 +86,10 @@ public struct AppActorEntitlementInfo: Sendable, Identifiable, Codable, Equatabl
 
     /// Whether the entitlement is currently active against calibrated time.
     ///
-    /// When `expirationDate` is present, this returns `false` once expired even if read
-    /// from an offline cache snapshot. Lifetime entitlements (`expirationDate == nil`)
+    /// When `subscriptionStatus == .gracePeriod`, `gracePeriodExpiresAt` extends the active
+    /// window past `expirationDate` (or honors the stored grant flag when `gracePeriodExpiresAt`
+    /// is omitted). Otherwise, when `expirationDate` is present, this returns `false` once expired
+    /// even if read from an offline cache snapshot. Lifetime entitlements (`expirationDate == nil`)
     /// stay active whenever the underlying grant flag is `true`.
     public var isActive: Bool {
         isActive(at: AppActorClock.calibratedNow())
@@ -97,6 +99,12 @@ public struct AppActorEntitlementInfo: Sendable, Identifiable, Codable, Equatabl
 
     func isActive(at date: Date) -> Bool {
         guard storedIsActive else { return false }
+        if subscriptionStatus == .gracePeriod {
+            if let gracePeriodExpiresAt {
+                return max(expirationDate ?? .distantPast, gracePeriodExpiresAt) > date
+            }
+            return true
+        }
         if let expirationDate {
             return expirationDate > date
         }

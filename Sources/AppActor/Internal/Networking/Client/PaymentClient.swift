@@ -172,8 +172,8 @@ final class AppActorPaymentClient: AppActorPaymentClientProtocol, Sendable {
             path: path,
             sentNonce: nonce,
             eTag: eTag,
-            additionalNonRetryHandler: { statusCode, data, requestId in
-                guard statusCode == 404 else { return nil }
+            additionalNonRetryHandler: { statusCode, data, signatureVerified, requestId in
+                guard statusCode == 404, signatureVerified else { return nil }
                 Log.network.error("404 \(Self.loggedPath(path)): customer not found")
                 throw AppActorError.customerNotFound(appUserId: appUserId, requestId: requestId)
             },
@@ -556,7 +556,7 @@ final class AppActorPaymentClient: AppActorPaymentClientProtocol, Sendable {
         urlRequest.timeoutInterval = 30
 
         do {
-            let (data, http, _) = try await performRawRequest(urlRequest, path: path, sentNonce: nonce)
+            let (data, http, signatureVerified) = try await performRawRequest(urlRequest, path: path, sentNonce: nonce)
             let requestId = extractRequestId(from: data)
 
             switch http.statusCode {
@@ -569,17 +569,35 @@ final class AppActorPaymentClient: AppActorPaymentClientProtocol, Sendable {
                 }
 
             case 429:
-                let serverError = makeServerError(statusCode: 429, data: data, http: http, requestId: requestId)
+                let serverError = makeServerError(
+                    statusCode: 429,
+                    data: data,
+                    http: http,
+                    requestId: requestId,
+                    signatureVerified: signatureVerified
+                )
                 Log.network.warn("Rate limited on \(Self.loggedPath(path)), retryAfter=\(serverError.retryAfterSeconds.map { "\($0)s" } ?? "–")")
                 throw serverError
 
             case 400..<500:
-                let serverError = makeServerError(statusCode: http.statusCode, data: data, http: http, requestId: requestId)
+                let serverError = makeServerError(
+                    statusCode: http.statusCode,
+                    data: data,
+                    http: http,
+                    requestId: requestId,
+                    signatureVerified: signatureVerified
+                )
                 Log.network.error("\(http.statusCode) \(Self.loggedPath(path)): code=\(serverError.code ?? "nil") message=\(serverError.message ?? "nil")")
                 throw serverError
 
             default:
-                throw makeServerError(statusCode: http.statusCode, data: data, http: http, requestId: requestId)
+                throw makeServerError(
+                    statusCode: http.statusCode,
+                    data: data,
+                    http: http,
+                    requestId: requestId,
+                    signatureVerified: signatureVerified
+                )
             }
         } catch let error as AppActorError {
             throw error
@@ -608,7 +626,7 @@ final class AppActorPaymentClient: AppActorPaymentClientProtocol, Sendable {
         urlRequest.timeoutInterval = 30
 
         do {
-            let (data, http, _) = try await performRawRequest(urlRequest, path: path, sentNonce: nonce)
+            let (data, http, signatureVerified) = try await performRawRequest(urlRequest, path: path, sentNonce: nonce)
             let requestId = extractRequestId(from: data)
 
             switch http.statusCode {
@@ -616,13 +634,31 @@ final class AppActorPaymentClient: AppActorPaymentClientProtocol, Sendable {
                 return AppActorMutationResult(requestId: requestId)
 
             case 429:
-                throw makeServerError(statusCode: 429, data: data, http: http, requestId: requestId)
+                throw makeServerError(
+                    statusCode: 429,
+                    data: data,
+                    http: http,
+                    requestId: requestId,
+                    signatureVerified: signatureVerified
+                )
 
             case 400..<500:
-                throw makeServerError(statusCode: http.statusCode, data: data, http: http, requestId: requestId)
+                throw makeServerError(
+                    statusCode: http.statusCode,
+                    data: data,
+                    http: http,
+                    requestId: requestId,
+                    signatureVerified: signatureVerified
+                )
 
             default:
-                throw makeServerError(statusCode: http.statusCode, data: data, http: http, requestId: requestId)
+                throw makeServerError(
+                    statusCode: http.statusCode,
+                    data: data,
+                    http: http,
+                    requestId: requestId,
+                    signatureVerified: signatureVerified
+                )
             }
         } catch let error as AppActorError {
             throw error
@@ -867,7 +903,7 @@ final class AppActorPaymentClient: AppActorPaymentClientProtocol, Sendable {
         path: String,
         sentNonce: String?,
         eTag: String? = nil,
-        additionalNonRetryHandler: ((_ statusCode: Int, _ data: Data, _ requestId: String?) throws -> T?)? = nil,
+        additionalNonRetryHandler: ((_ statusCode: Int, _ data: Data, _ signatureVerified: Bool, _ requestId: String?) throws -> T?)? = nil,
         onSuccess: (_ data: Data, _ http: HTTPURLResponse, _ signatureVerified: Bool, _ requestId: String?) throws -> T
     ) async throws -> T {
         var mutableRequest = urlRequest
@@ -968,7 +1004,7 @@ final class AppActorPaymentClient: AppActorPaymentClientProtocol, Sendable {
                 case 400..<500:
                     // Check custom handler first (e.g. 404 for customer)
                     if let handler = additionalNonRetryHandler,
-                       let result = try handler(http.statusCode, data, requestId) {
+                       let result = try handler(http.statusCode, data, signatureVerified, requestId) {
                         return result
                     }
                     let serverError = makeServerError(

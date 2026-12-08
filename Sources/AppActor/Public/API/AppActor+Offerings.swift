@@ -19,6 +19,7 @@ extension AppActor {
         guard let manager = offeringsManager else {
             throw AppActorError.notConfigured
         }
+        let session = sessionGeneration
         let baseOfferings: AppActorOfferings
         do {
             baseOfferings = try await manager.getOfferings()
@@ -26,9 +27,22 @@ extension AppActor {
             // StoreKit's own error, from loading the products.
             throw AppActorError.fromProductLookupError(error)
         }
+        guard isSessionCurrent(session) else {
+            throw AppActorError.notConfigured
+        }
         self.paymentContext.baseOfferings = baseOfferings
+        let expectedAppUserId = paymentStorage?.currentAppUserId
         let assignments = await resolveAssignmentsForOfferingOverride()
-        let result = applyingExperimentOfferingOverride(to: baseOfferings, using: assignments)
+        guard isSessionCurrent(session) else {
+            throw AppActorError.notConfigured
+        }
+        let guardedAssignments = paymentStorage?.currentAppUserId == expectedAppUserId ? assignments : [:]
+        let result = applyingExperimentOfferingOverride(
+            to: baseOfferings,
+            using: guardedAssignments,
+            reportExposure: true,
+            expectedAppUserId: expectedAppUserId
+        )
         self.paymentOfferings = result
         if let rid = await manager.requestId {
             paymentStorage?.setLastRequestId(rid)

@@ -1011,4 +1011,56 @@ final class PaymentIdentityTests: XCTestCase {
         let info = await task.value
         XCTAssertNil(info)
     }
+
+    func testLoginCancelsInFlightCustomerFetchPreventingCacheResurrection() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("AppActorLoginRaceTest-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let etagManager = AppActorETagManager(diskStore: AppActorCacheDiskStore(directory: dir))
+        let customerManager = AppActorCustomerManager(client: mockClient, etagManager: etagManager)
+        appactor.configureForTesting(
+            config: AppActorPaymentConfiguration(
+                apiKey: "pk_test_123",
+                baseURL: URL(string: "https://api.test.appactor.com")!
+            ),
+            client: mockClient,
+            storage: storage,
+            etagManager: etagManager,
+            customerManager: customerManager
+        )
+        storage.setAppUserId("anon_race")
+
+        mockClient.getCustomerHandler = { appUserId, _ in
+            try await Task.sleep(nanoseconds: 80_000_000)
+            let pro = AppActorEntitlementInfo(id: "pro", isActive: true, productID: "com.app.pro")
+            return .fresh(
+                AppActorCustomerInfo(entitlements: ["pro": pro], appUserId: appUserId),
+                eTag: "etag_anon",
+                requestId: "req_slow",
+                signatureVerified: true
+            )
+        }
+        mockClient.loginHandler = { request in
+            AppActorLoginResult(
+                appUserId: request.newAppUserId,
+                customerInfo: AppActorCustomerInfo(entitlements: [:], appUserId: request.newAppUserId),
+                customerETag: "etag_login",
+                requestId: "req_login",
+                signatureVerified: true
+            )
+        }
+
+        let inFlightFetch = Task {
+            try? await customerManager.getCustomerInfo(appUserId: "anon_race")
+        }
+        try await Task.sleep(nanoseconds: 15_000_000)
+
+        _ = try await appactor.logIn(newAppUserId: "logged_in_user")
+        _ = await inFlightFetch.value
+
+        let resurrectedAnon = await customerManager.cachedInfo(appUserId: "anon_race")
+        XCTAssertNil(resurrectedAnon, "logIn() must cancel in-flight customer fetches so old user's cache does not resurrect")
+    }
 }

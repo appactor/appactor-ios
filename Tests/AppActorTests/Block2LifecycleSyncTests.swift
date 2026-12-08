@@ -383,4 +383,89 @@ final class Block2LifecycleSyncTests: XCTestCase {
         )
         XCTAssertEqual(mockClient.postRestoreCalls.count, 1, "Conflict outcomes must settle fingerprint & revocation ledger so foreground sync does not loop every 60s")
     }
+
+    func testSyncIfNeededDiscardsResultsAndDoesNotMutateFingerprintsOrCacheAfterIdentitySwitch() async throws {
+        final class AtomicBool: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value: Bool
+            init(_ value: Bool) { self.value = value }
+            func get() -> Bool { lock.withLock { value } }
+            func set(_ newValue: Bool) { lock.withLock { value = newValue } }
+        }
+
+        let isCurrent = AtomicBool(true)
+        let queueStore = InMemoryPaymentQueueStore()
+        let processor = AppActorPaymentProcessor(store: queueStore, client: mockClient)
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("AppActorSyncIdentitySwitch-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let etagManager = AppActorETagManager(diskStore: AppActorCacheDiskStore(directory: dir))
+        let customerManager = AppActorCustomerManager(client: mockClient, etagManager: etagManager)
+
+        let cancelledSnapshot = AppActorSubscriptionStatusSnapshot(
+            groupId: "grp_switch",
+            transactionId: "tx_switch_1",
+            originalTransactionId: "orig_switch_1",
+            productId: "com.app.pro",
+            jwsRepresentation: "jws_switch_1",
+            state: .subscribed,
+            willAutoRenew: false,
+            autoRenewPreference: nil,
+            isRevoked: false
+        )
+        let revokedTx = AppActorSilentSyncTransaction(
+            transactionId: "tx_switch_rev",
+            originalTransactionId: "orig_switch_rev",
+            productId: "com.app.pro",
+            bundleId: "com.test",
+            environment: "sandbox",
+            storefront: "USA",
+            jwsRepresentation: "jws_switch_rev"
+        )
+        let fetcher = MockStoreKitSilentSyncFetcher(
+            firstVerifiedTransactionHandler: { nil },
+            appTransactionHandler: { nil },
+            revokedTransactionsHandler: { [revokedTx] }
+        )
+        mockClient.postRestoreHandler = { request in
+            // Flip identity while postRestore is awaiting
+            isCurrent.set(false)
+            return AppActorRestoreResult(
+                customerInfo: AppActorCustomerInfo(
+                    entitlements: ["pro": AppActorEntitlementInfo(id: "pro", isActive: true)],
+                    appUserId: request.appUserId
+                ),
+                restoredCount: 1,
+                transferred: false,
+                recordedTransactionIds: ["tx_switch_1", "tx_switch_rev"],
+                requestId: "req_switch",
+                customerETag: "etag_old",
+                signatureVerified: true
+            )
+        }
+
+        let coordinator = AppActorSubscriptionStatusSyncCoordinator(
+            storage: storage,
+            statusProvider: MockSubscriptionStatusProvider { _ in [cancelledSnapshot] },
+            minimumSyncInterval: 0
+        )
+
+        let result = await coordinator.syncIfNeeded(
+            appUserId: "user_old",
+            knownGroupIds: ["grp_switch"],
+            silentSyncFetcher: fetcher,
+            client: mockClient,
+            processor: processor,
+            customerManager: customerManager,
+            force: true,
+            isIdentityCurrent: { isCurrent.get() }
+        )
+
+        XCTAssertNil(result)
+        XCTAssertNil(storage.string(forKey: AppActorSubscriptionStatusSyncCoordinator.fingerprintsStorageKey(appUserId: "user_old")))
+        XCTAssertFalse(queueStore.isPosted(key: "user_old:apple:tx_switch_rev:revoked"))
+        let resurrected = await customerManager.cachedInfo(appUserId: "user_old")
+        XCTAssertNil(resurrected, "Old user customer cache must not be resurrected after identity switch")
+    }
 }

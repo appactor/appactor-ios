@@ -380,6 +380,7 @@ extension AppActor {
               let appUserId = storage.currentAppUserId else {
             return
         }
+        let session = sessionGeneration
         let offeringsSnapshot = paymentOfferings ?? paymentContext.baseOfferings
         let knownGroupIds = Set(
             (offeringsSnapshot?.all.values.flatMap(\.packages).compactMap(\.subscriptionGroupId)) ?? []
@@ -392,7 +393,11 @@ extension AppActor {
             client: client,
             processor: paymentProcessor,
             customerManager: customerManager,
-            force: force
+            force: force,
+            isIdentityCurrent: { @MainActor [weak self] in
+                guard let self else { return false }
+                return self.isSessionCurrent(session) && self.paymentStorage?.currentAppUserId == appUserId
+            }
         ) {
             await setCustomerInfoIfIdentityMatches(updated, expectedAppUserId: appUserId)
         }
@@ -466,6 +471,8 @@ extension AppActor {
         let etagMgr = paymentETagManager
         let rcManager = remoteConfigManager
         let expManager = experimentManager
+        foregroundTask?.cancel()
+        await customerManager?.cancelInFlight()
         await paymentProcessor?.clearPostedLedger(forAppUserId: currentId)
         await etagMgr?.clear(.customer(appUserId: currentId))
         for appUserId in Set([currentId, loginResult.appUserId]) {
@@ -546,8 +553,13 @@ extension AppActor {
         }
 
         // Buffer incoming transactions during identity transition
-        if let watcher = transactionWatcher {
-            await watcher.beginIdentityTransition(appUserId: storage.ensureAppUserId())
+        let session = sessionGeneration
+        let watcher = transactionWatcher
+        await watcher?.beginIdentityTransition(appUserId: storage.ensureAppUserId())
+
+        func sessionEnded() async -> AppActorError {
+            await endIdentityTransition(of: watcher)
+            return AppActorError.notConfigured
         }
 
         do {
@@ -558,28 +570,26 @@ extension AppActor {
             }
             try await flushCustomerAttributesBestEffortBeforeIdentityTransition(appUserId: storage.ensureAppUserId())
         } catch {
-            if let watcher = transactionWatcher {
-                await watcher.endIdentityTransition()
-            }
+            await endIdentityTransition(of: watcher)
             throw error
         }
+        guard isSessionCurrent(session) else { throw await sessionEnded() }
 
         // Clear user-specific caches on identity switch.
         // Offerings are project-level and preserved across identity changes.
         let currentId = storage.currentAppUserId ?? ""
-        // A customer fetch still in flight for this user would write their cache back after the
-        // delete below, fresh for another 24 h.
+        // A customer or foreground fetch still in flight for this user would write their cache
+        // or fingerprints back after the deletes below.
+        let etagMgr = paymentETagManager
+        let rcManager = remoteConfigManager
+        let expManager = experimentManager
+        foregroundTask?.cancel()
         await customerManager?.cancelInFlight()
         await paymentProcessor?.clearPostedLedger(forAppUserId: currentId.isEmpty ? nil : currentId)
-        if let etagMgr = paymentETagManager {
-            await etagMgr.clear(.customer(appUserId: currentId))
-        }
-        if let rcManager = remoteConfigManager {
-            await rcManager.clearCache(appUserId: currentId)
-        }
-        if let expManager = experimentManager {
-            await expManager.clearCache(appUserId: currentId)
-        }
+        await etagMgr?.clear(.customer(appUserId: currentId))
+        await rcManager?.clearCache(appUserId: currentId)
+        await expManager?.clearCache(appUserId: currentId)
+        guard isSessionCurrent(session) else { throw await sessionEnded() }
         if !currentId.isEmpty {
             storage.setAutomaticProfileContextFingerprint(nil, appUserId: currentId)
             AppActorSubscriptionStatusSyncCoordinator.clearFingerprints(storage: storage, appUserId: currentId)
@@ -604,9 +614,7 @@ extension AppActor {
         Log.identity.info("👤 Logout complete")
 
         // End identity transition — flush buffered transactions with their captured appUserId
-        if let watcher = transactionWatcher {
-            await watcher.endIdentityTransition()
-        }
+        await endIdentityTransition(of: watcher)
 
         if let newAppUserId = storage.currentAppUserId {
             scheduleAutomaticProfileContextSyncAfterIdentityTransition(appUserId: newAppUserId)

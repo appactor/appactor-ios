@@ -2,6 +2,8 @@ import Foundation
 import StoreKit
 #if canImport(UIKit) && !os(watchOS)
 import UIKit
+#elseif canImport(AppKit) && !targetEnvironment(macCatalyst)
+import AppKit
 #endif
 
 // MARK: - Bootstrap & Startup Sequence
@@ -89,6 +91,10 @@ extension AppActor {
         // Not in the background: the background observer that stops it may have fired already,
         // before there was a timer, and a background launch gets it on its first foreground.
         if stalenessTimerTask == nil, UIApplication.shared.applicationState != .background {
+            startStalenessTimer()
+        }
+        #elseif canImport(AppKit) && !targetEnvironment(macCatalyst)
+        if stalenessTimerTask == nil, NSApplication.shared.isActive {
             startStalenessTimer()
         }
         #endif
@@ -311,7 +317,7 @@ extension AppActor {
                   let self, self.isSessionCurrent(session), self.offeringsManager === manager else { return }
             self.paymentContext.baseOfferings = offerings
             if self.paymentOfferings == nil {
-                self.paymentOfferings = self.applyingExperimentOfferingOverride(to: offerings)
+                self.paymentOfferings = self.applyingExperimentOfferingOverride(to: offerings, reportExposure: false)
             }
         }
     }
@@ -382,7 +388,7 @@ extension AppActor {
                self.isSessionCurrent(session) {
                 self.paymentContext.baseOfferings = offerings
                 if self.paymentOfferings == nil {
-                    self.paymentOfferings = self.applyingExperimentOfferingOverride(to: offerings)
+                    self.paymentOfferings = self.applyingExperimentOfferingOverride(to: offerings, reportExposure: false)
                 }
             }
         }

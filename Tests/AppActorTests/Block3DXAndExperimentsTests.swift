@@ -298,15 +298,10 @@ final class Block3DXAndExperimentsTests: XCTestCase {
         let defaultOffDTO = AppActorOfferingDTO(id: "uuid_off_default", lookupKey: "default", displayName: "Default", isCurrent: true, metadata: nil, packages: [pkgMonthly])
         let expOffDTO = AppActorOfferingDTO(id: "uuid_off_exp", lookupKey: "variant_paywall", displayName: "Variant Paywall", isCurrent: false, metadata: nil, packages: [pkgMonthly])
         let offeringsDTO = AppActorOfferingsResponseDTO(currentOffering: defaultOffDTO, offerings: [defaultOffDTO, expOffDTO])
-
         let skInfo = AppActorOfferingsManager.EnrichedProductInfo(
             displayPrice: "$9.99", price: 9.99, currencyCode: "USD", displayName: "Monthly", description: "Desc"
         )
         let prebuiltOfferings = AppActorOfferingsManager.buildOfferings(from: offeringsDTO, products: ["com.app.monthly": skInfo])
-
-        // 1. Test active offering target override preserves `all` and flips `current`
-        appactor.paymentContext.baseOfferings = prebuiltOfferings
-        appactor.paymentOfferings = prebuiltOfferings
 
         storage.setAppUserId("user_offering_exp")
         mockClient.evaluateExperimentsHandler = { _, _, _ in
@@ -332,6 +327,10 @@ final class Block3DXAndExperimentsTests: XCTestCase {
             )
         }
 
+        await appactor.offeringsManager?.seedCachedOfferingsForTesting(prebuiltOfferings)
+        appactor.paymentContext.baseOfferings = prebuiltOfferings
+        appactor.paymentOfferings = prebuiltOfferings
+
         try await appactor.refreshExperiments()
         try await Task.sleep(nanoseconds: 40_000_000)
 
@@ -340,7 +339,13 @@ final class Block3DXAndExperimentsTests: XCTestCase {
         XCTAssertEqual(appactor.cachedOfferings?.all.count, 2)
         XCTAssertEqual(appactor.cachedOfferings?.all["default"]?.isCurrent, false)
         XCTAssertEqual(appactor.cachedOfferings?.all["variant_paywall"]?.isCurrent, true)
-        XCTAssertEqual(mockClient.postExperimentExposureCalls.count, 1, "Applying an offering override on explicit experiment reports exposure once")
+        XCTAssertEqual(mockClient.postExperimentExposureCalls.count, 0, "refreshExperiments() must NOT emit exposures on background/bootstrap prefetch")
+
+        // Explicit user-facing offerings() call applies override AND logs exposure once
+        let presented = try await appactor.offerings()
+        try await Task.sleep(nanoseconds: 40_000_000)
+        XCTAssertEqual(presented.current?.id, "uuid_off_exp")
+        XCTAssertEqual(mockClient.postExperimentExposureCalls.count, 1, "offerings() must report exposure once for explicit offering override")
 
         // 2. Test holdout preserves normal default current offering and emits NO exposure
         mockClient.evaluateExperimentsHandler = { _, _, _ in
@@ -373,6 +378,53 @@ final class Block3DXAndExperimentsTests: XCTestCase {
         XCTAssertEqual(appactor.cachedOfferings?.all["default"]?.isCurrent, true)
         XCTAssertEqual(appactor.cachedOfferings?.all["variant_paywall"]?.isCurrent, false)
         XCTAssertEqual(mockClient.postExperimentExposureCalls.count, 1, "Holdout offering fallback must not emit extra exposures")
+    }
+
+    func testOfferingsIdentitySwitchMidExperimentResolutionDropsStaleOverrideAndExposure() async throws {
+        let pkgMonthly = AppActorPackageDTO(
+            id: "pkg_m", packageType: "monthly", displayName: "Monthly", position: 0, isActive: true,
+            metadata: nil, products: [AppActorProductRefDTO(id: nil, storeProductId: "com.app.monthly", productType: "auto_renewable", displayName: nil)]
+        )
+        let defaultOffDTO = AppActorOfferingDTO(id: "uuid_off_default", lookupKey: "default", displayName: "Default", isCurrent: true, metadata: nil, packages: [pkgMonthly])
+        let expOffDTO = AppActorOfferingDTO(id: "uuid_off_user_a", lookupKey: "variant_a", displayName: "Variant A", isCurrent: false, metadata: nil, packages: [pkgMonthly])
+        let offeringsDTO = AppActorOfferingsResponseDTO(currentOffering: defaultOffDTO, offerings: [defaultOffDTO, expOffDTO])
+        let skInfo = AppActorOfferingsManager.EnrichedProductInfo(
+            displayPrice: "$9.99", price: 9.99, currencyCode: "USD", displayName: "Monthly", description: "Desc"
+        )
+        let prebuiltOfferings = AppActorOfferingsManager.buildOfferings(from: offeringsDTO, products: ["com.app.monthly": skInfo])
+        await appactor.offeringsManager?.seedCachedOfferingsForTesting(prebuiltOfferings)
+
+        storage.setAppUserId("user_a_before_switch")
+        mockClient.evaluateExperimentsHandler = { [weak storage] _, _, _ in
+            // Flip active user mid-evaluate to simulate concurrent logIn/logOut
+            storage?.setAppUserId("user_b_after_switch")
+            return .success(
+                AppActorExperimentsEvaluateResponseDTO(assignments: [
+                    "exp_race": AppActorExperimentEvaluationEntryDTO(
+                        inExperiment: true,
+                        reason: nil,
+                        experiment: .init(id: "exp_race_1", key: "exp_race", exposureMode: "explicit", shouldReportExposure: true),
+                        variant: .init(
+                            id: "var_a",
+                            key: "variant_a",
+                            valueType: "string",
+                            payload: .string("variant_a"),
+                            target: .init(type: "offering", offeringId: "uuid_off_user_a"),
+                            isHoldout: false
+                        ),
+                        assignedAt: "2026-12-01T00:00:00.000Z"
+                    )
+                ]),
+                requestId: "req_eval_race",
+                signatureVerified: true
+            )
+        }
+
+        let resolved = try await appactor.offerings()
+        try await Task.sleep(nanoseconds: 40_000_000)
+
+        XCTAssertEqual(resolved.current?.id, "uuid_off_default", "Stale user A offering override must not apply after identity switch")
+        XCTAssertTrue(mockClient.postExperimentExposureCalls.isEmpty, "Stale user A exposure must NEVER be misattributed to user B")
     }
 
     func testResolveAssignmentsForOfferingOverrideRespectsFiveMinuteTTL() async throws {

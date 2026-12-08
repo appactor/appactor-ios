@@ -205,7 +205,8 @@ actor AppActorSubscriptionStatusSyncCoordinator {
         processor: AppActorPaymentProcessor?,
         customerManager: AppActorCustomerManager,
         force: Bool = false,
-        now: Date = Date()
+        now: Date = Date(),
+        isIdentityCurrent: @Sendable () async -> Bool = { true }
     ) async -> AppActorCustomerInfo? {
         guard !isSyncing else { return nil }
         if !force, let lastSyncedAt, now.timeIntervalSince(lastSyncedAt) < minimumSyncInterval {
@@ -287,6 +288,10 @@ actor AppActorSubscriptionStatusSyncCoordinator {
 
         do {
             let result = try await client.postRestore(request)
+            guard await isIdentityCurrent() else {
+                Log.storeKit.debug("Discarding webhook-less subscription sync result after identity/session change")
+                return nil
+            }
             lastSyncedAt = now
 
             let settledTransactionIds = result.recordedTransactionIds.union(result.conflictTransactionIds)

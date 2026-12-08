@@ -170,6 +170,14 @@ actor AppActorOfferingsManager {
     /// Returns the current in-memory cached offerings, or `nil`.
     var cached: AppActorOfferings? { cachedOfferings }
 
+    /// Seeds the fresh in-memory cache so tests can exercise `AppActor.offerings()` without
+    /// hitting live StoreKit product lookups.
+    func seedCachedOfferingsForTesting(_ offerings: AppActorOfferings) {
+        self.cachedOfferings = offerings
+        self.cachedAt = dateProvider()
+        self.cachedLocales = currentPreferredLocales()
+    }
+
     /// The last `request_id` from an offerings response.
     var requestId: String? { lastRequestId }
 

@@ -10,11 +10,23 @@ actor AppActorCacheDiskStore {
     private let encoder: JSONEncoder
     private let decoder: JSONDecoder
     private var legacyPurged = false
+    private let openCrypto: @Sendable (Data, String) -> AppActorCacheCryptoOpenResult
+    private let sealCrypto: @Sendable (Data, String) -> Data?
 
-    init(directory: URL? = nil) {
+    init(
+        directory: URL? = nil,
+        crypto: AppActorCacheCryptoEngine? = nil
+    ) {
         let dir = directory ?? Self.defaultDirectory
         self.directory = dir
         self.legacyPurged = (directory != nil)
+        if let crypto {
+            self.openCrypto = { data, key in crypto.openResult(data, cacheKey: key) }
+            self.sealCrypto = { data, key in crypto.seal(data, cacheKey: key) }
+        } else {
+            self.openCrypto = { data, key in AppActorCacheCrypto.openResult(data, cacheKey: key) }
+            self.sealCrypto = { data, key in AppActorCacheCrypto.seal(data, cacheKey: key) }
+        }
 
         let enc = JSONEncoder()
         enc.dateEncodingStrategy = .secondsSince1970
@@ -37,16 +49,21 @@ actor AppActorCacheDiskStore {
             Log.cache.debug("Cache read failed for \(resource.cacheKey): \(error.localizedDescription)")
             return nil
         }
-        guard let plaintext = AppActorCacheCrypto.open(rawData, cacheKey: resource.cacheKey) else {
+        switch openCrypto(rawData, resource.cacheKey) {
+        case .opened(let plaintext):
+            do {
+                return try decoder.decode(AppActorCacheEntry.self, from: plaintext)
+            } catch {
+                Log.cache.debug("Cache decode failed for \(resource.cacheKey): \(error.localizedDescription)")
+                try? FileManager.default.removeItem(at: url)
+                return nil
+            }
+        case .corruptedOrTampered:
             Log.cache.warn("Discarding unauthenticated or tampered cache entry for \(resource.cacheKey)")
             try? FileManager.default.removeItem(at: url)
             return nil
-        }
-        do {
-            return try decoder.decode(AppActorCacheEntry.self, from: plaintext)
-        } catch {
-            Log.cache.debug("Cache decode failed for \(resource.cacheKey): \(error.localizedDescription)")
-            try? FileManager.default.removeItem(at: url)
+        case .keyUnavailable:
+            Log.cache.debug("Cache read deferred for \(resource.cacheKey): cache key unavailable")
             return nil
         }
     }
@@ -59,7 +76,7 @@ actor AppActorCacheDiskStore {
             Log.cache.debug("Cache encode failed for \(resource.cacheKey): \(error.localizedDescription)")
             return
         }
-        guard let sealed = AppActorCacheCrypto.seal(plaintext, cacheKey: resource.cacheKey) else {
+        guard let sealed = sealCrypto(plaintext, resource.cacheKey) else {
             Log.cache.debug("Cache seal failed for \(resource.cacheKey)")
             return
         }
@@ -140,10 +157,16 @@ actor AppActorCacheDiskStore {
             }
             if let shouldRemove {
                 let entry: AppActorCacheEntry?
-                if file.pathExtension == Self.cacheExtension,
-                   let raw = try? Data(contentsOf: file),
-                   let plaintext = AppActorCacheCrypto.open(raw, cacheKey: cacheKey) {
-                    entry = try? decoder.decode(AppActorCacheEntry.self, from: plaintext)
+                if file.pathExtension == Self.cacheExtension {
+                    guard let raw = try? Data(contentsOf: file) else { continue }
+                    switch openCrypto(raw, cacheKey) {
+                    case .opened(let plaintext):
+                        entry = try? decoder.decode(AppActorCacheEntry.self, from: plaintext)
+                    case .corruptedOrTampered:
+                        entry = nil
+                    case .keyUnavailable:
+                        continue
+                    }
                 } else {
                     entry = nil
                 }

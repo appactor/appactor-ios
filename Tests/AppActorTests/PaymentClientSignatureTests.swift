@@ -509,4 +509,64 @@ final class PaymentClientSignatureTests: XCTestCase {
         let config = AppActorPaymentConfiguration(apiKey: " \u{FEFF}pk_live_key\t\n")
         XCTAssertEqual(config.apiKey, "pk_live_key")
     }
+
+    // MARK: - F-03 / F-04: Unsigned 404 & 4xx on getCustomer / performMutation / postASA
+
+    func testUnsigned404GetCustomerIsTransientInsteadOfCustomerNotFound() async throws {
+        PaymentClientURLProtocol.handler = { request in
+            let body = #"{"error":{"code":"NOT_FOUND","message":"Captive portal 404"},"requestId":"req_cp"}"#
+            return (HTTPURLResponse(url: request.url!, statusCode: 404, httpVersion: "HTTP/1.1", headerFields: [:])!, Data(body.utf8))
+        }
+
+        do {
+            _ = try await makeClient(requireSignatures: true).getCustomer(appUserId: "user_1", eTag: nil)
+            XCTFail("Expected unsigned 404 to throw")
+        } catch let error as AppActorError {
+            XCTAssertEqual(error.kind, .server)
+            XCTAssertEqual(error.httpStatus, 404)
+            XCTAssertFalse(error.isSignatureVerified)
+            XCTAssertTrue(error.isTransient, "Unsigned 404 must be transient so offline cache & StoreKit fallback remain usable")
+        }
+    }
+
+    func testUnsigned400OnPerformMutationAndPostASAPreservesSignatureVerifiedFalse() async throws {
+        PaymentClientURLProtocol.handler = { request in
+            let body = #"{"error":{"code":"BAD_REQUEST","message":"Proxy error"},"requestId":"req_proxy"}"#
+            return (HTTPURLResponse(url: request.url!, statusCode: 400, httpVersion: "HTTP/1.1", headerFields: [:])!, Data(body.utf8))
+        }
+        let client = makeClient(requireSignatures: true)
+
+        do {
+            _ = try await client.patchAttributes(
+                appUserId: "user_1",
+                request: AppActorSetAttributesRequest(attributes: ["k": .string("v")])
+            )
+            XCTFail("Expected unsigned 400 mutation error")
+        } catch let error as AppActorError {
+            XCTAssertFalse(error.isSignatureVerified)
+            XCTAssertTrue(error.isTransient)
+            XCTAssertFalse(error.isPermanentClientError)
+        }
+
+        do {
+            _ = try await client.postASAAttribution(
+                AppActorASAAttributionRequest(
+                    userId: "user_1",
+                    attributionToken: "tok",
+                    osVersion: "18.0",
+                    appVersion: "1.0",
+                    libVersion: "1.0.0",
+                    firstInstallOnDevice: true,
+                    firstInstallOnAccount: true,
+                    installDate: "2026-12-01",
+                    asaAttributionResponse: nil
+                )
+            )
+            XCTFail("Expected unsigned 400 ASA error")
+        } catch let error as AppActorError {
+            XCTAssertFalse(error.isSignatureVerified)
+            XCTAssertTrue(error.isTransient)
+            XCTAssertFalse(error.isPermanentClientError)
+        }
+    }
 }
