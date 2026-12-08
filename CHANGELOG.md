@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.3
+
+- Changed: `AppActorEntitlementInfo.isActive` and `AppActorSubscriptionInfo.isActive` evaluate dynamically against the calibrated clock; offline disk cache uses a 3-day grace window, Keychain-backed AES-GCM authentication, and strict `appAccountToken` / unexpired / `!isUpgraded` StoreKit 2 isolation across users.
+- Fixed: never finishes unconfirmed consumables, decoding failures, or unsigned 4xx/408 gateway responses; queued offline/transient purchases return `AppActorPurchaseResult.queued(customerInfo:purchaseInfo:)` and track `quantity`.
+- Added: webhook-less launch and foreground StoreKit 2 `Product.SubscriptionInfo.status` & revocation sync (including `.paused` and `.onHold` statuses and macOS `NSApplication.didBecomeActiveNotification` observers), non-blocking `AppActor.configure(...)`, HTTP `Date` clock calibration, and `AppActorPackage` App Review 3.1.2 metadata (`subscriptionPeriod`, `introductoryOffer`, `isEligibleForIntroOffer`, `promotionalOffers`, transient `storeProduct`).
+- Changed: `AppActorOfferings.all` is keyed by `offeringKey`; removed legacy `AppActorBridge`, `AppActorOfferingsFetchPolicy`, and dead `identify()`.
+- Added: batch `POST /v1/experiments/evaluate`, automatic `offerings()` paywall experiment overrides preserving holdouts, and simplified cache-first `AppActor.shared.experiment(_:)` / `getExperimentAssignment(experimentKey:)` with deduplicated `explicit` exposures.
+
 ## 0.2.2
 
 - Added: `AppActorPackage.lookupKey` carries the developer-defined package lookup key end-to-end from `GET /v1/payment/offerings` (`AppActorPackageDTO.lookupKey`) into `AppActorPackage` (trimmed, with blank values normalized to `nil`) and across `Codable` persistence. (8-13)
