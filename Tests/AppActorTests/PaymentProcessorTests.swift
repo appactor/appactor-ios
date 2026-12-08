@@ -625,22 +625,22 @@ final class PaymentProcessorTests: XCTestCase {
 
     func testLedgerKeySeparatesTheRevocationFromThePurchase() {
         var item = makeItem()
-        XCTAssertEqual(item.ledgerKey, "apple:12345", "an undecodable JWS is the purchase")
+        XCTAssertEqual(item.ledgerKey, "user_123:apple:12345", "an undecodable JWS is the purchase")
         item.jws = StoreKitJWSFixture.transaction(revoked: false)
-        XCTAssertEqual(item.ledgerKey, "apple:12345")
+        XCTAssertEqual(item.ledgerKey, "user_123:apple:12345")
         item.jws = StoreKitJWSFixture.transaction(revoked: true)
-        XCTAssertEqual(item.ledgerKey, "apple:12345:revoked")
+        XCTAssertEqual(item.ledgerKey, "user_123:apple:12345:revoked")
     }
 
     func testRevokedRedeliveryOfAPostedTransactionIsNotAlreadyPosted() async {
-        store.markPosted(key: "apple:12345")
+        store.markPosted(key: "user_123:apple:12345")
 
         let isPurchasePosted = await processor.isAlreadyPosted(makeItem())
         let isRevocationPosted = await processor.isAlreadyPosted(makeRevokedItem())
         XCTAssertTrue(isPurchasePosted)
         XCTAssertFalse(isRevocationPosted, "enqueue must let the revocation through to the server")
 
-        store.markPosted(key: "apple:12345:revoked")
+        store.markPosted(key: "user_123:apple:12345:revoked")
         let isRevocationPostedNow = await processor.isAlreadyPosted(makeRevokedItem())
         XCTAssertTrue(isRevocationPostedNow)
     }
@@ -651,7 +651,7 @@ final class PaymentProcessorTests: XCTestCase {
         await processor.setRevokedTransactionHandler { refreshed.fulfill() }
         client.postReceiptHandler = { _ in .revokedTransaction }
         // The purchase posted earlier; Apple then refunded it.
-        store.markPosted(key: "apple:12345")
+        store.markPosted(key: "user_123:apple:12345")
 
         let revoked = makeRevokedItem()
         store.upsert(revoked)
@@ -661,7 +661,7 @@ final class PaymentProcessorTests: XCTestCase {
         XCTAssertEqual(client.postReceiptCalls.first?.signedTransactionInfo, revoked.jws)
         XCTAssertEqual(client.postReceiptCalls.first?.idempotencyKey, "apple:12345", "same body shape and key as any receipt")
         XCTAssertTrue(store.allItems().isEmpty, "terminal: finished and removed, not dead-lettered")
-        XCTAssertTrue(store.isPosted(key: "apple:12345:revoked"))
+        XCTAssertTrue(store.isPosted(key: "user_123:apple:12345:revoked"))
         await fulfillment(of: [refreshed], timeout: 1)
 
         // StoreKit delivers the same revocation again (another update, the next launch's sweep).
@@ -684,19 +684,19 @@ final class PaymentProcessorTests: XCTestCase {
         await processor.drainAll()
 
         XCTAssertEqual(client.postReceiptCalls.count, 1)
-        XCTAssertTrue(store.isPosted(key: "apple:12345:revoked"))
+        XCTAssertTrue(store.isPosted(key: "user_123:apple:12345:revoked"))
     }
 
     func testDeadLetteredRevocationIsNotRepostedOnRedelivery() async {
         client.postReceiptHandler = { _ in
             throw AppActorError.serverError(httpStatus: 400, code: "VALIDATION_ERROR", message: nil, details: nil, requestId: nil)
         }
-        store.markPosted(key: "apple:12345")
+        store.markPosted(key: "user_123:apple:12345")
 
         store.upsert(makeRevokedItem())
         await processor.drainAll()
         XCTAssertEqual(store.allItems().first?.phase, .deadLettered)
-        XCTAssertTrue(store.isPosted(key: "apple:12345:revoked"))
+        XCTAssertTrue(store.isPosted(key: "user_123:apple:12345:revoked"))
 
         // A re-delivery resets the dead letter to .needsPost; the ledger keeps it from posting.
         store.upsert(makeRevokedItem())
@@ -1289,9 +1289,9 @@ final class PaymentProcessorTests: XCTestCase {
         XCTAssertEqual(client.postReceiptCalls.count, 3)
     }
 
-    // MARK: - Decode Mismatch (aggressive dead-letter)
+    // MARK: - Decode Mismatch (money-safe: never dead-letters or finishes)
 
-    func testDecodeMismatchDeadLettersAfter5Attempts() async {
+    func testDecodeMismatchRemainsRetryableWithoutFinishingOrMarkingLedger() async {
         client.postReceiptHandler = { (_: AppActorReceiptPostRequest) in
             throw AppActorError.decodingError(
                 NSError(domain: "Test", code: 0, userInfo: [NSLocalizedDescriptionKey: "missing key"]),
@@ -1299,7 +1299,6 @@ final class PaymentProcessorTests: XCTestCase {
             )
         }
 
-        // Start at attempt 4, so next attempt (5) triggers dead-letter
         let item = makeItem(attemptCount: AppActorPaymentProcessor.maxDecodeRetryAttempts - 1)
         store.upsert(item)
         await processor.kick()
@@ -1307,7 +1306,8 @@ final class PaymentProcessorTests: XCTestCase {
 
         let items = store.allItems()
         XCTAssertEqual(items.count, 1)
-        XCTAssertEqual(items.first?.phase, .deadLettered, "Decode mismatch should dead-letter after 5 attempts")
+        XCTAssertEqual(items.first?.phase, .needsPost, "Decode mismatch must remain retryable and never dead-letter/finish")
+        XCTAssertFalse(store.isPosted(key: item.ledgerKey))
         XCTAssertTrue(items.first?.lastError?.contains("decode_mismatch") == true)
     }
 
@@ -1326,7 +1326,7 @@ final class PaymentProcessorTests: XCTestCase {
 
         let items = store.allItems()
         XCTAssertEqual(items.count, 1)
-        XCTAssertEqual(items.first?.phase, .needsPost, "Decode mismatch should retry before dead-letter limit")
+        XCTAssertEqual(items.first?.phase, .needsPost, "Decode mismatch should stay retryable")
         XCTAssertEqual(items.first?.attemptCount, 1)
         XCTAssertTrue(items.first?.lastError?.contains("decode_mismatch") == true)
     }
@@ -1348,12 +1348,12 @@ final class PaymentProcessorTests: XCTestCase {
         try? await Task.sleep(nanoseconds: 200_000_000)
 
         XCTAssertEqual(accumulator.events.count, 1)
-        if case .deadLettered(let txId, let attempts, let code) = accumulator.events.first?.event {
+        if case .retryScheduled(let txId, let attempts, _, let code) = accumulator.events.first?.event {
             XCTAssertEqual(txId, "12345")
             XCTAssertEqual(attempts, AppActorPaymentProcessor.maxDecodeRetryAttempts)
             XCTAssertEqual(code, "DECODE_MISMATCH")
         } else {
-            XCTFail("Expected .deadLettered event for decode mismatch")
+            XCTFail("Expected .retryScheduled event for decode mismatch")
         }
     }
 
@@ -1540,7 +1540,7 @@ final class PaymentProcessorTests: XCTestCase {
         // Item should be processed and removed
         XCTAssertEqual(store.allItems().count, 0)
         // Key should be in the posted ledger
-        XCTAssertTrue(store.isPosted(key: item.key), "Successful POST should mark key in ledger")
+        XCTAssertTrue(store.isPosted(key: item.ledgerKey), "Successful POST should mark key in ledger")
     }
 
     func testPermanentErrorAlsoMarksLedger() async {
@@ -1558,7 +1558,7 @@ final class PaymentProcessorTests: XCTestCase {
         try? await Task.sleep(nanoseconds: 300_000_000)
 
         // Permanent errors should also mark the ledger to prevent re-enqueue
-        XCTAssertTrue(store.isPosted(key: item.key), "Permanent error should also mark key in ledger")
+        XCTAssertTrue(store.isPosted(key: item.ledgerKey), "Permanent error should also mark key in ledger")
     }
 
     func testPostedLedgerPreventsDuplicatePostAfterRestart() async {
@@ -1573,7 +1573,7 @@ final class PaymentProcessorTests: XCTestCase {
         try? await Task.sleep(nanoseconds: 300_000_000)
 
         XCTAssertEqual(store.allItems().count, 0, "Item should be processed and removed")
-        XCTAssertTrue(store.isPosted(key: item.key), "Key should be in posted ledger")
+        XCTAssertTrue(store.isPosted(key: item.ledgerKey), "Key should be in posted ledger")
         let postCountAfterFirst = client.postReceiptCalls.count
         XCTAssertEqual(postCountAfterFirst, 1)
 
@@ -1628,7 +1628,7 @@ final class PaymentProcessorTests: XCTestCase {
         await processor.kick()
         try? await Task.sleep(nanoseconds: 300_000_000)
 
-        XCTAssertTrue(store.isPosted(key: item.key))
+        XCTAssertTrue(store.isPosted(key: item.ledgerKey))
         let postCount = client.postReceiptCalls.count
 
         // Suppress the XCTFail handler — just count POSTs instead
@@ -1656,7 +1656,7 @@ final class PaymentProcessorTests: XCTestCase {
         let accumulator = PipelineEventAccumulator()
 
         // Pre-populate ledger (simulating previous session's successful POST)
-        store.markPosted(key: "apple:12345")
+        store.markPosted(key: "user_123:apple:12345")
 
         // Item exists in store (simulating crash — item wasn't removed before crash)
         store.upsert(makeItem())
@@ -1700,9 +1700,9 @@ final class PaymentProcessorTests: XCTestCase {
                        "Retryable exhaustion must not write to the posted ledger")
     }
 
-    /// RCPT-02 / F2: Decode mismatch exhaustion (maxDecodeRetryAttempts reached) must also write
-    /// to posted ledger before finishing. Verifies the fix applied in Plan 01-01.
-    func test_givenDecodeMismatchExhausted_whenDeadLettered_thenLedgerMarked() async {
+    /// Money protection: HTTP 200 decoding mismatch stays retryable and never finishes
+    /// or suppresses redelivery in the posted ledger.
+    func test_givenDecodeMismatch_whenRepeated_thenRemainsQueuedAndUnpostedInLedger() async {
         client.postReceiptHandler = { (_: AppActorReceiptPostRequest) in
             throw AppActorError.decodingError(
                 NSError(domain: "Test", code: 0, userInfo: [NSLocalizedDescriptionKey: "missing key"]),
@@ -1710,18 +1710,16 @@ final class PaymentProcessorTests: XCTestCase {
             )
         }
 
-        // Set attemptCount to maxDecodeRetryAttempts - 1 so the next attempt triggers dead-letter
         let item = makeItem(attemptCount: AppActorPaymentProcessor.maxDecodeRetryAttempts - 1)
         store.upsert(item)
         await processor.kick()
         try? await Task.sleep(nanoseconds: 300_000_000)
 
         let items = store.allItems()
-        XCTAssertEqual(items.count, 1, "Dead-lettered item should remain for diagnostics")
-        XCTAssertEqual(items.first?.phase, .deadLettered, "Item should be dead-lettered after max decode attempts")
-        // KEY ASSERTION: decode-mismatch dead-letter must also write to posted ledger
-        XCTAssertTrue(store.isPosted(key: item.key),
-                      "RCPT-02: Dead-letter via decode mismatch must write to posted ledger")
+        XCTAssertEqual(items.count, 1, "Decode-error item must remain queued")
+        XCTAssertEqual(items.first?.phase, .needsPost, "Item must stay needsPost instead of dead-lettering")
+        XCTAssertFalse(store.isPosted(key: item.ledgerKey),
+                       "Decode mismatch must never write to posted ledger")
     }
 
     /// RCPT-02 + RCPT-03: A key already in the posted ledger (from dead-letter or prior POST)
@@ -1733,7 +1731,7 @@ final class PaymentProcessorTests: XCTestCase {
     /// we test the enqueue() dedup path directly — the same code path exercised by sweepUnfinished.
     func test_givenDeadLetteredInLedger_whenEnqueueSameKey_thenSkipped() async {
         // Pre-populate ledger: item was dead-lettered (or previously posted) in a prior session
-        store.markPosted(key: "apple:12345")
+        store.markPosted(key: "user_123:apple:12345")
 
         // Simulate re-enqueue after app restart (e.g., StoreKit re-delivers the transaction)
         store.upsert(makeItem())

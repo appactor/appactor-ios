@@ -381,7 +381,7 @@ final class PaymentIdentityTests: XCTestCase {
                     "premium": {
                         "isActive": true,
                         "productId": "com.app.monthly",
-                        "expiresAt": "2025-07-15T12:00:00Z",
+                        "expiresAt": "2099-07-15T12:00:00Z",
                         "purchaseDate": "2025-06-15T12:00:00Z"
                     }
                 },
@@ -389,7 +389,7 @@ final class PaymentIdentityTests: XCTestCase {
                     "com.app.monthly": {
                         "productId": "com.app.monthly",
                         "isActive": true,
-                        "expiresAt": "2025-07-15T12:00:00Z",
+                        "expiresAt": "2099-07-15T12:00:00Z",
                         "purchaseDate": "2025-06-15T12:00:00Z",
                         "periodType": "normal",
                         "store": "app_store"

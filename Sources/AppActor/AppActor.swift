@@ -273,7 +273,12 @@ public final class AppActor: ObservableObject {
             // via the single-receipt pipeline, a duplicate POST may occur. This is safe because
             // the server enforces idempotency via the transaction-based key — no duplicate grant
             // or data loss is possible. The duplicate POST is wasted network I/O only.
-            let keysToMark = recorded.map { AppActorPaymentQueueItem.makeKey(transactionId: String($0.transaction.id)) }
+            let keysToMark = recorded.map {
+                AppActorPaymentQueueItem.makeLedgerKey(
+                    appUserId: appUserId,
+                    transactionId: String($0.transaction.id)
+                )
+            }
             await processor.markPostedAndReconcile(keys: keysToMark)
 
             // Step 6: Route overflow through single-receipt pipeline

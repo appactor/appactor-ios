@@ -170,4 +170,51 @@ enum AppActorASATransactionSupport {
             return nil
         }
     }
+
+    /// Evaluates ASA purchase-event eligibility and dispatches enqueue/flush off the calling hot loop.
+    static func schedulePurchaseEventIfEligible(
+        asaManager: AppActorASAManager?,
+        transaction: Transaction,
+        jwsPayload: [String: Any]?,
+        source: AppActorPaymentQueueItem.Source,
+        appUserId: String,
+        trackInSandbox: Bool,
+        environment: AppActorTransactionEnvironment? = nil
+    ) {
+        guard let asaManager else { return }
+        let resolvedEnvironment = environment ?? resolveEnvironment(for: transaction, jwsPayload: jwsPayload)
+        let reason = resolveReason(for: transaction, jwsPayload: jwsPayload)
+        guard isEligibleForASAPurchaseEvent(
+            source: source,
+            isRevoked: transaction.revocationDate != nil,
+            ownershipType: transaction.ownershipType,
+            environment: resolvedEnvironment,
+            reason: reason,
+            trackInSandbox: trackInSandbox
+        ) else {
+            return
+        }
+
+        let productId = transaction.productID
+        let transactionId = String(transaction.id)
+        let originalTransactionId = String(transaction.originalID)
+        let purchaseDate = transaction.purchaseDate
+        var countryCode: String? = nil
+        if #available(iOS 17.0, macOS 14.0, *) {
+            countryCode = transaction.storefrontCountryCode
+        }
+        let codablePayload = jwsPayload?.asAnyCodable
+
+        Task.detached(priority: .utility) {
+            await asaManager.enqueuePurchaseEventCodable(
+                userId: appUserId,
+                productId: productId,
+                transactionId: transactionId,
+                originalTransactionId: originalTransactionId,
+                purchaseDate: purchaseDate,
+                countryCode: countryCode,
+                storekit2Json: codablePayload
+            )
+        }
+    }
 }

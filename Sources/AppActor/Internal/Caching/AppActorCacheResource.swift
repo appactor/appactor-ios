@@ -58,15 +58,40 @@ enum AppActorCacheResource: Hashable, Sendable {
     }
 }
 
-/// Disk-serializable cache entry: raw response data + ETag + timestamp.
+/// Disk-serializable cache entry: raw response data + ETag + timestamps.
 struct AppActorCacheEntry: Codable, Sendable {
+    static let currentFormatVersion = 2
+
     let data: Data
     let eTag: String?
     let cachedAt: Date
+    /// Timestamp when the server last confirmed this snapshot via 200 or 304.
+    /// Unlike `cachedAt`, this is preserved across `resetFreshness()` and bounds offline grace.
+    let verifiedAt: Date?
     /// Whether the response was stored after passing Ed25519 signature verification.
     let responseVerified: Bool
     /// Richer verification status. Optional for backward compat with older cache files on disk.
     let verificationResult: AppActorVerificationResult?
+    /// Cache envelope format version.
+    let formatVersion: Int?
+
+    init(
+        data: Data,
+        eTag: String?,
+        cachedAt: Date,
+        verifiedAt: Date? = nil,
+        responseVerified: Bool,
+        verificationResult: AppActorVerificationResult?,
+        formatVersion: Int? = AppActorCacheEntry.currentFormatVersion
+    ) {
+        self.data = data
+        self.eTag = eTag
+        self.cachedAt = cachedAt
+        self.verifiedAt = verifiedAt
+        self.responseVerified = responseVerified
+        self.verificationResult = verificationResult
+        self.formatVersion = formatVersion
+    }
 
     /// Resolves the verification status, preferring the richer enum when available,
     /// falling back to the legacy bool for old cache entries.
@@ -75,14 +100,25 @@ struct AppActorCacheEntry: Codable, Sendable {
         return responseVerified ? .verified : .failed
     }
 
-    /// Returns a copy with an updated timestamp and optional ETag rotation.
-    func refreshed(cachedAt: Date = Date(), eTag: String? = nil) -> AppActorCacheEntry {
+    /// Resolves the timestamp when the entry was last server-verified.
+    var resolvedVerifiedAt: Date {
+        verifiedAt ?? cachedAt
+    }
+
+    /// Returns a copy with updated timestamps and optional ETag rotation.
+    func refreshed(
+        cachedAt: Date = AppActorClock.calibratedNow(),
+        eTag: String? = nil,
+        verifiedAt: Date? = nil
+    ) -> AppActorCacheEntry {
         AppActorCacheEntry(
             data: data,
             eTag: eTag ?? self.eTag,
             cachedAt: cachedAt,
+            verifiedAt: verifiedAt ?? self.verifiedAt ?? self.cachedAt,
             responseVerified: responseVerified,
-            verificationResult: verificationResult
+            verificationResult: verificationResult,
+            formatVersion: Self.currentFormatVersion
         )
     }
 }

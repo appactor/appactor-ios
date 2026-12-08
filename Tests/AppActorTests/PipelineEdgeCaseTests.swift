@@ -624,7 +624,7 @@ final class PipelineEdgeCaseTests: XCTestCase {
         try? await Task.sleep(nanoseconds: 500_000_000)
 
         // Item 1: should be posted and removed
-        XCTAssertTrue(store.isPosted(key: "apple:1"), "Successful item should be in posted ledger")
+        XCTAssertTrue(store.isPosted(key: item1.ledgerKey), "Successful item should be in posted ledger")
 
         // Item 2: should be retrying (phase = needsPost, attemptCount > 0)
         let item2State = store.snapshot().first { $0.key == "apple:2" }

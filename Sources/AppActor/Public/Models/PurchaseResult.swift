@@ -7,6 +7,11 @@ public enum AppActorPurchaseResult: Sendable {
     /// when a native store purchase completed.
     case success(customerInfo: AppActorCustomerInfo, purchaseInfo: AppActorPurchaseInfo?)
 
+    /// Purchase completed in StoreKit, while backend confirmation is still pending
+    /// (e.g. offline, server retryable error, or timeout). The receipt remains queued
+    /// for automatic background retry.
+    case queued(customerInfo: AppActorCustomerInfo?, purchaseInfo: AppActorPurchaseInfo?)
+
     /// The user cancelled the purchase.
     case cancelled
 

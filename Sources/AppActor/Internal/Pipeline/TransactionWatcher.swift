@@ -455,34 +455,16 @@ actor AppActorTransactionWatcher {
         )
         await processor.enqueue(item: item, transaction: transaction)
 
-        // Only initial purchase events should flow into ASA.
-        // Restore/currentEntitlement scans are state recovery, not new conversions.
-        if let asaManager {
-            let reason = AppActorASATransactionSupport.resolveReason(
-                for: transaction,
-                jwsPayload: jwsPayload
-            )
-
-            guard AppActorASATransactionSupport.isEligibleForASAPurchaseEvent(
-                source: source,
-                isRevoked: transaction.revocationDate != nil,
-                ownershipType: transaction.ownershipType,
-                environment: environment,
-                reason: reason,
-                trackInSandbox: asaTrackInSandbox
-            ) else {
-                return
-            }
-
-            await asaManager.enqueuePurchaseEvent(
-                userId: appUserId,
-                productId: transaction.productID,
-                transactionId: String(transaction.id),
-                originalTransactionId: String(transaction.originalID),
-                purchaseDate: transaction.purchaseDate,
-                countryCode: transaction.storefrontCountryCode,
-                storekit2Json: jwsPayload
-            )
-        }
+        // Dispatch ASA tracking off the Transaction.updates / sweep hot loop so network I/O
+        // never stalls transaction delivery. ASAManager deduplicates by originalTransactionId.
+        AppActorASATransactionSupport.schedulePurchaseEventIfEligible(
+            asaManager: asaManager,
+            transaction: transaction,
+            jwsPayload: jwsPayload,
+            source: source,
+            appUserId: appUserId,
+            trackInSandbox: asaTrackInSandbox,
+            environment: environment
+        )
     }
 }

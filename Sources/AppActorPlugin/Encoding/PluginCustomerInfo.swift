@@ -232,6 +232,7 @@ struct PluginPurchaseInfo: Encodable, Sendable {
     let originalTransactionId: String?
     let purchaseDate: String?
     let isSandbox: Bool
+    let quantity: Int
 
     init(from p: AppActorPurchaseInfo) {
         self.store = p.store.rawValue
@@ -240,5 +241,6 @@ struct PluginPurchaseInfo: Encodable, Sendable {
         self.originalTransactionId = p.originalTransactionId
         self.purchaseDate = dateString(p.purchaseDate)
         self.isSandbox = p.isSandbox
+        self.quantity = p.quantity
     }
 }

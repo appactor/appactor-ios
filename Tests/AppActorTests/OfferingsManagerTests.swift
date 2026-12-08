@@ -1418,7 +1418,7 @@ final class OfferingsManagerTests: XCTestCase {
         }
         """
 
-        let offeringsCacheFile = cacheDir.appendingPathComponent("\(AppActorCacheResource.offerings.cacheKey).json")
+        let offeringsCacheFile = cacheDir.appendingPathComponent("\(AppActorCacheResource.offerings.cacheKey).cache")
 
         func writeLegacyOfferingsFile() throws {
             let entry = AppActorCacheEntry(
@@ -1430,7 +1430,9 @@ final class OfferingsManagerTests: XCTestCase {
             )
             let enc = JSONEncoder()
             enc.dateEncodingStrategy = .secondsSince1970
-            try enc.encode(entry).write(to: offeringsCacheFile, options: .atomic)
+            let encoded = try enc.encode(entry)
+            let sealed = try XCTUnwrap(AppActorCacheCrypto.seal(encoded, cacheKey: AppActorCacheResource.offerings.cacheKey))
+            try sealed.write(to: offeringsCacheFile, options: .atomic)
             XCTAssertTrue(FileManager.default.fileExists(atPath: offeringsCacheFile.path))
         }
 
@@ -1519,7 +1521,7 @@ final class OfferingsManagerTests: XCTestCase {
             ),
         ]
 
-        let offeringsCacheFile = cacheDir.appendingPathComponent("\(AppActorCacheResource.offerings.cacheKey).json")
+        let offeringsCacheFile = cacheDir.appendingPathComponent("\(AppActorCacheResource.offerings.cacheKey).cache")
         let enc = JSONEncoder()
         enc.dateEncodingStrategy = .secondsSince1970
 
@@ -1531,7 +1533,9 @@ final class OfferingsManagerTests: XCTestCase {
                 responseVerified: true,
                 verificationResult: .verified
             )
-            try enc.encode(entry).write(to: offeringsCacheFile, options: .atomic)
+            let encoded = try enc.encode(entry)
+            let sealed = try XCTUnwrap(AppActorCacheCrypto.seal(encoded, cacheKey: AppActorCacheResource.offerings.cacheKey))
+            try sealed.write(to: offeringsCacheFile, options: .atomic)
 
             let manager = AppActorOfferingsManager(client: client, productFetcher: fetcher, etagManager: etagManager)
             let loaded = await manager.loadFromDiskCache()

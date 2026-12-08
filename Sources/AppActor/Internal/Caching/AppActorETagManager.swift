@@ -73,8 +73,12 @@ actor AppActorETagManager {
     /// - `verified == false` → `.notRequested` (signature not checked, NOT a failure)
     /// - `verified == nil`   → `nil` (verification wasn't relevant to the caller)
     private func makeCacheEntry(data: Data, eTag: String?, verified: Bool?) -> AppActorCacheEntry {
-        AppActorCacheEntry(
-            data: data, eTag: eTag, cachedAt: Date(),
+        let now = AppActorClock.calibratedNow()
+        return AppActorCacheEntry(
+            data: data,
+            eTag: eTag,
+            cachedAt: now,
+            verifiedAt: now,
             responseVerified: verified ?? responseVerificationEnabled,
             verificationResult: verified.map { AppActorVerificationResult.from(signatureVerified: $0) }
         )
@@ -128,7 +132,16 @@ actor AppActorETagManager {
     func isFresh(for resource: AppActorCacheResource, ttl: TimeInterval) async -> Bool {
         guard let entry = await diskStore.load(resource) else { return false }
         if responseVerificationEnabled && entry.resolvedVerification == .failed { return false }
-        return Date().timeIntervalSince(entry.cachedAt) < ttl
+        return AppActorClock.calibratedNow().timeIntervalSince(entry.cachedAt) < ttl
+    }
+
+    /// Returns true if the resource's last server verification timestamp is within the bounded
+    /// offline grace window (`ttl`).
+    func isWithinOfflineGrace(for resource: AppActorCacheResource, ttl: TimeInterval) async -> Bool {
+        guard let entry = await diskStore.load(resource) else { return false }
+        if responseVerificationEnabled && entry.resolvedVerification == .failed { return false }
+        let age = AppActorClock.calibratedNow().timeIntervalSince(entry.resolvedVerifiedAt)
+        return age <= ttl
     }
 
     // MARK: - Verification-mode cache invalidation

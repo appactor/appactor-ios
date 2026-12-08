@@ -72,6 +72,25 @@ final class PluginCustomerInfoParityTests: XCTestCase {
         XCTAssertFalse(payload.keys.contains("original_transaction_identifier"))
     }
 
+    func testPurchaseResultQueuedSerializesStatusQueuedAndQuantity() throws {
+        let purchaseInfo = AppActorPurchaseInfo(
+            store: .appStore,
+            productId: "com.app.coins",
+            transactionId: "tx_q1",
+            originalTransactionId: "tx_q1",
+            purchaseDate: Date(timeIntervalSince1970: 1_710_000_000),
+            isSandbox: false,
+            quantity: 3
+        )
+        let payload = try encodedJSONObject(
+            PluginPurchaseResult(from: .queued(customerInfo: nil, purchaseInfo: purchaseInfo))
+        )
+        XCTAssertEqual(payload["status"] as? String, "queued")
+        let infoPayload = try XCTUnwrap(payload["purchase_info"] as? [String: Any])
+        XCTAssertEqual(infoPayload["product_id"] as? String, "com.app.coins")
+        XCTAssertEqual(infoPayload["quantity"] as? Int, 3)
+    }
+
     private func encodedEntitlement(from entitlement: AppActorEntitlementInfo) throws -> [String: Any] {
         let customerInfo = AppActorCustomerInfo(
             entitlements: [entitlement.id: entitlement],

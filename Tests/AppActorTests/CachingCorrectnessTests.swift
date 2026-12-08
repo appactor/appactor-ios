@@ -237,7 +237,7 @@ final class CachingCorrectnessTests: XCTestCase {
     func testCACH04_corruptCacheFileSilentlyDeletedOnRead() async throws {
         // Write invalid JSON bytes to the offerings cache file path manually
         let offeringsCacheKey = AppActorCacheResource.offerings.cacheKey
-        let cacheFilePath = cacheDir.appendingPathComponent("\(offeringsCacheKey).json")
+        let cacheFilePath = cacheDir.appendingPathComponent("\(offeringsCacheKey).cache")
 
         // Ensure directory exists
         try FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
@@ -269,7 +269,7 @@ final class CachingCorrectnessTests: XCTestCase {
         await etagManager.storeFresh(dto, for: .offerings, eTag: "valid_etag")
 
         let offeringsCacheKey = AppActorCacheResource.offerings.cacheKey
-        let cacheFilePath = cacheDir.appendingPathComponent("\(offeringsCacheKey).json")
+        let cacheFilePath = cacheDir.appendingPathComponent("\(offeringsCacheKey).cache")
 
         // Verify the file exists after save
         XCTAssertTrue(FileManager.default.fileExists(atPath: cacheFilePath.path), "Valid cache file must exist after save()")

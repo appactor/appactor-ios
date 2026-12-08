@@ -377,6 +377,8 @@ final class OfferingsUnificationTests: XCTestCase {
         case .success(let customerInfo, let purchaseInfo):
             XCTAssertEqual(customerInfo.entitlements.count, 0, "customerInfo.empty has no entitlements")
             XCTAssertNil(purchaseInfo, "purchaseInfo must be nil in success case without native purchase metadata")
+        case .queued:
+            XCTFail("Expected .success but got .queued")
         case .cancelled:
             XCTFail("Expected .success but got .cancelled")
         case .pending:

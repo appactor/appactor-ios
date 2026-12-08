@@ -50,7 +50,7 @@ final class CustomerInfoUnificationTests: XCTestCase {
     // MARK: - Deterministic Test Dates
 
     private let purchaseDate = Date(timeIntervalSince1970: 1_700_000_000)   // 2023-11-14
-    private let expirationDate = Date(timeIntervalSince1970: 1_731_536_000) // 2024-11-14
+    private let expirationDate = Date(timeIntervalSince1970: 4_098_297_600) // 2099-11-14
     private let snapshotDate = Date(timeIntervalSince1970: 1_700_000_000)   // 2023-11-14
     private let gracePeriodDate = Date(timeIntervalSince1970: 1_702_000_000) // 2023-12-07
 
@@ -83,7 +83,7 @@ final class CustomerInfoUnificationTests: XCTestCase {
         let subscription = AppActorSubscriptionInfo(
             productIdentifier: "com.app.annual",
             isActive: true,
-            expiresDate: "2024-11-14T00:00:00Z",
+            expiresDate: "2099-11-14T00:00:00Z",
             purchaseDate: "2023-11-14T00:00:00Z",
             periodType: .annual,
             store: .appStore,

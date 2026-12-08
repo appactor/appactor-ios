@@ -91,8 +91,94 @@ enum ResponseSignatureVerifier {
 			requestBody: requestBody,
 			v1Key: v1PublicKey,
 			rootKey: rootPublicKey,
-			now: Date().timeIntervalSince1970
+			now: AppActorClock.calibratedTimestamp()
 		)
+	}
+
+	/// Verifies a server response using the calibrated clock, and if a nonce-bound response fails
+	/// purely due to local clock skew, verifies against the server timestamp and calibrates
+	/// `AppActorClock` within safety bounds.
+	static func verifyWithClockCalibration(
+		response: HTTPURLResponse,
+		body: Data,
+		sentNonce: String?,
+		apiKey: String,
+		requestPath: String,
+		method: String = "GET",
+		requestBody: Data? = nil,
+		v1Key: Curve25519.Signing.PublicKey? = v1PublicKey,
+		rootKey: Curve25519.Signing.PublicKey? = rootPublicKey,
+		deviceNow: () -> TimeInterval = { Date().timeIntervalSince1970 }
+	) -> VerificationResult {
+		let currentDeviceNow = deviceNow()
+		let calibratedNow = AppActorClock.calibratedTimestamp(deviceNow: currentDeviceNow)
+		let initialResult = verify(
+			response: response,
+			body: body,
+			sentNonce: sentNonce,
+			apiKey: apiKey,
+			requestPath: requestPath,
+			method: method,
+			requestBody: requestBody,
+			v1Key: v1Key,
+			rootKey: rootKey,
+			now: calibratedNow
+		)
+
+		guard let sentNonce,
+		      let sigTimestampStr = response.value(forHTTPHeaderField: "X-AppActor-Signature-Timestamp"),
+		      let sigTimestamp = TimeInterval(sigTimestampStr),
+		      sigTimestamp.isFinite else {
+			return initialResult
+		}
+
+		let serverTimestamp = resolvedServerTimestamp(from: response, signatureTimestamp: sigTimestamp)
+
+		switch initialResult {
+		case .success:
+			if abs(serverTimestamp - calibratedNow) > 15 {
+				AppActorClock.calibrate(serverTimestamp: serverTimestamp, deviceNow: currentDeviceNow)
+			}
+			return .success
+
+		case .timestampOutOfRange, .intermediateCertInvalid, .intermediateKeyExpired:
+			guard serverTimestamp >= AppActorClock.minimumPlausibleTimestamp,
+			      serverTimestamp <= AppActorClock.maximumPlausibleTimestamp,
+			      abs(serverTimestamp - currentDeviceNow) <= AppActorClock.maxOffsetMagnitude else {
+				return initialResult
+			}
+			let calibratedResult = verify(
+				response: response,
+				body: body,
+				sentNonce: sentNonce,
+				apiKey: apiKey,
+				requestPath: requestPath,
+				method: method,
+				requestBody: requestBody,
+				v1Key: v1Key,
+				rootKey: rootKey,
+				now: serverTimestamp
+			)
+			guard calibratedResult == .success else {
+				return initialResult
+			}
+			AppActorClock.calibrate(serverTimestamp: serverTimestamp, deviceNow: currentDeviceNow)
+			return .success
+
+		default:
+			return initialResult
+		}
+	}
+
+	private static func resolvedServerTimestamp(
+		from response: HTTPURLResponse,
+		signatureTimestamp: TimeInterval
+	) -> TimeInterval {
+		if let httpDate = AppActorClock.parseHTTPDate(response.value(forHTTPHeaderField: "Date")),
+		   abs(httpDate - signatureTimestamp) <= maxTimestampDrift {
+			return httpDate
+		}
+		return signatureTimestamp
 	}
 
 	// MARK: - Verify (test-injectable — accepts custom keys and time)

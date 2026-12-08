@@ -24,12 +24,17 @@ final class MockStoreKitEntitlementChecker: AppActorStoreKitEntitlementCheckerPr
     var result: Bool = false
     var productIds: Set<String> = []
     var activeProductIdsHandler: (() async -> Set<String>)?
+    private let queue = DispatchQueue(label: "mock.sk.checker.lock")
+    private var _capturedExpectedTokens: [UUID?] = []
+    var capturedExpectedTokens: [UUID?] { queue.sync { _capturedExpectedTokens } }
 
-    func hasActiveEntitlement() async -> Bool {
-        result
+    func hasActiveEntitlement(expectedAppAccountToken: UUID?) async -> Bool {
+        queue.sync { _capturedExpectedTokens.append(expectedAppAccountToken) }
+        return result
     }
 
-    func activeProductIds() async -> Set<String> {
+    func activeProductIds(expectedAppAccountToken: UUID?) async -> Set<String> {
+        queue.sync { _capturedExpectedTokens.append(expectedAppAccountToken) }
         if let activeProductIdsHandler {
             return await activeProductIdsHandler()
         }

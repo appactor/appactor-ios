@@ -382,17 +382,35 @@ final class AppActorPaymentClient: AppActorPaymentClientProtocol, Sendable {
                 }
 
             case 429:
-                let serverError = makeServerError(statusCode: 429, data: data, http: http, requestId: requestId)
+                let serverError = makeServerError(
+                    statusCode: 429,
+                    data: data,
+                    http: http,
+                    requestId: requestId,
+                    signatureVerified: signatureVerified
+                )
                 Log.network.warn("Rate limited on \(Self.loggedPath(path)), retryAfter=\(serverError.retryAfterSeconds.map { "\($0)s" } ?? "–")")
                 throw serverError
 
             case 400..<500:
-                let serverError = makeServerError(statusCode: http.statusCode, data: data, http: http, requestId: requestId)
-                Log.network.error("\(http.statusCode) \(Self.loggedPath(path)): code=\(serverError.code ?? "nil") message=\(serverError.message ?? "nil")")
+                let serverError = makeServerError(
+                    statusCode: http.statusCode,
+                    data: data,
+                    http: http,
+                    requestId: requestId,
+                    signatureVerified: signatureVerified
+                )
+                Log.network.error("\(http.statusCode) \(Self.loggedPath(path)) (signed=\(signatureVerified)): code=\(serverError.code ?? "nil") message=\(serverError.message ?? "nil")")
                 throw serverError
 
             default:
-                throw makeServerError(statusCode: http.statusCode, data: data, http: http, requestId: requestId)
+                throw makeServerError(
+                    statusCode: http.statusCode,
+                    data: data,
+                    http: http,
+                    requestId: requestId,
+                    signatureVerified: signatureVerified
+                )
             }
         } catch let error as AppActorError {
             throw error
@@ -756,10 +774,12 @@ final class AppActorPaymentClient: AppActorPaymentClientProtocol, Sendable {
         // Log rate-limit headers for observability
         logRateLimitHeaders(from: http, path: path)
 
-        // Verify response signature for successful responses, including 304 validators.
+        // Verify response signature for 2xx, 304 validators, and 4xx error envelopes.
         var signatureVerified = false
-        if verifySignatures && ((200..<300).contains(http.statusCode) || http.statusCode == 304) {
-            let result = ResponseSignatureVerifier.verify(
+        let isSuccessOrValidator = (200..<300).contains(http.statusCode) || http.statusCode == 304
+        let isClientError = (400..<500).contains(http.statusCode)
+        if verifySignatures && (isSuccessOrValidator || isClientError) {
+            let result = ResponseSignatureVerifier.verifyWithClockCalibration(
                 response: http,
                 body: data,
                 sentNonce: sentNonce,
@@ -774,6 +794,10 @@ final class AppActorPaymentClient: AppActorPaymentClientProtocol, Sendable {
                 signatureVerified = true
                 Log.signing.debug("Signature verified for \(Self.loggedPath(path))")
             case .unsigned, .signatureMissing:
+                guard isSuccessOrValidator else {
+                    Log.signing.debug("Unsigned \(http.statusCode) response on \(Self.loggedPath(path)) — treated as unverified")
+                    break
+                }
                 if http.statusCode == 304 {
                     Log.signing.warn("304 response signature missing for \(Self.loggedPath(path)); forcing fresh validation")
                     break
@@ -787,21 +811,30 @@ final class AppActorPaymentClient: AppActorPaymentClientProtocol, Sendable {
                 }
                 Log.signing.debug("Unsigned response accepted for \(Self.loggedPath(path)) (signatures not required)")
             case .signatureInvalid:
+                guard isSuccessOrValidator else {
+                    Log.signing.warn("Invalid signature on \(http.statusCode) response for \(Self.loggedPath(path))")
+                    break
+                }
                 Log.signing.error("Response signature INVALID for \(Self.loggedPath(path))")
                 throw AppActorError.signatureError(.signatureVerificationFailed, requestId: requestId)
             case .timestampOutOfRange:
+                guard isSuccessOrValidator else { break }
                 Log.signing.error("Response timestamp out of range for \(Self.loggedPath(path))")
                 throw AppActorError.signatureError(.signatureTimestampOutOfRange, requestId: requestId)
             case .nonceMismatch:
+                guard isSuccessOrValidator else { break }
                 Log.signing.error("Response nonce mismatch for \(Self.loggedPath(path))")
                 throw AppActorError.signatureError(.nonceMismatch, requestId: requestId)
             case .publicKeyUnavailable:
+                guard isSuccessOrValidator else { break }
                 Log.signing.error("Ed25519 public key unavailable")
                 throw AppActorError.signatureError(.signatureVerificationFailed, requestId: requestId)
             case .intermediateCertInvalid:
+                guard isSuccessOrValidator else { break }
                 Log.signing.error("Intermediate key certification invalid for \(Self.loggedPath(path))")
                 throw AppActorError.signatureError(.intermediateCertInvalid, requestId: requestId)
             case .intermediateKeyExpired:
+                guard isSuccessOrValidator else { break }
                 Log.signing.error("Intermediate signing key expired for \(Self.loggedPath(path))")
                 throw AppActorError.signatureError(.intermediateKeyExpired, requestId: requestId)
             }
@@ -912,10 +945,27 @@ final class AppActorPaymentClient: AppActorPaymentClientProtocol, Sendable {
                     return try onSuccess(data, http, signatureVerified, requestId)
 
                 case 429:
-                    let serverError = makeServerError(statusCode: 429, data: data, http: http, requestId: requestId)
+                    let serverError = makeServerError(
+                        statusCode: 429,
+                        data: data,
+                        http: http,
+                        requestId: requestId,
+                        signatureVerified: signatureVerified
+                    )
                     retryAfterOverride = serverError.retryAfterSeconds
                     lastError = serverError
                     Log.network.warn("Rate limited on \(Self.loggedPath(path)), retrying…")
+                    continue
+
+                case 408:
+                    lastError = makeServerError(
+                        statusCode: 408,
+                        data: data,
+                        http: http,
+                        requestId: requestId,
+                        signatureVerified: signatureVerified
+                    )
+                    Log.network.warn("Request timeout (408) on \(Self.loggedPath(path)), retrying…")
                     continue
 
                 case 400..<500:
@@ -924,7 +974,13 @@ final class AppActorPaymentClient: AppActorPaymentClientProtocol, Sendable {
                        let result = try handler(http.statusCode, data, requestId) {
                         return result
                     }
-                    let serverError = makeServerError(statusCode: http.statusCode, data: data, http: http, requestId: requestId)
+                    let serverError = makeServerError(
+                        statusCode: http.statusCode,
+                        data: data,
+                        http: http,
+                        requestId: requestId,
+                        signatureVerified: signatureVerified
+                    )
                     // The server asks the SDK to re-drive a login that met another identity merge
                     // in progress: retried like a 5xx (Android does the same).
                     if serverError.isConcurrentIdentityMergeConflict {
@@ -937,7 +993,13 @@ final class AppActorPaymentClient: AppActorPaymentClientProtocol, Sendable {
 
                 default:
                     // 5xx — retry
-                    lastError = makeServerError(statusCode: http.statusCode, data: data, http: http, requestId: requestId)
+                    lastError = makeServerError(
+                        statusCode: http.statusCode,
+                        data: data,
+                        http: http,
+                        requestId: requestId,
+                        signatureVerified: signatureVerified
+                    )
                     Log.network.warn("\(http.statusCode) \(Self.loggedPath(path)), retrying…")
                     continue
                 }
@@ -992,7 +1054,8 @@ final class AppActorPaymentClient: AppActorPaymentClientProtocol, Sendable {
         statusCode: Int,
         data: Data,
         http: HTTPURLResponse,
-        requestId: String?
+        requestId: String?,
+        signatureVerified: Bool = false
     ) -> AppActorError {
         let errorInfo = parseErrorEnvelope(from: data)
 
@@ -1007,7 +1070,8 @@ final class AppActorPaymentClient: AppActorPaymentClientProtocol, Sendable {
                 details: errorInfo?.details,
                 requestId: requestId,
                 scope: errorInfo?.scope,
-                retryAfterSeconds: retryAfter
+                retryAfterSeconds: retryAfter,
+                isSignatureVerified: signatureVerified
             )
 
         case 400..<500:
@@ -1018,7 +1082,8 @@ final class AppActorPaymentClient: AppActorPaymentClientProtocol, Sendable {
                 details: errorInfo?.details,
                 requestId: requestId,
                 scope: errorInfo?.scope,
-                retryAfterSeconds: errorInfo?.retryAfterSeconds
+                retryAfterSeconds: errorInfo?.retryAfterSeconds,
+                isSignatureVerified: signatureVerified
             )
 
         default:
@@ -1027,7 +1092,8 @@ final class AppActorPaymentClient: AppActorPaymentClientProtocol, Sendable {
                 code: errorInfo?.code ?? "INTERNAL_ERROR",
                 message: errorInfo?.message,
                 details: errorInfo?.details,
-                requestId: requestId
+                requestId: requestId,
+                isSignatureVerified: signatureVerified
             )
         }
     }

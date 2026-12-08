@@ -63,10 +63,36 @@ public struct AppActorError: Error, Sendable, LocalizedError {
     public let details: String?
     public let requestId: String?
     public let underlying: Error?
-    /// Which rate-limit layer triggered the error (e.g. "ip", "app", "route"). Nil for non-rate-limit errors.
+    /// Rate-limit scope (`ip`, `app`, `route`). Nil for non-rate-limit errors.
     public let scope: String?
     /// Server-suggested retry delay in seconds. Nil when the server doesn't provide one.
     public let retryAfterSeconds: Double?
+    /// Whether the HTTP response carrying a server error passed cryptographic signature verification.
+    public let isSignatureVerified: Bool
+
+    init(
+        kind: Kind,
+        httpStatus: Int?,
+        code: String?,
+        message: String?,
+        details: String?,
+        requestId: String?,
+        underlying: Error?,
+        scope: String?,
+        retryAfterSeconds: Double?,
+        isSignatureVerified: Bool = false
+    ) {
+        self.kind = kind
+        self.httpStatus = httpStatus
+        self.code = code
+        self.message = message
+        self.details = details
+        self.requestId = requestId
+        self.underlying = underlying
+        self.scope = scope
+        self.retryAfterSeconds = retryAfterSeconds
+        self.isSignatureVerified = isSignatureVerified
+    }
 
     public var errorDescription: String? {
         switch kind {
@@ -132,24 +158,53 @@ public struct AppActorError: Error, Sendable, LocalizedError {
     // MARK: - Transient Classification
 
     /// Whether this error is transient and the operation may succeed on retry.
-    /// Transient: network errors, `receiptQueuedForRetry`, 429 (rate limit), 5xx (server errors).
-    /// Permanent: 4xx client errors (except 429), `receiptPostFailed`, `purchaseFailed`.
+    /// Transient: network errors, `receiptQueuedForRetry`, clock-skewed signature windows,
+    /// 408 Request Timeout, 429 rate limits, 5xx server errors, and unsigned 4xx responses.
+    /// Permanent: verified 4xx client errors (except 408 and 429), `receiptPostFailed`, `purchaseFailed`.
     var isTransient: Bool {
         switch kind {
-        case .network, .receiptQueuedForRetry:
+        case .network, .receiptQueuedForRetry, .signatureTimestampOutOfRange:
             return true
         case .server:
             guard let status = httpStatus else { return false }
-            return status == 429 || status >= 500
+            if status == 429 || status == 408 || status >= 500 {
+                return true
+            }
+            if (400..<500).contains(status) && !isSignatureVerified {
+                return true
+            }
+            return false
         default:
             return false
         }
     }
 
-    /// Whether the request never reached the server or it failed (network, 5xx): the cases the
-    /// managers answer from their disk cache. Unlike ``isTransient``, excludes 429.
+    /// Whether this error represents a response signature / timestamp / nonce failure.
+    var isSignatureError: Bool {
+        switch kind {
+        case .signatureVerificationFailed,
+             .signatureTimestampOutOfRange,
+             .signatureMissing,
+             .nonceMismatch,
+             .intermediateCertInvalid,
+             .intermediateKeyExpired:
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// Whether the request never reached the server or failed transitently at transport/proxy layer:
+    /// the cases managers answer from their disk cache. Unlike ``isTransient``, excludes 429.
     var isNetworkOrServerError: Bool {
-        kind == .network || (kind == .server && (httpStatus ?? 0) >= 500)
+        if kind == .network || kind == .signatureTimestampOutOfRange {
+            return true
+        }
+        guard kind == .server, let status = httpStatus else { return false }
+        if status == 408 || status >= 500 {
+            return true
+        }
+        return (400..<500).contains(status) && status != 429 && !isSignatureVerified
     }
 
     /// Whether the server rejected the request payload itself (400, 409, 413, 422), so the
@@ -167,19 +222,15 @@ public struct AppActorError: Error, Sendable, LocalizedError {
             && message?.range(of: "Concurrent identity merge in progress", options: .caseInsensitive) != nil
     }
 
-    /// Whether this is a permanent client error (4xx excluding 429).
-    /// These errors will never succeed on retry and should be treated as final.
-    ///
-    /// 4xx = client error per HTTP spec: the request itself is invalid.
-    /// Retrying an invalid request will always fail — dead-letter immediately.
-    /// 401/403 auth failures are permanent: if the API key is wrong, retrying
-    /// won't fix it. A server that temporarily can't decrypt a key should return
-    /// 500, not 401 — that's a server-side bug to fix server-side.
-    /// 429 is excluded because it is a rate-limit signal (retry after backoff).
+    /// Whether this is a verified permanent client error (4xx excluding 408 and 429).
+    /// Only cryptographically verified server 4xx responses are treated as permanent rejections;
+    /// unsigned 4xx responses (proxies, WAFs, captive portals) and 408 timeouts remain retryable.
     var isPermanentClientError: Bool {
         kind == .server
+            && isSignatureVerified
             && httpStatus != nil
             && (400..<500).contains(httpStatus!)
+            && httpStatus != 408
             && httpStatus != 429
     }
 
@@ -248,13 +299,15 @@ public struct AppActorError: Error, Sendable, LocalizedError {
         details: String?,
         requestId: String?,
         scope: String? = nil,
-        retryAfterSeconds: Double? = nil
+        retryAfterSeconds: Double? = nil,
+        isSignatureVerified: Bool = true
     ) -> AppActorError {
         AppActorError(
             kind: .server, httpStatus: httpStatus, code: code,
             message: message, details: details,
             requestId: requestId, underlying: nil,
-            scope: scope, retryAfterSeconds: retryAfterSeconds
+            scope: scope, retryAfterSeconds: retryAfterSeconds,
+            isSignatureVerified: isSignatureVerified
         )
     }
 

@@ -430,6 +430,7 @@ extension AppActor {
         let etagMgr = paymentETagManager
         let rcManager = remoteConfigManager
         let expManager = experimentManager
+        await paymentProcessor?.clearPostedLedger(forAppUserId: currentId)
         await etagMgr?.clear(.customer(appUserId: currentId))
         for appUserId in Set([currentId, loginResult.appUserId]) {
             await rcManager?.clearCache(appUserId: appUserId)
@@ -529,6 +530,7 @@ extension AppActor {
         // A customer fetch still in flight for this user would write their cache back after the
         // delete below, fresh for another 24 h.
         await customerManager?.cancelInFlight()
+        await paymentProcessor?.clearPostedLedger(forAppUserId: currentId.isEmpty ? nil : currentId)
         if let etagMgr = paymentETagManager {
             await etagMgr.clear(.customer(appUserId: currentId))
         }
@@ -680,6 +682,7 @@ extension AppActor {
 
         AppActorAtomicJSONQueueStore.deletePersistedFile()
         AppActorASAFileEventStore.deletePersistedFile()
+        AppActorClock.reset()
 
         // ── Phase 4: State transition complete ──
         isBootstrapComplete = false

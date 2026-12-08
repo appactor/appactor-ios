@@ -127,6 +127,17 @@ final class InMemoryPaymentQueueStore: AppActorPaymentQueueStoreProtocol, @unche
         }
     }
 
+    func clearPostedLedger(forAppUserId appUserId: String?) {
+        withLock {
+            if let appUserId {
+                let userPrefix = "\(appUserId):"
+                postedKeys = postedKeys.filter { !$0.hasPrefix(userPrefix) && !$0.hasPrefix("apple:") }
+            } else {
+                postedKeys.removeAll()
+            }
+        }
+    }
+
     func purgeExpiredLedgerEntries(olderThan retention: TimeInterval) {
         // No-op in tests
     }
