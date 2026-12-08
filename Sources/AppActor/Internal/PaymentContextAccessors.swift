@@ -141,6 +141,11 @@ extension AppActor {
         set { paymentContext.storeKitSilentSyncFetcher = newValue }
     }
 
+    var subscriptionStatusSyncCoordinator: AppActorSubscriptionStatusSyncCoordinator? {
+        get { paymentContext.subscriptionStatusSyncCoordinator }
+        set { paymentContext.subscriptionStatusSyncCoordinator = newValue }
+    }
+
     var customerAttributesManager: AppActorCustomerAttributesManager {
         paymentContext.customerAttributesManager
     }

@@ -47,6 +47,7 @@ extension AppActor {
             silentSyncFetcher: storeKitFetcher
         )
         self.storeKitSilentSyncFetcher = storeKitFetcher
+        self.subscriptionStatusSyncCoordinator = AppActorSubscriptionStatusSyncCoordinator(storage: storage)
 
         self.asaManager = nil
 

@@ -233,6 +233,10 @@ actor AppActorPaymentProcessor {
         store.isPosted(key: item.ledgerKey)
     }
 
+    func isPostedInLedger(key: String) -> Bool {
+        store.isPosted(key: key)
+    }
+
     /// Moves receipts an older SDK queued under an app user ID the server rejects, and never
     /// got to post, to `appUserId`. Posted under that ID they would be refused and finished,
     /// the purchase never recorded, so the drain leaves them until this runs: at launch, and

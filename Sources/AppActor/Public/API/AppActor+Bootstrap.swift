@@ -370,6 +370,10 @@ extension AppActor {
         }
         logStep("drainReceiptQueueAndRefreshCustomer")
 
+        guard !Task.isCancelled, isSessionCurrent(session) else { return }
+        await syncSubscriptionStatusesOnLifecycle(force: true)
+        logStep("subscriptionStatusSync")
+
         let totalMs = Int((CFAbsoluteTimeGetCurrent() - start) * 1000)
         Log.sdk.info("  ⏱ bootstrap: \(totalMs) ms")
     }

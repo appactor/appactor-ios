@@ -30,6 +30,11 @@ extension Transaction: AppActorRevocableTransaction {}
 protocol AppActorStoreKitSilentSyncFetcherProtocol: Sendable {
 	func firstVerifiedTransaction() async -> AppActorSilentSyncTransaction?
 	func appTransaction() async -> AppActorSilentSyncAppTransaction?
+	func revokedTransactions() async -> [AppActorSilentSyncTransaction]
+}
+
+extension AppActorStoreKitSilentSyncFetcherProtocol {
+	func revokedTransactions() async -> [AppActorSilentSyncTransaction] { [] }
 }
 
 /// Default StoreKit-backed implementation used by `syncPurchases()`.
@@ -58,8 +63,23 @@ struct AppActorStoreKitSilentSyncFetcher: AppActorStoreKitSilentSyncFetcherProto
 	func firstVerifiedTransaction() async -> AppActorSilentSyncTransaction? {
 		guard let result = await Self.firstSyncCandidate(in: Transaction.all),
 			  case .verified(let transaction) = result else { return nil }
+		return Self.makeSilentSyncTransaction(from: transaction, jws: result.jwsRepresentation)
+	}
 
-		let jws = result.jwsRepresentation
+	/// Collects verified transactions in `Transaction.all` that carry a `revocationDate`
+	/// so sync/restore paths can surface refunds/revocations to the backend.
+	func revokedTransactions() async -> [AppActorSilentSyncTransaction] {
+		let results = await Self.revokedCandidates(in: Transaction.all)
+		return results.compactMap { result in
+			guard case .verified(let transaction) = result else { return nil }
+			return Self.makeSilentSyncTransaction(from: transaction, jws: result.jwsRepresentation)
+		}
+	}
+
+	private static func makeSilentSyncTransaction(
+		from transaction: Transaction,
+		jws: String
+	) -> AppActorSilentSyncTransaction {
 		let jwsPayload = AppActorASATransactionSupport.decodeJWSPayload(jws)
 		let environment = AppActorASATransactionSupport.resolveEnvironment(
 			for: transaction,
@@ -94,6 +114,19 @@ struct AppActorStoreKitSilentSyncFetcher: AppActorStoreKitSilentSyncFetcherProto
 			return entry
 		}
 		return nil
+	}
+
+	/// Collects all verified entries that carry a `revocationDate` so bulk sync and restore
+	/// can ensure the backend records refunds/revocations when webhooks aren't configured.
+	static func revokedCandidates<Entries: AsyncSequence, Candidate: AppActorRevocableTransaction>(
+		in entries: Entries
+	) async rethrows -> [Entries.Element] where Entries.Element == VerificationResult<Candidate> {
+		var revoked: [Entries.Element] = []
+		for try await entry in entries {
+			guard case .verified(let candidate) = entry, candidate.revocationDate != nil else { continue }
+			revoked.append(entry)
+		}
+		return revoked
 	}
 
 	func appTransaction() async -> AppActorSilentSyncAppTransaction? {

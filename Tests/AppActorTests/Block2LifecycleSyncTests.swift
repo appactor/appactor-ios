@@ -1,0 +1,304 @@
+import XCTest
+import StoreKit
+#if canImport(AppKit) && !targetEnvironment(macCatalyst)
+import AppKit
+#endif
+@testable import AppActor
+
+private struct MockSubscriptionStatusProvider: AppActorStoreKitSubscriptionStatusProviding {
+    let handler: @Sendable (Set<String>) async -> [AppActorSubscriptionStatusSnapshot]
+
+    func collectStatusSnapshots(subscriptionGroupIds: Set<String>) async -> [AppActorSubscriptionStatusSnapshot] {
+        await handler(subscriptionGroupIds)
+    }
+}
+
+private struct MockRevocableTx: AppActorRevocableTransaction {
+    let id: Int
+    let revocationDate: Date?
+}
+
+@MainActor
+final class Block2LifecycleSyncTests: XCTestCase {
+
+    private var appactor: AppActor!
+    private var mockClient: MockPaymentClient!
+    private var storage: InMemoryPaymentStorage!
+
+    override func setUp() {
+        super.setUp()
+        appactor = AppActor.shared
+        mockClient = MockPaymentClient()
+        storage = InMemoryPaymentStorage()
+    }
+
+    override func tearDown() async throws {
+        await appactor.reset()
+        try await super.tearDown()
+    }
+
+    // MARK: - 1. Subscription Status Signals
+
+    func testSubscriptionStatusSignalsDetectCancellationGraceRetryAndDowngrade() {
+        let cancelled = AppActorSubscriptionStatusSnapshot(
+            groupId: "grp_1",
+            transactionId: "tx_1",
+            originalTransactionId: "orig_1",
+            productId: "com.app.annual",
+            jwsRepresentation: "jws_1",
+            state: .subscribed,
+            willAutoRenew: false,
+            autoRenewPreference: "com.app.annual",
+            isRevoked: false
+        )
+        XCTAssertTrue(cancelled.isCancelled)
+        XCTAssertFalse(cancelled.hasScheduledPlanChange)
+        XCTAssertTrue(cancelled.hasLifecycleAlert)
+
+        let grace = AppActorSubscriptionStatusSnapshot(
+            groupId: "grp_1",
+            transactionId: "tx_2",
+            originalTransactionId: "orig_2",
+            productId: "com.app.monthly",
+            jwsRepresentation: "jws_2",
+            state: .inGracePeriod,
+            willAutoRenew: true,
+            autoRenewPreference: "com.app.monthly",
+            isRevoked: false
+        )
+        XCTAssertTrue(grace.isInGracePeriod)
+        XCTAssertTrue(grace.hasLifecycleAlert)
+
+        let retry = AppActorSubscriptionStatusSnapshot(
+            groupId: "grp_1",
+            transactionId: "tx_3",
+            originalTransactionId: "orig_3",
+            productId: "com.app.monthly",
+            jwsRepresentation: "jws_3",
+            state: .inBillingRetryPeriod,
+            willAutoRenew: true,
+            autoRenewPreference: nil,
+            isRevoked: false
+        )
+        XCTAssertTrue(retry.isInBillingRetry)
+        XCTAssertTrue(retry.hasLifecycleAlert)
+
+        let downgrade = AppActorSubscriptionStatusSnapshot(
+            groupId: "grp_1",
+            transactionId: "tx_4",
+            originalTransactionId: "orig_4",
+            productId: "com.app.pro.annual",
+            jwsRepresentation: "jws_4",
+            state: .subscribed,
+            willAutoRenew: true,
+            autoRenewPreference: "com.app.basic.monthly",
+            isRevoked: false
+        )
+        XCTAssertFalse(downgrade.isCancelled)
+        XCTAssertTrue(downgrade.hasScheduledPlanChange)
+        XCTAssertTrue(downgrade.hasLifecycleAlert)
+
+        let changed = AppActorSubscriptionStatusSyncCoordinator.changedSnapshots(
+            [cancelled, grace],
+            previousFingerprints: [cancelled.originalTransactionId: cancelled.fingerprint]
+        )
+        XCTAssertEqual(changed, [grace], "Only unchanged fingerprints should be filtered out")
+    }
+
+    // MARK: - 2. Subscription Status Coordinator + Cooldown + Revocations
+
+    func testSubscriptionStatusCoordinatorSyncsChangedStatesAndThrottlesCooldown() async throws {
+        let initialSnapshot = AppActorSubscriptionStatusSnapshot(
+            groupId: "grp_1",
+            transactionId: "tx_100",
+            originalTransactionId: "orig_100",
+            productId: "com.app.pro",
+            jwsRepresentation: "jws_100",
+            state: .subscribed,
+            willAutoRenew: true,
+            autoRenewPreference: "com.app.pro",
+            isRevoked: false
+        )
+        let cancelledSnapshot = AppActorSubscriptionStatusSnapshot(
+            groupId: "grp_1",
+            transactionId: "tx_100",
+            originalTransactionId: "orig_100",
+            productId: "com.app.pro",
+            jwsRepresentation: "jws_100",
+            state: .subscribed,
+            willAutoRenew: false,
+            autoRenewPreference: "com.app.pro",
+            isRevoked: false
+        )
+
+        final class Box: @unchecked Sendable {
+            var current: [AppActorSubscriptionStatusSnapshot] = []
+        }
+        let box = Box()
+        box.current = [initialSnapshot]
+
+        let revokedTx = AppActorSilentSyncTransaction(
+            transactionId: "tx_rev_9",
+            originalTransactionId: "orig_9",
+            productId: "com.app.coins",
+            bundleId: "com.test",
+            environment: "sandbox",
+            storefront: "USA",
+            jwsRepresentation: "jws_rev_9"
+        )
+        let fetcher = MockStoreKitSilentSyncFetcher(
+            firstVerifiedTransactionHandler: { nil },
+            appTransactionHandler: { nil },
+            revokedTransactionsHandler: { [revokedTx] }
+        )
+
+        let queueStore = InMemoryPaymentQueueStore()
+        let processor = AppActorPaymentProcessor(store: queueStore, client: mockClient)
+        let customerManager = AppActorCustomerManager(client: mockClient, etagManager: AppActorETagManager())
+        let coordinator = AppActorSubscriptionStatusSyncCoordinator(
+            storage: storage,
+            statusProvider: MockSubscriptionStatusProvider { _ in box.current },
+            minimumSyncInterval: 60
+        )
+
+        // First sync uploads active status + un-ledgered revocation
+        _ = await coordinator.syncIfNeeded(
+            appUserId: "user_sync",
+            knownGroupIds: ["grp_1"],
+            silentSyncFetcher: fetcher,
+            client: mockClient,
+            processor: processor,
+            customerManager: customerManager,
+            force: false
+        )
+        XCTAssertEqual(mockClient.postRestoreCalls.count, 1)
+        XCTAssertEqual(mockClient.postRestoreCalls[0].sourceIntent, "sync")
+        XCTAssertEqual(Set(mockClient.postRestoreCalls[0].transactions.map(\.transactionId)), ["tx_100", "tx_rev_9"])
+        XCTAssertTrue(queueStore.isPosted(key: "user_sync:apple:tx_rev_9:revoked"))
+
+        // Second call within 60s cooldown is throttled even when state flips
+        box.current = [cancelledSnapshot]
+        _ = await coordinator.syncIfNeeded(
+            appUserId: "user_sync",
+            knownGroupIds: ["grp_1"],
+            silentSyncFetcher: fetcher,
+            client: mockClient,
+            processor: processor,
+            customerManager: customerManager,
+            force: false
+        )
+        XCTAssertEqual(mockClient.postRestoreCalls.count, 1, "Cooldown should throttle rapid foreground calls")
+
+        // Force / post-cooldown sync detects cancelled transition & skips already-ledgered revocation
+        _ = await coordinator.syncIfNeeded(
+            appUserId: "user_sync",
+            knownGroupIds: ["grp_1"],
+            silentSyncFetcher: fetcher,
+            client: mockClient,
+            processor: processor,
+            customerManager: customerManager,
+            force: true
+        )
+        XCTAssertEqual(mockClient.postRestoreCalls.count, 2)
+        XCTAssertEqual(mockClient.postRestoreCalls[1].transactions.map(\.transactionId), ["tx_100"])
+    }
+
+    // MARK: - 3. Platform Lifecycle Observers & Throttled Sweep
+
+    func testLifecycleObserversRegisterOnMacOSAndCleanUpOnReset() async {
+        let config = AppActorPaymentConfiguration(
+            apiKey: "pk_test_lifecycle",
+            baseURL: URL(string: "https://api.test.appactor.com")!
+        )
+        XCTAssertTrue(appactor.configureInternal(config, testClient: mockClient))
+        #if canImport(AppKit) && !targetEnvironment(macCatalyst)
+        XCTAssertEqual(appactor.lifecycleObservers.count, 2, "macOS should register didResignActive + didBecomeActive observers")
+        #endif
+
+        await appactor.reset()
+        XCTAssertTrue(appactor.lifecycleObservers.isEmpty, "reset() must remove all lifecycle observers")
+    }
+
+    func testTransactionWatcherSweepUnfinishedThrottlesRapidForegroundCalls() async {
+        let queueStore = InMemoryPaymentQueueStore()
+        let processor = AppActorPaymentProcessor(store: queueStore, client: mockClient)
+        let watcher = AppActorTransactionWatcher(
+            processor: processor,
+            storage: storage,
+            silentSyncFetcher: MockStoreKitSilentSyncFetcher()
+        )
+
+        let now = Date()
+        let first = await watcher.sweepUnfinishedIfNeeded(minimumInterval: 60, now: now)
+        let second = await watcher.sweepUnfinishedIfNeeded(minimumInterval: 60, now: now.addingTimeInterval(5))
+        let third = await watcher.sweepUnfinishedIfNeeded(minimumInterval: 60, now: now.addingTimeInterval(65))
+
+        XCTAssertTrue(first)
+        XCTAssertFalse(second, "Rapid second foreground return must be throttled")
+        XCTAssertTrue(third, "Sweep must run again once cooldown elapses")
+    }
+
+    // MARK: - 4. StoreKitSilentSyncFetcher Revoked Visibility
+
+    func testRevokedCandidatesCollectsAllVerifiedRevocations() async {
+        let refunded1 = MockRevocableTx(id: 10, revocationDate: Date())
+        let active = MockRevocableTx(id: 11, revocationDate: nil)
+        let refunded2 = MockRevocableTx(id: 12, revocationDate: Date())
+
+        let stream = AsyncStream<VerificationResult<MockRevocableTx>> { continuation in
+            continuation.yield(.verified(refunded1))
+            continuation.yield(.unverified(MockRevocableTx(id: 99, revocationDate: Date()), .invalidSignature))
+            continuation.yield(.verified(active))
+            continuation.yield(.verified(refunded2))
+            continuation.finish()
+        }
+
+        let collected = await AppActorStoreKitSilentSyncFetcher.revokedCandidates(in: stream)
+        let ids = collected.compactMap { result -> Int? in
+            guard case .verified(let tx) = result else { return nil }
+            return tx.id
+        }
+        XCTAssertEqual(ids, [10, 12])
+    }
+
+    func testSyncPurchasesIncludesUnledgeredRevokedTransactions() async throws {
+        let revokedTx = AppActorSilentSyncTransaction(
+            transactionId: "tx_refunded",
+            originalTransactionId: "orig_refunded",
+            productId: "com.app.pro",
+            bundleId: "com.test",
+            environment: "sandbox",
+            storefront: "USA",
+            jwsRepresentation: "jws_refunded"
+        )
+        let fetcher = MockStoreKitSilentSyncFetcher(
+            firstVerifiedTransactionHandler: { nil },
+            appTransactionHandler: { nil },
+            revokedTransactionsHandler: { [revokedTx] }
+        )
+
+        let queueStore = InMemoryPaymentQueueStore()
+        appactor.configureForTesting(
+            config: AppActorPaymentConfiguration(
+                apiKey: "pk_test_rev_sync",
+                baseURL: URL(string: "https://api.test.appactor.com")!
+            ),
+            client: mockClient,
+            storage: storage,
+            paymentQueueStore: queueStore,
+            silentSyncFetcher: fetcher
+        )
+
+        _ = try await appactor.syncPurchases()
+        XCTAssertEqual(mockClient.postRestoreCalls.count, 1)
+        XCTAssertEqual(mockClient.postRestoreCalls[0].sourceIntent, "sync")
+        XCTAssertEqual(mockClient.postRestoreCalls[0].transactions.map(\.transactionId), ["tx_refunded"])
+
+        let userId = try XCTUnwrap(appactor.appUserId)
+        XCTAssertTrue(queueStore.isPosted(key: "\(userId):apple:tx_refunded:revoked"))
+
+        // Subsequent syncPurchases with same revoked transaction does not keep reposting it
+        _ = try await appactor.syncPurchases()
+        XCTAssertEqual(mockClient.postRestoreCalls.count, 1)
+    }
+}

@@ -2,6 +2,9 @@ import Foundation
 #if canImport(UIKit)
 import UIKit
 #endif
+#if canImport(AppKit) && !targetEnvironment(macCatalyst)
+import AppKit
+#endif
 
 // MARK: - Payment Identity Extension
 
@@ -161,6 +164,7 @@ extension AppActor {
             silentSyncFetcher: silentSyncFetcher
         )
         self.storeKitSilentSyncFetcher = silentSyncFetcher
+        self.subscriptionStatusSyncCoordinator = AppActorSubscriptionStatusSyncCoordinator(storage: storage)
 
         // Establish the canonical local identity synchronously so configure()
         // returns with appUserId/isAnonymous immediately usable.
@@ -193,14 +197,15 @@ extension AppActor {
         return true
     }
 
-    /// Registers NotificationCenter observers for background/foreground transitions.
-    /// Removes any previous observers to avoid duplicates on re-configure.
+    /// Registers NotificationCenter observers for background/foreground transitions across
+    /// both iOS/tvOS (UIKit) and macOS (AppKit). Removes any previous observers first.
     func registerLifecycleObservers() {
-        // Remove previous observers
         for observer in lifecycleObservers {
             NotificationCenter.default.removeObserver(observer)
         }
         lifecycleObservers = []
+
+        var registered: [NSObjectProtocol] = []
 
         #if canImport(UIKit) && !os(watchOS)
         let bgObserver = NotificationCenter.default.addObserver(
@@ -208,37 +213,66 @@ extension AppActor {
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            guard let self, let manager = self.offeringsManager else { return }
-            Task { await manager.setBackground(true) }
-            self.stalenessTimerTask?.cancel()
-            self.stalenessTimerTask = nil
-            Log.sdk.debug("App entered background — offerings TTL set to 24h, staleness timer stopped")
+            MainActor.assumeIsolated {
+                self?.handleDidEnterBackground()
+            }
         }
-
         let fgObserver = NotificationCenter.default.addObserver(
-            forName: UIApplication.willEnterForegroundNotification,
+            forName: UIApplication.didBecomeActiveNotification,
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            guard let self, self.paymentLifecycle == .configured,
-                  self.isBootstrapComplete else { return }
-            if let manager = self.offeringsManager {
-                Task { await manager.setBackground(false) }
+            MainActor.assumeIsolated {
+                self?.handleDidBecomeActive()
             }
-            // Cancel any previous foreground task before starting a new one.
-            // Track this task so reset() can cancel+await it for
-            // deterministic shutdown (prevents stale writes during reset).
-            self.foregroundTask?.cancel()
-            self.foregroundTask = Task { [weak self] in
-                guard let self else { return }
-                await self.runForegroundMaintenance()
-            }
-            Log.sdk.debug("App entering foreground — offerings TTL set to 5m, draining receipts")
-            self.startStalenessTimer()
         }
-
-        lifecycleObservers = [bgObserver, fgObserver]
+        registered.append(contentsOf: [bgObserver, fgObserver])
+        #elseif canImport(AppKit) && !targetEnvironment(macCatalyst)
+        let bgObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didResignActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.handleDidEnterBackground()
+            }
+        }
+        let fgObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.handleDidBecomeActive()
+            }
+        }
+        registered.append(contentsOf: [bgObserver, fgObserver])
         #endif
+
+        lifecycleObservers = registered
+    }
+
+    private func handleDidEnterBackground() {
+        if let manager = offeringsManager {
+            Task { await manager.setBackground(true) }
+        }
+        stalenessTimerTask?.cancel()
+        stalenessTimerTask = nil
+        Log.sdk.debug("App entered background — offerings TTL set to 24h, staleness timer stopped")
+    }
+
+    private func handleDidBecomeActive() {
+        guard paymentLifecycle == .configured, isBootstrapComplete else { return }
+        if let manager = offeringsManager {
+            Task { await manager.setBackground(false) }
+        }
+        foregroundTask?.cancel()
+        foregroundTask = Task { [weak self] in
+            guard let self else { return }
+            await self.runForegroundMaintenance()
+        }
+        Log.sdk.debug("App became active — offerings TTL set to 5m, running foreground sync")
+        startStalenessTimer()
     }
 
     /// Starts (or restarts) the periodic staleness timer for long foreground sessions.
@@ -263,8 +297,12 @@ extension AppActor {
     }
 
     /// Runs the foreground maintenance sequence shared by lifecycle notifications
-    /// and tests that need to validate foreground behavior without UIKit hooks.
-    func runForegroundMaintenance() async {
+    /// and tests that need to validate foreground behavior without UIKit/AppKit hooks.
+    func runForegroundMaintenance(force: Bool = false) async {
+        guard !paymentContext.isForegroundMaintenanceInFlight else { return }
+        paymentContext.isForegroundMaintenanceInFlight = true
+        defer { paymentContext.isForegroundMaintenanceInFlight = false }
+
         // Retry deferred ASA work using the current local app user ID.
         if let asaManager = self.asaManager {
             await asaManager.performAttributionIfNeeded()
@@ -273,13 +311,27 @@ extension AppActor {
         }
         guard !Task.isCancelled else { return }
 
-        // Always drain pending receipts on foreground
+        // Throttled unfinished sweep on foreground return so missed/external transactions are surfaced
+        if let watcher = self.transactionWatcher {
+            await watcher.sweepUnfinishedIfNeeded(
+                minimumInterval: force ? 0 : AppActorTransactionWatcher.foregroundSweepCooldown
+            )
+        }
+        guard !Task.isCancelled else { return }
+
+        // Drain pending receipts on foreground
         if let processor = self.paymentProcessor {
             if let appUserId = paymentStorage?.currentAppUserId {
                 await processor.reassignUnpostedItemsWithRejectedAppUserId(to: appUserId)
             }
             await processor.drainAll()
         }
+        guard !Task.isCancelled else { return }
+
+        // Inspect Product.SubscriptionInfo.status + signedRenewalInfo + revocations for webhook-less changes
+        await syncSubscriptionStatusesOnLifecycle(force: force)
+        guard !Task.isCancelled else { return }
+
         try? await flushPendingCustomerAttributeWritesForAllUsers()
         guard !Task.isCancelled else { return }
 
@@ -293,6 +345,31 @@ extension AppActor {
             } else {
                 Log.sdk.debug("Foreground: customer cache fresh — skipped refresh")
             }
+        }
+    }
+
+    func syncSubscriptionStatusesOnLifecycle(force: Bool = false) async {
+        guard paymentLifecycle == .configured,
+              let coordinator = subscriptionStatusSyncCoordinator,
+              let client = paymentClient,
+              let customerManager,
+              let silentSyncFetcher = storeKitSilentSyncFetcher,
+              let appUserId = paymentStorage?.currentAppUserId else {
+            return
+        }
+        let knownGroupIds = Set(
+            (paymentOfferings?.all.values.flatMap(\.packages).compactMap(\.subscriptionGroupId)) ?? []
+        )
+        if let updated = await coordinator.syncIfNeeded(
+            appUserId: appUserId,
+            knownGroupIds: knownGroupIds,
+            silentSyncFetcher: silentSyncFetcher,
+            client: client,
+            processor: paymentProcessor,
+            customerManager: customerManager,
+            force: force
+        ) {
+            await setCustomerInfoIfIdentityMatches(updated, expectedAppUserId: appUserId)
         }
     }
 
@@ -542,6 +619,7 @@ extension AppActor {
         }
         if !currentId.isEmpty {
             storage.setAutomaticProfileContextFingerprint(nil, appUserId: currentId)
+            AppActorSubscriptionStatusSyncCoordinator.clearFingerprints(storage: storage, appUserId: currentId)
         }
         self.paymentRemoteConfigs = nil
 
@@ -648,6 +726,7 @@ extension AppActor {
         if let storage = paymentStorage {
             if let outgoingId = storage.currentAppUserId {
                 storage.setAutomaticProfileContextFingerprint(nil, appUserId: outgoingId)
+                AppActorSubscriptionStatusSyncCoordinator.clearFingerprints(storage: storage, appUserId: outgoingId)
             }
             storage.remove(forKey: AppActorPaymentStorageKey.appUserId)
             storage.remove(forKey: AppActorPaymentStorageKey.lastRequestId)
@@ -678,6 +757,8 @@ extension AppActor {
         remoteConfigManager = nil
         experimentManager = nil
         asaManager = nil
+        subscriptionStatusSyncCoordinator = nil
+        paymentContext.isForegroundMaintenanceInFlight = false
         customerAttributesManager.resetToDefaultStorage(clearQueue: true)
 
         AppActorAtomicJSONQueueStore.deletePersistedFile()

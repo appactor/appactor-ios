@@ -29,7 +29,7 @@ public final class AppActor: ObservableObject {
     /// instance state.
     public nonisolated static let shared = AppActor()
 
-    static let restoreBulkTransactionLimit = 100
+    nonisolated static let restoreBulkTransactionLimit = 100
 
     // MARK: - Published Properties (SwiftUI-friendly)
 
@@ -185,13 +185,65 @@ public final class AppActor: ObservableObject {
         }
         let appUserId = storage.ensureAppUserId()
 
-        // Step 1: Collect all verified transactions without enqueuing
+        // Step 1: Collect verified entitlements + any un-ledgered revoked transactions
         async let silentAppTransaction = silentSyncFetcher.appTransaction()
         let collected = await watcher.collectCurrentEntitlements()
+        let unledgeredRevoked = await unledgeredRevokedTransactions(
+            appUserId: appUserId,
+            fetcher: silentSyncFetcher,
+            processor: processor
+        )
         let restoreAppTransaction = await silentAppTransaction
 
+        enum RestoreCandidate {
+            case live(transaction: Transaction, jws: String)
+            case revoked(AppActorSilentSyncTransaction)
+
+            var transactionId: String {
+                switch self {
+                case .live(let transaction, _): return String(transaction.id)
+                case .revoked(let tx): return tx.transactionId
+                }
+            }
+
+            var jwsRepresentation: String {
+                switch self {
+                case .live(_, let jws): return jws
+                case .revoked(let tx): return tx.jwsRepresentation
+                }
+            }
+
+            var isRevoked: Bool {
+                switch self {
+                case .live(let transaction, _): return transaction.revocationDate != nil
+                case .revoked: return true
+                }
+            }
+
+            var liveEntry: (transaction: Transaction, jws: String)? {
+                switch self {
+                case .live(let transaction, let jws): return (transaction, jws)
+                case .revoked: return nil
+                }
+            }
+        }
+
+        var seenTransactionIds = Set<String>()
+        var combinedCandidates: [RestoreCandidate] = []
+        for entry in collected {
+            let txId = String(entry.transaction.id)
+            if seenTransactionIds.insert(txId).inserted {
+                combinedCandidates.append(.live(transaction: entry.transaction, jws: entry.jws))
+            }
+        }
+        for revoked in unledgeredRevoked {
+            if seenTransactionIds.insert(revoked.transactionId).inserted {
+                combinedCandidates.append(.revoked(revoked))
+            }
+        }
+
         // Step 2: If no transactions, just refresh customer info
-        if collected.isEmpty {
+        if combinedCandidates.isEmpty {
             if let restoreAppTransaction {
                 let restoreContext = AppActorClientPurchaseContext.restoreFlow()
                 let result = try await client.postRestore(
@@ -225,14 +277,14 @@ public final class AppActor: ObservableObject {
         }
 
         // Step 3: Build bulk restore request within the backend API contract.
-        let (toSend, overflow) = Self.restoreBulkPartition(collected)
+        let (toSend, overflow) = Self.restoreBulkPartition(combinedCandidates)
         if !overflow.isEmpty {
-            Log.sdk.warn("Restore: \(collected.count) transactions found, sending first \(Self.restoreBulkTransactionLimit) via bulk, remaining \(overflow.count) via single-receipt pipeline")
+            Log.sdk.warn("Restore: \(combinedCandidates.count) transactions found, sending first \(Self.restoreBulkTransactionLimit) via bulk, remaining \(overflow.count) via single-receipt pipeline")
         }
-        let items = toSend.map { entry in
+        let items = toSend.map { candidate in
             AppActorRestoreTransactionItem(
-                transactionId: String(entry.transaction.id),
-                jwsRepresentation: entry.jws
+                transactionId: candidate.transactionId,
+                jwsRepresentation: candidate.jwsRepresentation
             )
         }
         let restoreContext = AppActorClientPurchaseContext.restoreFlow()
@@ -257,33 +309,30 @@ public final class AppActor: ObservableObject {
             // AppActorRestoreItemDTO). The rest are not finished, ledgered or dropped from the
             // queue, so an unfinished one is posted again by the receipt queue or the next
             // launch sweep.
-            let recorded = toSend.filter { result.recordedTransactionIds.contains(String($0.transaction.id)) }
+            let recorded = toSend.filter { result.recordedTransactionIds.contains($0.transactionId) }
             if recorded.count < toSend.count {
                 Log.sdk.warn("Restore: server did not record \(toSend.count - recorded.count) of \(toSend.count) transaction(s); leaving them unfinished")
             }
-            for entry in recorded {
-                await entry.transaction.finish()
+            for candidate in recorded {
+                if let live = candidate.liveEntry {
+                    await live.transaction.finish()
+                }
             }
 
             // Step 5b: Mark bulk-restored transactions in posted ledger + reconcile queued items.
-            // Done AFTER POST (not before) to preserve the fallback path: if bulk fails,
-            // scanCurrentEntitlements needs these keys to NOT be in the posted ledger.
-            //
-            // Trade-off: if the processor drain is concurrently POSTing the same transaction
-            // via the single-receipt pipeline, a duplicate POST may occur. This is safe because
-            // the server enforces idempotency via the transaction-based key — no duplicate grant
-            // or data loss is possible. The duplicate POST is wasted network I/O only.
             let keysToMark = recorded.map {
                 AppActorPaymentQueueItem.makeLedgerKey(
                     appUserId: appUserId,
-                    transactionId: String($0.transaction.id)
+                    transactionId: $0.transactionId,
+                    isRevoked: $0.isRevoked
                 )
             }
             await processor.markPostedAndReconcile(keys: keysToMark)
 
             // Step 6: Route overflow through single-receipt pipeline
-            if !overflow.isEmpty {
-                for entry in overflow {
+            let liveOverflow = overflow.compactMap(\.liveEntry)
+            if !liveOverflow.isEmpty {
+                for entry in liveOverflow {
                     await watcher.handleVerifiedTransaction(
                         entry.transaction,
                         jws: entry.jws,
@@ -308,7 +357,7 @@ public final class AppActor: ObservableObject {
             let finalInfo = try await resolveRestoreCustomerInfo(
                 from: result,
                 appUserId: appUserId,
-                hasOverflow: !overflow.isEmpty,
+                hasOverflow: !liveOverflow.isEmpty,
                 customerManager: customerManager
             )
             await setCustomerInfoIfIdentityMatches(finalInfo, expectedAppUserId: appUserId)
@@ -397,6 +446,68 @@ public final class AppActor: ObservableObject {
         let appUserId = storage.ensureAppUserId()
         async let firstVerifiedTransaction = silentSyncFetcher.firstVerifiedTransaction()
         async let silentAppTransaction = silentSyncFetcher.appTransaction()
+        let unledgeredRevoked = await unledgeredRevokedTransactions(
+            appUserId: appUserId,
+            fetcher: silentSyncFetcher,
+            processor: paymentProcessor
+        )
+
+        if !unledgeredRevoked.isEmpty {
+            var seenIds = Set<String>()
+            var syncItems: [AppActorRestoreTransactionItem] = []
+            if let first = await firstVerifiedTransaction, seenIds.insert(first.transactionId).inserted {
+                syncItems.append(
+                    AppActorRestoreTransactionItem(
+                        transactionId: first.transactionId,
+                        jwsRepresentation: first.jwsRepresentation
+                    )
+                )
+            }
+            for revoked in unledgeredRevoked where seenIds.insert(revoked.transactionId).inserted {
+                syncItems.append(
+                    AppActorRestoreTransactionItem(
+                        transactionId: revoked.transactionId,
+                        jwsRepresentation: revoked.jwsRepresentation
+                    )
+                )
+            }
+            let context = AppActorClientPurchaseContext.foregroundSync()
+            let request = AppActorRestoreRequest(
+                appUserId: appUserId,
+                sourceIntent: "sync",
+                transactions: Array(syncItems.prefix(Self.restoreBulkTransactionLimit)),
+                signedAppTransactionInfo: await silentAppTransaction?.jwsRepresentation,
+                clientPurchaseAttemptStartedAt: context.clientPurchaseAttemptStartedAtString,
+                clientObservedAt: context.clientObservedAtString,
+                clientDeliverySource: context.clientDeliverySource.rawValue,
+                clientPurchaseAttemptId: context.clientPurchaseAttemptId,
+                sdkOriginated: context.sdkOriginated,
+                sdkVersion: context.sdkVersion
+            )
+            let result = try await client.postRestore(request)
+            let recordedKeys = unledgeredRevoked
+                .filter { result.recordedTransactionIds.contains($0.transactionId) }
+                .map {
+                    AppActorPaymentQueueItem.makeLedgerKey(
+                        appUserId: appUserId,
+                        transactionId: $0.transactionId,
+                        isRevoked: true
+                    )
+                }
+            if !recordedKeys.isEmpty {
+                await paymentProcessor?.markPostedAndReconcile(keys: recordedKeys)
+            }
+            let verification = AppActorVerificationResult.from(signatureVerified: result.signatureVerified)
+            let info = result.customerInfo.withVerification(verification)
+            await customerManager.seedCache(
+                info: info,
+                eTag: result.customerETag,
+                appUserId: appUserId,
+                verified: result.signatureVerified
+            )
+            await setCustomerInfoIfIdentityMatches(info, expectedAppUserId: appUserId)
+            return info
+        }
 
         if let transaction = await firstVerifiedTransaction {
             let request = makeSilentSyncRequest(
@@ -562,6 +673,27 @@ public final class AppActor: ObservableObject {
         }
     }
 
+    private func unledgeredRevokedTransactions(
+        appUserId: String,
+        fetcher: any AppActorStoreKitSilentSyncFetcherProtocol,
+        processor: AppActorPaymentProcessor?
+    ) async -> [AppActorSilentSyncTransaction] {
+        let candidates = await fetcher.revokedTransactions()
+        guard !candidates.isEmpty else { return [] }
+        guard let processor else { return candidates }
+        var filtered: [AppActorSilentSyncTransaction] = []
+        for candidate in candidates {
+            let ledgerKey = AppActorPaymentQueueItem.makeLedgerKey(
+                appUserId: appUserId,
+                transactionId: candidate.transactionId,
+                isRevoked: true
+            )
+            if !(await processor.isPostedInLedger(key: ledgerKey)) {
+                filtered.append(candidate)
+            }
+        }
+        return filtered
+    }
 }
 
 
@@ -637,6 +769,8 @@ final class AppActorPaymentContext {
     var customerAttributesManager = AppActorCustomerAttributesManager()
     var asaManager: AppActorASAManager?
     var storeKitSilentSyncFetcher: (any AppActorStoreKitSilentSyncFetcherProtocol)?
+    var subscriptionStatusSyncCoordinator: AppActorSubscriptionStatusSyncCoordinator?
+    var isForegroundMaintenanceInFlight: Bool = false
     var appStoreSync: @Sendable () async throws -> Void = AppActorPaymentContext.defaultAppStoreSync
 
     func consumeDeferredPurchaseResolution(
