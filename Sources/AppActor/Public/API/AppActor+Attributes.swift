@@ -11,17 +11,9 @@ import UIKit
 // MARK: - Customer Attributes Public API
 
 extension AppActor {
-    public static func setAttributes(_ attributes: [String: AppActorAttributeValue]) async throws {
-        try await shared.setAttributes(attributes)
-    }
-
     public func setAttributes(_ attributes: [String: AppActorAttributeValue]) async throws {
         try validateAttributes(attributes, allowReserved: false)
         try await enqueueAttributes(attributes)
-    }
-
-    public static func setAttribute(_ key: String, value: AppActorAttributeValue) async throws {
-        try await shared.setAttribute(key, value: value)
     }
 
     public func setAttribute(_ key: String, value: AppActorAttributeValue) async throws {
@@ -30,17 +22,9 @@ extension AppActor {
         try await enqueueAttributes([key: value])
     }
 
-    public static func unsetAttribute(_ key: String) async throws {
-        try await shared.unsetAttribute(key)
-    }
-
     public func unsetAttribute(_ key: String) async throws {
         try AppActorAttributeKey.validateCustom(key)
         try await enqueueAttributes([:], unsetKeys: [key])
-    }
-
-    public static func setEmail(_ email: String?) async throws {
-        try await shared.setEmail(email)
     }
 
     public func setEmail(_ email: String?) async throws {
@@ -50,16 +34,8 @@ extension AppActor {
         try await setReservedAttribute(AppActorAttributeKey.email, value: email.map { .string($0) })
     }
 
-    public static func setDisplayName(_ displayName: String?) async throws {
-        try await shared.setDisplayName(displayName)
-    }
-
     public func setDisplayName(_ displayName: String?) async throws {
         try await setReservedAttribute(AppActorAttributeKey.displayName, value: displayName.map { .string($0) })
-    }
-
-    public static func setPhoneNumber(_ phoneNumber: String?) async throws {
-        try await shared.setPhoneNumber(phoneNumber)
     }
 
     public func setPhoneNumber(_ phoneNumber: String?) async throws {
@@ -69,30 +45,12 @@ extension AppActor {
         try await setReservedAttribute(AppActorAttributeKey.phoneNumber, value: phoneNumber.map { .string($0) })
     }
 
-    public static func setPushToken(_ pushToken: String?) async throws {
-        try await shared.setPushToken(pushToken)
-    }
-
     public func setPushToken(_ pushToken: String?) async throws {
         try await setReservedAttribute(AppActorAttributeKey.apnsToken, value: pushToken.map { .string($0) })
     }
 
-    public static func setPushToken(_ pushToken: Data) async throws {
-        try await shared.setPushToken(pushToken)
-    }
-
     public func setPushToken(_ pushToken: Data) async throws {
         try await setPushToken(pushToken.lowercaseHexString)
-    }
-
-    /// Collects system profile context plus optional device/customer identifiers
-    /// that are not sent by default.
-    ///
-    /// AppActor does not collect IDFV automatically. Calling this method may send
-    /// `$idfv` on supported iOS devices. The host app remains responsible for
-    /// its App Store privacy disclosure when it opts in to identifier collection.
-    public static func collectDeviceIdentifiers() async throws {
-        try await shared.collectDeviceIdentifiers()
     }
 
     /// Collects system profile context plus optional device/customer identifiers
@@ -219,10 +177,6 @@ extension AppActor {
         return Data(SHA256.hash(data: data)).lowercaseHexString
     }
 
-    public static func setIntegrationIdentifier(_ key: String, value: String?) async throws {
-        try await shared.setIntegrationIdentifier(key, value: value)
-    }
-
     public func setIntegrationIdentifier(_ key: String, value: String?) async throws {
         try AppActorAttributeKey.validateIntegrationIdentifier(key)
         guard let value else {
@@ -250,10 +204,6 @@ extension AppActor {
         try await flushIfConfigured(appUserId: appUserId)
     }
 
-    public static func unsetIntegrationIdentifier(_ key: String) async throws {
-        try await shared.unsetIntegrationIdentifier(key)
-    }
-
     public func unsetIntegrationIdentifier(_ key: String) async throws {
         try AppActorAttributeKey.validateIntegrationIdentifier(key)
         let appUserId = try attributesAppUserId()
@@ -264,105 +214,19 @@ extension AppActor {
         try await flushIfConfigured(appUserId: appUserId)
     }
 
-    public static func setIntegrationIdentifier(_ type: AppActorIntegrationIdentifier, value: String?) async throws {
-        try await shared.setIntegrationIdentifier(type, value: value)
-    }
-
     public func setIntegrationIdentifier(_ type: AppActorIntegrationIdentifier, value: String?) async throws {
         try await setIntegrationIdentifier(type.rawValue, value: value)
-    }
-
-    public static func unsetIntegrationIdentifier(_ type: AppActorIntegrationIdentifier) async throws {
-        try await shared.unsetIntegrationIdentifier(type)
     }
 
     public func unsetIntegrationIdentifier(_ type: AppActorIntegrationIdentifier) async throws {
         try await unsetIntegrationIdentifier(type.rawValue)
     }
 
-    public static func setAppsflyerID(_ appsflyerID: String?) async throws {
-        try await shared.setAppsflyerID(appsflyerID)
-    }
-
-    public func setAppsflyerID(_ appsflyerID: String?) async throws {
-        try await setIntegrationIdentifier(.appsflyerId, value: appsflyerID)
-    }
-
-    public static func setAppsFlyerID(_ appsFlyerID: String?) async throws {
-        try await shared.setAppsFlyerID(appsFlyerID)
-    }
-
-    public func setAppsFlyerID(_ appsFlyerID: String?) async throws {
-        try await setAppsflyerID(appsFlyerID)
-    }
-
-    public static func setAdjustID(_ adjustID: String?) async throws {
-        try await shared.setAdjustID(adjustID)
-    }
-
-    public func setAdjustID(_ adjustID: String?) async throws {
-        try await setIntegrationIdentifier(.adjustId, value: adjustID)
-    }
-
-    public static func setBranchID(_ branchID: String?) async throws {
-        try await shared.setBranchID(branchID)
-    }
-
-    public func setBranchID(_ branchID: String?) async throws {
-        try await setIntegrationIdentifier(.branchId, value: branchID)
-    }
-
-    public static func setFirebaseAppInstanceID(_ firebaseAppInstanceID: String?) async throws {
-        try await shared.setFirebaseAppInstanceID(firebaseAppInstanceID)
-    }
-
-    public func setFirebaseAppInstanceID(_ firebaseAppInstanceID: String?) async throws {
-        try await setIntegrationIdentifier(.firebaseAppInstanceId, value: firebaseAppInstanceID)
-    }
-
-    public static func setOneSignalID(_ oneSignalID: String?) async throws {
-        try await shared.setOneSignalID(oneSignalID)
-    }
-
-    public func setOneSignalID(_ oneSignalID: String?) async throws {
-        try await setIntegrationIdentifier(.oneSignalId, value: oneSignalID)
-    }
-
-    public static func updateAttribution(_ attribution: AppActorAttribution) async throws {
-        try await shared.updateAttribution(attribution)
-    }
-
     public func updateAttribution(_ attribution: AppActorAttribution) async throws {
-        try validateAttribution(attribution, requireProvider: true)
+        try validateAttribution(attribution)
         let appUserId = try attributesAppUserId()
         try customerAttributesManager.enqueueAttribution(appUserId: appUserId, attribution: attribution)
         try await flushIfConfigured(appUserId: appUserId)
-    }
-
-    public static func updateAttribution(
-        network: String? = nil,
-        source: String? = nil,
-        medium: String? = nil,
-        campaign: String? = nil,
-        adGroup: String? = nil,
-        ad: String? = nil,
-        keyword: String? = nil,
-        creative: String? = nil,
-        clickId: String? = nil,
-        metadata: [String: AppActorAttributeValue] = [:]
-    ) async throws {
-        try await shared.updateAttribution(
-            network: network,
-            source: source,
-            medium: medium,
-            campaign: campaign,
-            adGroup: adGroup,
-            ad: ad,
-            keyword: keyword,
-            creative: creative,
-            clickId: clickId,
-            metadata: metadata
-        )
     }
 
     public func updateAttribution(
@@ -389,78 +253,6 @@ extension AppActor {
             clickId: clickId,
             metadata: metadata
         ))
-    }
-
-    public static func setMediaSource(_ mediaSource: String?) async throws {
-        try await shared.setMediaSource(mediaSource)
-    }
-
-    public func setMediaSource(_ mediaSource: String?) async throws {
-        try await updateCustomAttribution(
-            providerName: mediaSource,
-            network: mediaSource,
-            source: mediaSource,
-            clearing: mediaSource == nil ? [.mediaSource] : []
-        )
-    }
-
-    public static func setCampaign(_ campaign: String?) async throws {
-        try await shared.setCampaign(campaign)
-    }
-
-    public func setCampaign(_ campaign: String?) async throws {
-        try await updateCustomAttribution(
-            campaignName: campaign,
-            campaign: campaign,
-            clearing: campaign == nil ? [.campaign] : []
-        )
-    }
-
-    public static func setAdGroup(_ adGroup: String?) async throws {
-        try await shared.setAdGroup(adGroup)
-    }
-
-    public func setAdGroup(_ adGroup: String?) async throws {
-        try await updateCustomAttribution(
-            adGroupName: adGroup,
-            adGroup: adGroup,
-            clearing: adGroup == nil ? [.adGroup] : []
-        )
-    }
-
-    public static func setAd(_ ad: String?) async throws {
-        try await shared.setAd(ad)
-    }
-
-    public func setAd(_ ad: String?) async throws {
-        try await updateCustomAttribution(
-            adName: ad,
-            ad: ad,
-            clearing: ad == nil ? [.ad] : []
-        )
-    }
-
-    public static func setKeyword(_ keyword: String?) async throws {
-        try await shared.setKeyword(keyword)
-    }
-
-    public func setKeyword(_ keyword: String?) async throws {
-        try await updateCustomAttribution(
-            keyword: keyword,
-            clearing: keyword == nil ? [.keyword] : []
-        )
-    }
-
-    public static func setCreative(_ creative: String?) async throws {
-        try await shared.setCreative(creative)
-    }
-
-    public func setCreative(_ creative: String?) async throws {
-        try await updateCustomAttribution(
-            creativeName: creative,
-            creative: creative,
-            clearing: creative == nil ? [.creative] : []
-        )
     }
 
     func flushPendingCustomerAttributeWritesForCurrentUser() async throws {
@@ -532,14 +324,14 @@ extension AppActor {
         }
     }
 
-    private func validateAttribution(_ attribution: AppActorAttribution, requireProvider: Bool = false) throws {
+    private func validateAttribution(_ attribution: AppActorAttribution) throws {
         for (key, value) in attribution.metadata {
             try AppActorAttributeKey.validateCustom(key)
             try AppActorAttributeKey.validateValue(value, key: key)
         }
         if let provider = attribution.provider {
             try AppActorAttributeKey.validateAttributionString(provider, field: "provider", maxBytes: 64)
-        } else if requireProvider {
+        } else {
             throw AppActorError.validationError("Attribution provider is required.")
         }
         let values: [(String, String?)] = [
@@ -568,47 +360,6 @@ extension AppActor {
         for (field, value) in values {
             try AppActorAttributeKey.validateAttributionString(value, field: field)
         }
-    }
-
-    private func updateCustomAttribution(
-        providerName: String? = nil,
-        campaignName: String? = nil,
-        adGroupName: String? = nil,
-        adName: String? = nil,
-        creativeName: String? = nil,
-        network: String? = nil,
-        source: String? = nil,
-        campaign: String? = nil,
-        adGroup: String? = nil,
-        ad: String? = nil,
-        keyword: String? = nil,
-        creative: String? = nil,
-        clearing fieldsToClear: Set<AppActorCustomAttributionField> = []
-    ) async throws {
-        var patch = AppActorAttribution()
-        patch.provider = "custom"
-        patch.providerName = providerName
-        patch.campaignName = campaignName
-        patch.adGroupName = adGroupName
-        patch.adName = adName
-        patch.creativeName = creativeName
-        patch.keyword = keyword
-        patch.network = network
-        patch.source = source
-        patch.campaign = campaign
-        patch.adGroup = adGroup
-        patch.ad = ad
-        patch.creative = creative
-
-        let appUserId = try attributesAppUserId()
-        try validateAttribution(patch, requireProvider: false)
-        let attribution = customerAttributesManager.mergeCustomAttribution(
-            appUserId: appUserId,
-            patch: patch,
-            clearing: fieldsToClear
-        )
-        try validateAttribution(attribution, requireProvider: true)
-        try await updateAttribution(attribution)
     }
 
 	private static var platformName: String {

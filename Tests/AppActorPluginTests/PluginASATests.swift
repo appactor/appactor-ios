@@ -211,8 +211,8 @@ final class PluginASATests: XCTestCase {
         let deviceEnvelope = try parseEnvelope(deviceJson)
         let accountEnvelope = try parseEnvelope(accountJson)
 
-        XCTAssertNotNil(deviceEnvelope["success"] as? Bool)
-        XCTAssertNotNil(accountEnvelope["success"] as? Bool)
+        XCTAssertEqual(deviceEnvelope["success"] as? Bool, AppActor.shared.asaFirstInstallOnDevice)
+        XCTAssertEqual(accountEnvelope["success"] as? Bool, AppActor.shared.asaFirstInstallOnAccount)
     }
 
     private func makeASAManager(

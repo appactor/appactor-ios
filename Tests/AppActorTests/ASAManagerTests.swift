@@ -738,9 +738,8 @@ final class ASADiagnosticsTests: XCTestCase {
         XCTAssertFalse(diag.trackInSandbox)
     }
 
-    @MainActor
     func testKeychainFirstInstallAccessorsReturnBooleans() {
-        _ = AppActor.asaFirstInstallOnDevice
-        _ = AppActor.asaFirstInstallOnAccount
+        _ = AppActor.shared.asaFirstInstallOnDevice
+        _ = AppActor.shared.asaFirstInstallOnAccount
     }
 }

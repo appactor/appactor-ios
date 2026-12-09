@@ -354,60 +354,107 @@ final class CustomerAttributesTests: XCTestCase {
         XCTAssertNotNil(storage.currentAppUserId)
     }
 
-    func testRejectedAttributionRollsBackToTheLastDeliveredOne() async throws {
-        let invalid = AppActorError.serverError(httpStatus: 400, code: "VALIDATION_FAILED", message: nil, details: nil, requestId: nil)
-        let rejectingClient = MockPaymentClient()
-        rejectingClient.patchAttributionHandler = { _, request in
-            if request.attribution.keyword == "bad" { throw invalid }
-            return AppActorMutationResult(requestId: nil)
+    func testPermanentRejectionDropsQueuedAttributionWhileTransientErrorKeepsItQueued() async throws {
+        let manager = AppActorCustomerAttributesManager(storage: InMemoryPaymentStorage(), client: client)
+
+        // Transient network failure keeps the attribution queued.
+        client.patchAttributionHandler = { _, _ in throw AppActorError.networkError(URLError(.notConnectedToInternet)) }
+        let queued = AppActorAttribution(network: "meta", campaign: "spring")
+        try manager.enqueueAttribution(appUserId: "user_1", attribution: queued)
+        try await manager.flush(appUserId: "user_1")
+        XCTAssertEqual(manager.pendingBucket(appUserId: "user_1")?.attribution, queued)
+
+        // Unsigned 400 from a proxy/captive portal also stays queued.
+        client.patchAttributionHandler = { _, _ in
+            throw AppActorError.serverError(
+                httpStatus: 400,
+                code: "PROXY_BAD_REQUEST",
+                message: nil,
+                details: nil,
+                requestId: nil,
+                isSignatureVerified: false
+            )
         }
-        let manager = AppActorCustomerAttributesManager(storage: InMemoryPaymentStorage(), client: rejectingClient)
-
-        // Nothing delivered yet: a rejected attribution leaves an empty merge base.
-        let firstRejected = manager.mergeCustomAttribution(appUserId: "user_1", patch: AppActorAttribution(keyword: "bad"))
-        try manager.enqueueAttribution(appUserId: "user_1", attribution: firstRejected)
         try await manager.flush(appUserId: "user_1")
-        XCTAssertNil(manager.mergeCustomAttribution(appUserId: "user_1", patch: AppActorAttribution()).keyword)
+        XCTAssertEqual(manager.pendingBucket(appUserId: "user_1")?.attribution, queued)
 
-        let delivered = manager.mergeCustomAttribution(appUserId: "user_1", patch: AppActorAttribution(network: "facebook"))
-        try manager.enqueueAttribution(appUserId: "user_1", attribution: delivered)
+        // Signed permanent rejections (400, 409, 413, 422) drop bucket.attribution = nil.
+        for status in [400, 409, 413, 422] {
+            let permanentError = AppActorError.serverError(
+                httpStatus: status,
+                code: "REJECTED_\(status)",
+                message: nil,
+                details: nil,
+                requestId: nil
+            )
+            client.patchAttributionHandler = { _, _ in throw permanentError }
+            try manager.enqueueAttribution(appUserId: "user_1", attribution: AppActorAttribution(network: "bad_\(status)"))
+            try await manager.flush(appUserId: "user_1")
+            XCTAssertNil(manager.pendingBucket(appUserId: "user_1")?.attribution, "HTTP \(status) should drop queued attribution")
+        }
+
+        // Subsequent valid attribution delivers cleanly.
+        client.patchAttributionHandler = nil
+        let valid = AppActorAttribution(network: "apple_search_ads", campaign: "recovered")
+        try manager.enqueueAttribution(appUserId: "user_1", attribution: valid)
         try await manager.flush(appUserId: "user_1")
-        let rejected = manager.mergeCustomAttribution(appUserId: "user_1", patch: AppActorAttribution(keyword: "bad"))
-        try manager.enqueueAttribution(appUserId: "user_1", attribution: rejected)
-        try await manager.flush(appUserId: "user_1")
-
-        let next = manager.mergeCustomAttribution(appUserId: "user_1", patch: AppActorAttribution(campaign: "launch"))
-
-        // The server replaces the whole attribution, so the delivered network must still be sent.
-        XCTAssertEqual(next.network, "facebook")
-        XCTAssertNil(next.keyword)
-        XCTAssertEqual(next.campaign, "launch")
+        XCTAssertNil(manager.pendingBucket(appUserId: "user_1"))
+        XCTAssertEqual(client.patchAttributionCalls.last?.request.attribution, valid)
     }
 
-    func testQueueSavedBeforeDeliveredAttributionsStillLoads() async throws {
+    func testLegacy024QueueJSONWithRemovedAttributionSnapshotKeysDecodesCleanly() async throws {
         let queueStorage = InMemoryPaymentStorage()
-        let manager = AppActorCustomerAttributesManager(storage: queueStorage)
-        try manager.enqueueAttributes(appUserId: "user_1", attributes: ["plan": .string("pro")])
-        // A snapshot with no attribution queued behind it: the old SDK delivered it.
-        _ = manager.mergeCustomAttribution(appUserId: "user_1", patch: AppActorAttribution(network: "facebook"))
-        let raw = try XCTUnwrap(queueStorage.string(forKey: AppActorPaymentStorageKey.customerAttributesQueue))
-        var json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any])
-        json.removeValue(forKey: "deliveredAttributions")
-        let oldFormat = try JSONSerialization.data(withJSONObject: json)
-        queueStorage.set(String(decoding: oldFormat, as: UTF8.self), forKey: AppActorPaymentStorageKey.customerAttributesQueue)
+        let legacyWithPendingJSON = """
+        {
+          "buckets": {
+            "user_1": {
+              "attributes": { "plan": "pro" },
+              "unsetAttributeKeys": ["old_key"],
+              "integrationIdentifiers": { "appsflyer_id": "af_1" },
+              "unsetIntegrationIdentifierKeys": [],
+              "attribution": { "provider": "custom", "network": "facebook", "campaign": "launch" },
+              "updatedAt": 1700000000
+            }
+          },
+          "customAttributionSnapshots": {
+            "user_1": { "provider": "custom", "network": "facebook", "campaign": "launch" }
+          },
+          "deliveredAttributions": {
+            "user_1": { "provider": "custom", "network": "facebook" }
+          }
+        }
+        """
+        queueStorage.set(legacyWithPendingJSON, forKey: AppActorPaymentStorageKey.customerAttributesQueue)
 
-        let invalid = AppActorError.serverError(httpStatus: 400, code: "VALIDATION_FAILED", message: nil, details: nil, requestId: nil)
-        let rejectingClient = MockPaymentClient()
-        rejectingClient.patchAttributionHandler = { _, _ in throw invalid }
-        let reloaded = AppActorCustomerAttributesManager(storage: queueStorage, client: rejectingClient)
-        XCTAssertEqual(reloaded.pendingBucket(appUserId: "user_1")?.attributes["plan"], .string("pro"))
+        let reloaded = AppActorCustomerAttributesManager(storage: queueStorage, client: client)
+        let pending = try XCTUnwrap(reloaded.pendingBucket(appUserId: "user_1"))
+        XCTAssertEqual(pending.attributes["plan"], .string("pro"))
+        XCTAssertEqual(pending.unsetAttributeKeys, ["old_key"])
+        XCTAssertEqual(pending.integrationIdentifiers["appsflyer_id"], "af_1")
+        XCTAssertEqual(pending.attribution?.network, "facebook")
+        XCTAssertEqual(pending.attribution?.campaign, "launch")
 
-        let rejected = reloaded.mergeCustomAttribution(appUserId: "user_1", patch: AppActorAttribution(keyword: "bad"))
-        try reloaded.enqueueAttribution(appUserId: "user_1", attribution: rejected)
         try await reloaded.flush(appUserId: "user_1")
+        XCTAssertNil(reloaded.pendingBucket(appUserId: "user_1"))
+        XCTAssertEqual(client.patchAttributesCalls.last?.request.attributes["plan"], .string("pro"))
+        XCTAssertEqual(client.patchAttributionCalls.last?.request.attribution.campaign, "launch")
 
-        // The rejection rolls back to what the old SDK delivered, not to nothing.
-        XCTAssertEqual(reloaded.mergeCustomAttribution(appUserId: "user_1", patch: AppActorAttribution()).network, "facebook")
+        // Empty buckets with leftover 0.2.4 snapshot keys must be treated as empty.
+        let legacyEmptyBucketsJSON = """
+        {
+          "buckets": {},
+          "customAttributionSnapshots": {
+            "user_2": { "provider": "custom", "network": "facebook" }
+          },
+          "deliveredAttributions": {
+            "user_2": { "provider": "custom", "network": "facebook" }
+          }
+        }
+        """
+        queueStorage.set(legacyEmptyBucketsJSON, forKey: AppActorPaymentStorageKey.customerAttributesQueue)
+        let emptyManager = AppActorCustomerAttributesManager(storage: queueStorage, client: client)
+        XCTAssertTrue(emptyManager.pendingUserIds().isEmpty)
+        XCTAssertNil(emptyManager.pendingBucket(appUserId: "user_2"))
     }
 
     func testAuthFailureKeepsTheQueue() async throws {
@@ -588,157 +635,149 @@ final class CustomerAttributesTests: XCTestCase {
 		XCTAssertNil(manager.pendingBucket(appUserId: "user_a"))
 	}
 
-		func testRevenueCatStyleIntegrationAndAttributionHelpers() async throws {
-			try await appactor.setAppsflyerID("af_123")
-			try await appactor.setAdjustID("adj_123")
-			try await appactor.setMediaSource("facebook")
-			try await appactor.setCampaign("spring_sale")
+    func testIntegrationIdentifierEnumStringNilClearAndUnset() async throws {
+        try await AppActor.shared.setIntegrationIdentifier(.appsflyerId, value: "af_123")
+        try await AppActor.shared.setIntegrationIdentifier(.adjustId, value: "adj_123")
+        try await AppActor.shared.setIntegrationIdentifier(.branchId, value: "br_123")
+        try await AppActor.shared.setIntegrationIdentifier(.firebaseAppInstanceId, value: "fid_123")
+        try await AppActor.shared.setIntegrationIdentifier(.oneSignalId, value: "os_123")
+        try await AppActor.shared.setIntegrationIdentifier("custom_mmp", value: "cm_123")
 
         XCTAssertEqual(
             client.patchIntegrationIdentifiersCalls.map { $0.request.integrationIdentifiers },
             [
                 ["appsflyer_id": "af_123"],
                 ["adjust_adid": "adj_123"],
+                ["branch_id": "br_123"],
+                ["firebase_app_instance_id": "fid_123"],
+                ["onesignal_id": "os_123"],
+                ["custom_mmp": "cm_123"],
             ]
         )
-		XCTAssertEqual(client.patchAttributionCalls[0].request.attribution.provider, "custom")
-		XCTAssertEqual(client.patchAttributionCalls[0].request.attribution.providerName, "facebook")
-		XCTAssertEqual(client.patchAttributionCalls[0].request.attribution.network, "facebook")
-		XCTAssertEqual(client.patchAttributionCalls[0].request.attribution.source, "facebook")
-		XCTAssertEqual(client.patchAttributionCalls[1].request.attribution.provider, "custom")
-		XCTAssertEqual(client.patchAttributionCalls[1].request.attribution.providerName, "facebook")
-		XCTAssertEqual(client.patchAttributionCalls[1].request.attribution.network, "facebook")
-		XCTAssertEqual(client.patchAttributionCalls[1].request.attribution.source, "facebook")
-			XCTAssertEqual(client.patchAttributionCalls[1].request.attribution.campaignName, "spring_sale")
-			XCTAssertEqual(client.patchAttributionCalls[1].request.attribution.campaign, "spring_sale")
-		}
 
-        func testAttributionHelperNilClearsSelectedFields() async throws {
-            try await appactor.setMediaSource("facebook")
-            try await appactor.setCampaign("spring_sale")
-            try await appactor.setMediaSource(nil)
+        // Nil or whitespace-only values route to unsetIntegrationIdentifier; explicit unset works for both enum & string.
+        try await AppActor.shared.setIntegrationIdentifier(.appsflyerId, value: nil)
+        try await AppActor.shared.setIntegrationIdentifier("custom_mmp", value: "   ")
+        try await AppActor.shared.unsetIntegrationIdentifier(.adjustId)
+        try await AppActor.shared.unsetIntegrationIdentifier("branch_id")
 
-            let request = try XCTUnwrap(client.patchAttributionCalls.last?.request.attribution)
-            XCTAssertEqual(request.provider, "custom")
-            XCTAssertNil(request.providerName)
-            XCTAssertNil(request.network)
-            XCTAssertNil(request.source)
-            XCTAssertEqual(request.campaignName, "spring_sale")
-            XCTAssertEqual(request.campaign, "spring_sale")
+        XCTAssertEqual(
+            client.deleteIntegrationIdentifierCalls.map(\.key),
+            ["appsflyer_id", "custom_mmp", "adjust_adid", "branch_id"]
+        )
+
+        await XCTAssertThrowsErrorAsync(
+            try await AppActor.shared.setIntegrationIdentifier(.appsflyerId, value: " af_padded")
+        ) { error in
+            XCTAssertEqual((error as? AppActorError)?.kind, .validation)
         }
+    }
 
-        func testAttributionHelperNilClearSurvivesPersistedQueueRoundtrip() async throws {
-            let offline = AppActorError.networkError(URLError(.notConnectedToInternet))
-            client.patchAttributionHandler = { _, _ in throw offline }
+    func testUpdateAttributionStructAndConvenienceOverloads() async throws {
+        let structured = AppActorAttribution(
+            provider: "custom",
+            providerName: "meta",
+            campaignId: "cmp_1",
+            campaignName: "Spring",
+            metadata: ["channel": .string("paid")]
+        )
+        try await AppActor.shared.updateAttribution(structured)
 
-            try await appactor.setMediaSource("facebook")
-            try await appactor.setCampaign("spring_sale")
-            try await appactor.setMediaSource(nil)
+        try await AppActor.shared.updateAttribution(
+            network: "tiktok",
+            source: "tiktok_ads",
+            medium: "cpc",
+            campaign: "launch",
+            adGroup: "broad",
+            ad: "video_1",
+            keyword: "watch faces",
+            creative: "clip_a",
+            clickId: "clk_9",
+            metadata: ["tier": .string("t1")]
+        )
 
-            let appUserId = try XCTUnwrap(storage.currentAppUserId)
-            let rawQueue = try XCTUnwrap(storage.string(forKey: AppActorPaymentStorageKey.customerAttributesQueue))
-            XCTAssertFalse(rawQueue.contains("facebook"))
+        XCTAssertEqual(client.patchAttributionCalls.count, 2)
+        XCTAssertEqual(client.patchAttributionCalls[0].request.attribution.provider, "custom")
+        XCTAssertEqual(client.patchAttributionCalls[0].request.attribution.providerName, "meta")
+        XCTAssertEqual(client.patchAttributionCalls[0].request.attribution.campaignId, "cmp_1")
+        XCTAssertEqual(client.patchAttributionCalls[0].request.attribution.campaignName, "Spring")
+        XCTAssertEqual(client.patchAttributionCalls[0].request.attribution.metadata["channel"], .string("paid"))
 
-            var keywordPatch = AppActorAttribution()
-            keywordPatch.provider = "custom"
-            keywordPatch.keyword = "swift"
+        let second = client.patchAttributionCalls[1].request.attribution
+        XCTAssertEqual(second.provider, "tiktok")
+        XCTAssertEqual(second.network, "tiktok")
+        XCTAssertEqual(second.source, "tiktok_ads")
+        XCTAssertEqual(second.medium, "cpc")
+        XCTAssertEqual(second.campaign, "launch")
+        XCTAssertEqual(second.adGroup, "broad")
+        XCTAssertEqual(second.ad, "video_1")
+        XCTAssertEqual(second.keyword, "watch faces")
+        XCTAssertEqual(second.creative, "clip_a")
+        XCTAssertEqual(second.clickId, "clk_9")
+        XCTAssertEqual(second.metadata["tier"], .string("t1"))
 
-            let relaunchedManager = AppActorCustomerAttributesManager(storage: storage, client: client)
-            let merged = relaunchedManager.mergeCustomAttribution(
-                appUserId: appUserId,
-                patch: keywordPatch
-            )
-
-            XCTAssertEqual(merged.provider, "custom")
-            XCTAssertNil(merged.providerName)
-            XCTAssertNil(merged.network)
-            XCTAssertNil(merged.source)
-            XCTAssertEqual(merged.campaignName, "spring_sale")
-            XCTAssertEqual(merged.campaign, "spring_sale")
-            XCTAssertEqual(merged.keyword, "swift")
+        await XCTAssertThrowsErrorAsync(
+            try await AppActor.shared.updateAttribution(network: "facebook", campaign: " spring_sale")
+        ) { error in
+            XCTAssertEqual((error as? AppActorError)?.kind, .validation)
         }
+        XCTAssertEqual(client.patchAttributionCalls.count, 2)
+    }
 
-	func testDirectAttributionUpdateRefreshesHelperMergeSnapshot() async throws {
-			try await appactor.setMediaSource("facebook")
-			try await appactor.updateAttribution(network: "tiktok", source: "tiktok")
-		try await appactor.setCampaign("spring_sale")
+    func testUpdateAttributionQueuesOfflinePersistsAcrossRelaunchAndCoalescesLatest() async throws {
+        let offline = AppActorError.networkError(URLError(.notConnectedToInternet))
+        client.patchAttributionHandler = { _, _ in throw offline }
 
-		let request = try XCTUnwrap(client.patchAttributionCalls.last?.request.attribution)
-		XCTAssertEqual(request.providerName, "tiktok")
-		XCTAssertEqual(request.network, "tiktok")
-		XCTAssertEqual(request.source, "tiktok")
-		XCTAssertEqual(request.campaignName, "spring_sale")
-		XCTAssertEqual(request.campaign, "spring_sale")
-	}
+        try await AppActor.shared.updateAttribution(network: "facebook", campaign: "first")
+        try await AppActor.shared.updateAttribution(
+            network: "apple_search_ads",
+            source: "search",
+            campaign: "second",
+            metadata: ["exact": .bool(true)]
+        )
 
-	func testAttributionHelperMergeUsesQueuedPayloadAfterTransientFailure() async throws {
-		let offline = AppActorError.networkError(URLError(.notConnectedToInternet))
-		client.patchAttributionHandler = { _, _ in throw offline }
+        let appUserId = try XCTUnwrap(storage.currentAppUserId)
+        let queued = try XCTUnwrap(appactor.customerAttributesManager.pendingBucket(appUserId: appUserId)?.attribution)
+        XCTAssertEqual(queued.network, "apple_search_ads")
+        XCTAssertEqual(queued.campaign, "second")
 
-		try await appactor.setMediaSource("facebook")
+        client.patchAttributionHandler = nil
+        let relaunchedManager = AppActorCustomerAttributesManager(storage: storage, client: client)
+        try await relaunchedManager.flush(appUserId: appUserId)
 
-		let appUserId = try XCTUnwrap(storage.currentAppUserId)
-		let queued = try XCTUnwrap(appactor.customerAttributesManager.pendingBucket(appUserId: appUserId)?.attribution)
-		XCTAssertEqual(queued.providerName, "facebook")
-		XCTAssertEqual(queued.network, "facebook")
-		XCTAssertEqual(queued.source, "facebook")
+        XCTAssertNil(relaunchedManager.pendingBucket(appUserId: appUserId))
+        let delivered = try XCTUnwrap(client.patchAttributionCalls.last?.request.attribution)
+        XCTAssertEqual(delivered.network, "apple_search_ads")
+        XCTAssertEqual(delivered.source, "search")
+        XCTAssertEqual(delivered.campaign, "second")
+        XCTAssertEqual(delivered.metadata["exact"], .bool(true))
+    }
 
-		client.patchAttributionHandler = nil
-		try await appactor.setCampaign("spring_sale")
+    func testProfileHelpersSetAndClearReservedAttributes() async throws {
+        try await AppActor.shared.setDisplayName("Ada Lovelace")
+        try await AppActor.shared.setPhoneNumber("+1 555 123 4567")
+        try await AppActor.shared.setPushToken(Data([0xDE, 0xAD, 0xBE, 0xEF]))
 
-		let request = try XCTUnwrap(client.patchAttributionCalls.last?.request.attribution)
-		XCTAssertEqual(request.provider, "custom")
-		XCTAssertEqual(request.providerName, "facebook")
-		XCTAssertEqual(request.network, "facebook")
-		XCTAssertEqual(request.source, "facebook")
-		XCTAssertEqual(request.campaignName, "spring_sale")
-		XCTAssertEqual(request.campaign, "spring_sale")
-	}
+        let sent = client.patchAttributesCalls.map(\.request.attributes)
+        XCTAssertEqual(sent[0][AppActorAttributeKey.displayName], .string("Ada Lovelace"))
+        XCTAssertEqual(sent[1][AppActorAttributeKey.phoneNumber], .string("+1 555 123 4567"))
+        XCTAssertEqual(sent[2][AppActorAttributeKey.apnsToken], .string("deadbeef"))
 
-	func testAttributionHelperMergeUsesPersistedSnapshotAfterRelaunch() async throws {
-		let manager = AppActorCustomerAttributesManager(storage: storage, client: client)
-		let first = AppActorAttribution(
-			provider: "custom",
-			providerName: "facebook",
-			campaignName: nil,
-			keyword: nil,
-			metadata: ["source_detail": "organic_social"]
-		)
-		try manager.enqueueAttribution(appUserId: "user_a", attribution: first)
-		try await manager.flush(appUserId: "user_a")
+        try await AppActor.shared.setEmail(nil)
+        try await AppActor.shared.setDisplayName(nil)
+        try await AppActor.shared.setPhoneNumber(nil)
+        try await AppActor.shared.setPushToken(nil)
 
-		let relaunchedManager = AppActorCustomerAttributesManager(storage: storage, client: client)
-		let merged = relaunchedManager.mergeCustomAttribution(
-			appUserId: "user_a",
-			patch: AppActorAttribution(provider: "custom", campaignName: "spring_sale")
-		)
-
-		XCTAssertNil(relaunchedManager.pendingBucket(appUserId: "user_a"))
-		XCTAssertEqual(merged.provider, "custom")
-		XCTAssertEqual(merged.providerName, "facebook")
-		XCTAssertEqual(merged.campaignName, "spring_sale")
-		XCTAssertEqual(merged.campaign, "spring_sale")
-		XCTAssertEqual(merged.metadata["source_detail"], .string("organic_social"))
-	}
-
-	func testInvalidAttributionHelperInputDoesNotPoisonMergeSnapshot() async throws {
-		try await appactor.setMediaSource("facebook")
-
-		await XCTAssertThrowsErrorAsync(try await appactor.setCampaign(" spring_sale")) { error in
-			XCTAssertTrue(String(describing: error).contains("campaign"))
-		}
-
-		try await appactor.setAdGroup("retargeting")
-
-		let request = try XCTUnwrap(client.patchAttributionCalls.last?.request.attribution)
-		XCTAssertEqual(request.providerName, "facebook")
-		XCTAssertEqual(request.network, "facebook")
-		XCTAssertEqual(request.source, "facebook")
-		XCTAssertNil(request.campaignName)
-		XCTAssertNil(request.campaign)
-		XCTAssertEqual(request.adGroupName, "retargeting")
-		XCTAssertEqual(request.adGroup, "retargeting")
-	}
+        XCTAssertEqual(
+            client.deleteAttributeCalls.map(\.key),
+            [
+                AppActorAttributeKey.email,
+                AppActorAttributeKey.displayName,
+                AppActorAttributeKey.phoneNumber,
+                AppActorAttributeKey.apnsToken,
+            ]
+        )
+    }
 
 	func testAllUserAttributeFlushDrainsPreviousIdentityQueue() async throws {
 		storage.setAppUserId("old_user")
@@ -884,32 +923,194 @@ extension CustomerAttributesTests {
         XCTAssertEqual(manager.pendingBucket(appUserId: "user_b")?.attributes["plan"], .string("new"))
     }
 
-    func testAttributionMergeBaseMovesWithTheFoldedUserWhenNothingIsQueued() {
+    func testFoldedUsersAttributionReplacesTargetsOlderQueuedAttribution() throws {
         let manager = AppActorCustomerAttributesManager(storage: InMemoryPaymentStorage())
-        var campaign = AppActorAttribution()
-        campaign.campaignName = "summer"
-        _ = manager.mergeCustomAttribution(appUserId: "anon_a", patch: campaign)
+        let winter = AppActorAttribution(provider: "custom", campaignName: "winter")
+        try manager.enqueueAttribution(appUserId: "user_b", attribution: winter)
+
+        let summer = AppActorAttribution(provider: "custom", campaignName: "summer")
+        try manager.enqueueAttribution(appUserId: "anon_a", attribution: summer)
 
         manager.moveQueuedMutations(from: "anon_a", to: "user_b")
 
-        var source = AppActorAttribution()
-        source.source = "fb"
-        XCTAssertEqual(manager.mergeCustomAttribution(appUserId: "user_b", patch: source).campaignName, "summer")
+        XCTAssertNil(manager.pendingBucket(appUserId: "anon_a"))
+        XCTAssertEqual(manager.pendingBucket(appUserId: "user_b")?.attribution, summer)
     }
 
-    func testFoldedUsersAttributionReplacesTheTargetsOlderQueuedOne() throws {
+    func testMoveQueuedMutationsWithoutAttributionPreservesTargetsQueuedAttribution() throws {
         let manager = AppActorCustomerAttributesManager(storage: InMemoryPaymentStorage())
-        var winter = AppActorAttribution()
-        winter.campaignName = "winter"
+        let winter = AppActorAttribution(provider: "custom", campaignName: "winter")
         try manager.enqueueAttribution(appUserId: "user_b", attribution: winter)
-        var summer = AppActorAttribution()
-        summer.campaignName = "summer"
-        _ = manager.mergeCustomAttribution(appUserId: "anon_a", patch: summer)
+        try manager.enqueueAttributes(appUserId: "anon_a", attributes: ["plan": .string("pro")])
 
         manager.moveQueuedMutations(from: "anon_a", to: "user_b")
 
-        XCTAssertNil(manager.pendingBucket(appUserId: "user_b")?.attribution, "The older queued attribution is not sent")
-        XCTAssertEqual(manager.mergeCustomAttribution(appUserId: "user_b", patch: AppActorAttribution()).campaignName, "summer")
+        XCTAssertNil(manager.pendingBucket(appUserId: "anon_a"))
+        let bucket = try XCTUnwrap(manager.pendingBucket(appUserId: "user_b"))
+        XCTAssertEqual(bucket.attributes["plan"], .string("pro"))
+        XCTAssertEqual(bucket.attribution, winter)
+    }
+
+    func testDeliveredAnonymousAttributionClearsTargetsStaleQueuedAttributionOnLogIn() async throws {
+        storage.setAppUserId("user_b")
+        let offline = AppActorError.networkError(URLError(.notConnectedToInternet))
+        client.patchAttributesHandler = { _, _ in throw offline }
+        client.patchAttributionHandler = { _, _ in throw offline }
+
+        try await AppActor.shared.updateAttribution(network: "winter_net", campaign: "winter")
+        try await appactor.logOut()
+        await appactor.paymentContext.profileContextSyncTask?.value
+
+        client.patchAttributesHandler = nil
+        client.patchAttributionHandler = nil
+        try await AppActor.shared.updateAttribution(network: "summer_net", campaign: "summer")
+
+        let callsBeforeLogin = client.patchAttributionCalls.count
+        XCTAssertEqual(
+            client.patchAttributionCalls.last?.request.attribution.campaign,
+            "summer"
+        )
+
+        client.loginHandler = { _ in
+            AppActorLoginResult(
+                appUserId: "user_b",
+                customerInfo: AppActorCustomerInfo(appUserId: "user_b"),
+                customerETag: nil,
+                requestId: "req_login",
+                signatureVerified: false
+            )
+        }
+        _ = try await appactor.logIn(newAppUserId: "user_b")
+        await appactor.paymentContext.profileContextSyncTask?.value
+        try await appactor.flushPendingCustomerAttributeWritesForAllUsers()
+
+        let postLoginCalls = Array(client.patchAttributionCalls.dropFirst(callsBeforeLogin))
+        XCTAssertTrue(postLoginCalls.isEmpty)
+        XCTAssertNil(appactor.customerAttributesManager.pendingBucket(appUserId: "user_b"))
+        XCTAssertNil(storage.string(forKey: AppActorPaymentStorageKey.customerAttributesQueue))
+    }
+
+    func testPermanentlyRejectedAnonymousAttributionDoesNotClearTargetsQueuedAttribution() async throws {
+        storage.setAppUserId("user_b")
+        let offline = AppActorError.networkError(URLError(.notConnectedToInternet))
+        client.patchAttributesHandler = { _, _ in throw offline }
+        client.patchAttributionHandler = { _, _ in throw offline }
+
+        try await AppActor.shared.updateAttribution(network: "winter_net", campaign: "winter")
+        try await appactor.logOut()
+        await appactor.paymentContext.profileContextSyncTask?.value
+
+        client.patchAttributesHandler = nil
+        let invalid400 = AppActorError.serverError(
+            httpStatus: 400,
+            code: "BAD_ATTRIBUTION",
+            message: nil,
+            details: nil,
+            requestId: nil
+        )
+        client.patchAttributionHandler = { appUserId, _ in
+            if appUserId != "user_b" { throw invalid400 }
+            return AppActorMutationResult(requestId: nil)
+        }
+        try await AppActor.shared.updateAttribution(network: "bad_net", campaign: "invalid")
+
+        client.patchAttributionHandler = nil
+        let callsBeforeLogin = client.patchAttributionCalls.count
+        client.loginHandler = { _ in
+            AppActorLoginResult(
+                appUserId: "user_b",
+                customerInfo: AppActorCustomerInfo(appUserId: "user_b"),
+                customerETag: nil,
+                requestId: "req_login",
+                signatureVerified: false
+            )
+        }
+        _ = try await appactor.logIn(newAppUserId: "user_b")
+        await appactor.paymentContext.profileContextSyncTask?.value
+        try await appactor.flushPendingCustomerAttributeWritesForAllUsers()
+
+        let postLoginCalls = Array(client.patchAttributionCalls.dropFirst(callsBeforeLogin))
+        XCTAssertEqual(postLoginCalls.map(\.appUserId), ["user_b"])
+        XCTAssertEqual(postLoginCalls.first?.request.attribution.campaign, "winter")
+        XCTAssertNil(appactor.customerAttributesManager.pendingBucket(appUserId: "user_b"))
+    }
+
+    func testLegacy024DeliveredAttributionsSeedsDeliveredUserIdsWhenAnotherBucketHasQueuedAttribution() throws {
+        let queueStorage = InMemoryPaymentStorage()
+        let legacyDeliveredJSON = """
+        {
+          "buckets": {
+            "user_b": {
+              "attributes": {},
+              "unsetAttributeKeys": [],
+              "integrationIdentifiers": {},
+              "unsetIntegrationIdentifierKeys": [],
+              "attribution": { "provider": "custom", "network": "winter_net", "campaign": "winter" },
+              "updatedAt": 1700000000
+            }
+          },
+          "customAttributionSnapshots": {
+            "user_b": { "provider": "custom", "network": "winter_net", "campaign": "winter" },
+            "anon_a": { "provider": "custom", "network": "summer_net", "campaign": "summer" }
+          },
+          "deliveredAttributions": {
+            "anon_a": { "provider": "custom", "network": "summer_net", "campaign": "summer" }
+          }
+        }
+        """
+        queueStorage.set(legacyDeliveredJSON, forKey: AppActorPaymentStorageKey.customerAttributesQueue)
+
+        let reloaded = AppActorCustomerAttributesManager(storage: queueStorage, client: client)
+        reloaded.moveQueuedMutations(from: "anon_a", to: "user_b")
+
+        XCTAssertNil(reloaded.pendingBucket(appUserId: "user_b")?.attribution)
+        XCTAssertTrue(reloaded.pendingUserIds().isEmpty)
+        XCTAssertNil(queueStorage.string(forKey: AppActorPaymentStorageKey.customerAttributesQueue))
+
+        // Also cover older format without deliveredAttributions key (only customAttributionSnapshots).
+        let legacySnapshotOnlyJSON = """
+        {
+          "buckets": {
+            "user_b": {
+              "attributes": {},
+              "unsetAttributeKeys": [],
+              "integrationIdentifiers": {},
+              "unsetIntegrationIdentifierKeys": [],
+              "attribution": { "provider": "custom", "network": "winter_net", "campaign": "winter" },
+              "updatedAt": 1700000000
+            }
+          },
+          "customAttributionSnapshots": {
+            "anon_a": { "provider": "custom", "network": "summer_net", "campaign": "summer" }
+          }
+        }
+        """
+        queueStorage.set(legacySnapshotOnlyJSON, forKey: AppActorPaymentStorageKey.customerAttributesQueue)
+
+        let reloadedSnapshotOnly = AppActorCustomerAttributesManager(storage: queueStorage, client: client)
+        reloadedSnapshotOnly.moveQueuedMutations(from: "anon_a", to: "user_b")
+
+        XCTAssertNil(reloadedSnapshotOnly.pendingBucket(appUserId: "user_b")?.attribution)
+        XCTAssertTrue(reloadedSnapshotOnly.pendingUserIds().isEmpty)
+        XCTAssertNil(queueStorage.string(forKey: AppActorPaymentStorageKey.customerAttributesQueue))
+    }
+
+    func testMultiHopFoldedAttributionClearsTargetsStaleQueuedAttribution() async throws {
+        let queueStorage = InMemoryPaymentStorage()
+        let manager = AppActorCustomerAttributesManager(storage: queueStorage, client: client)
+        let autumn = AppActorAttribution(provider: "custom", campaignName: "autumn")
+        try manager.enqueueAttribution(appUserId: "user_c", attribution: autumn)
+
+        let summer = AppActorAttribution(provider: "custom", campaignName: "summer")
+        try manager.enqueueAttribution(appUserId: "anon_a", attribution: summer)
+        try await manager.flush(appUserId: "anon_a")
+
+        manager.moveQueuedMutations(from: "anon_a", to: "user_b")
+        manager.moveQueuedMutations(from: "user_b", to: "user_c")
+
+        XCTAssertNil(manager.pendingBucket(appUserId: "user_c"))
+        XCTAssertTrue(manager.pendingUserIds().isEmpty)
+        XCTAssertNil(queueStorage.string(forKey: AppActorPaymentStorageKey.customerAttributesQueue))
     }
 
     func testUnsigned400DoesNotDropQueuedCustomerAttributes() async throws {

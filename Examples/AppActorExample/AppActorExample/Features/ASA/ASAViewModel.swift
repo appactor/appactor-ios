@@ -64,7 +64,7 @@ final class ASAViewModel: ObservableObject {
     }
 
     func refreshKeychainState() {
-        firstInstallOnDevice = AppActor.asaFirstInstallOnDevice
-        firstInstallOnAccount = AppActor.asaFirstInstallOnAccount
+        firstInstallOnDevice = AppActor.shared.asaFirstInstallOnDevice
+        firstInstallOnAccount = AppActor.shared.asaFirstInstallOnAccount
     }
 }
