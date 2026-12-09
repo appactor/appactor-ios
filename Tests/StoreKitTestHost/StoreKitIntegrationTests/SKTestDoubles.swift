@@ -27,6 +27,7 @@ final class SKTestInMemoryStorage: AppActorPaymentStorage, @unchecked Sendable {
 }
 
 final class SKTestPaymentClient: AppActorPaymentClientProtocol, @unchecked Sendable {
+    var simulatedReceiptLatencyNanoseconds: UInt64 = 25_000_000
     var getOfferingsHandler: ((String?) async throws -> AppActorOfferingsFetchResult)?
     var getCustomerHandler: ((String, String?) async throws -> AppActorCustomerFetchResult)?
     var postReceiptHandler: ((AppActorReceiptPostRequest) async throws -> AppActorReceiptPostResponse)?
@@ -81,6 +82,11 @@ final class SKTestPaymentClient: AppActorPaymentClientProtocol, @unchecked Senda
     }
 
     func postReceipt(_ request: AppActorReceiptPostRequest) async throws -> AppActorReceiptPostResponse {
+        if simulatedReceiptLatencyNanoseconds > 0 {
+            // Simulate minimal HTTP round-trip so SKTestSession commits purchase/updates XPC
+            // before PaymentProcessor immediately calls StoreKit Transaction.finish().
+            try await Task.sleep(nanoseconds: simulatedReceiptLatencyNanoseconds)
+        }
         lock.withLock { _postReceiptCalls.append(request) }
         if let handler = postReceiptHandler {
             return try await handler(request)

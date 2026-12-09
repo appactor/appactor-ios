@@ -84,26 +84,33 @@ actor AppActorTransactionWatcher {
         self.pendingPurchaseContexts = AppActorPendingPurchaseContextBuffer(storage: storage)
     }
 
-    /// Starts listening for `Transaction.updates`.
+    /// Starts listening for `Transaction.updates` and suspends until the stream
+    /// iterator is created so immediately following purchases or test actions never
+    /// race listener attachment.
     ///
     /// Each verified transaction is converted to a `PaymentQueueItem` and enqueued.
     /// Unverified transactions are logged and skipped.
-    func start() {
+    func start() async {
         guard listenerTask == nil, !Task.isCancelled else { return }
 
-        listenerTask = Task(priority: .utility) { [weak self] in
-            for await result in Transaction.updates {
-                guard let self, !Task.isCancelled else { break }
+        await withCheckedContinuation { (ready: CheckedContinuation<Void, Never>) in
+            listenerTask = Task { [weak self] in
+                var iterator = Transaction.updates.makeAsyncIterator()
+                ready.resume()
 
-                switch result {
-                case .verified(let transaction):
-                    let jws = result.jwsRepresentation
-                    await self.handleVerifiedTransaction(transaction, jws: jws, source: .transactionUpdates)
-                case .unverified(_, let error):
-                    // Deliberately not finished here: a live verification failure can be transient
-                    // (device identifiers mid-restore, for example). If it is still unverified at the
-                    // next launch, `sweepUnfinished` finishes it.
-                    Log.storeKit.warn("Unverified transaction update ignored: \(error.localizedDescription)")
+                while !Task.isCancelled, let result = await iterator.next() {
+                    guard let self, !Task.isCancelled else { break }
+
+                    switch result {
+                    case .verified(let transaction):
+                        let jws = result.jwsRepresentation
+                        await self.handleVerifiedTransaction(transaction, jws: jws, source: .transactionUpdates)
+                    case .unverified(_, let error):
+                        // Deliberately not finished here: a live verification failure can be transient
+                        // (device identifiers mid-restore, for example). If it is still unverified at the
+                        // next launch, `sweepUnfinished` finishes it.
+                        Log.storeKit.warn("Unverified transaction update ignored: \(error.localizedDescription)")
+                    }
                 }
             }
         }

@@ -14,6 +14,8 @@ final class StoreKitSessionIntegrationTests: XCTestCase {
         static let coins100 = "com.appactor.test.coins100"
     }
 
+    @MainActor private static var sharedTestSession: SKTestSession?
+
     private var appactor: AppActor!
     private var mockClient: SKTestPaymentClient!
     private var storage: SKTestInMemoryStorage!
@@ -23,20 +25,43 @@ final class StoreKitSessionIntegrationTests: XCTestCase {
     private var testSession: SKTestSession!
     private var cancellables: Set<AnyCancellable> = []
 
+    override class func tearDown() {
+        MainActor.assumeIsolated {
+            sharedTestSession?.clearTransactions()
+            sharedTestSession?.resetToDefaultState()
+            sharedTestSession = nil
+        }
+        super.tearDown()
+    }
+
     override func setUp() async throws {
         try await super.setUp()
         appactor = AppActor.shared
         await appactor.reset()
 
-        let configURL = try XCTUnwrap(
-            Bundle(for: Self.self).url(forResource: "AppActorTestProducts", withExtension: "storekit"),
-            "Missing AppActorTestProducts.storekit in test bundle"
-        )
-        testSession = try SKTestSession(contentsOf: configURL)
+        if let existing = Self.sharedTestSession {
+            testSession = existing
+        } else {
+            let configURL = try XCTUnwrap(
+                Bundle(for: Self.self).url(forResource: "AppActorTestProducts", withExtension: "storekit"),
+                "Missing AppActorTestProducts.storekit in test bundle"
+            )
+            let created = try SKTestSession(contentsOf: configURL)
+            Self.sharedTestSession = created
+            testSession = created
+        }
         testSession.resetToDefaultState()
-        testSession.clearTransactions()
+        if !testSession.allTransactions().isEmpty {
+            testSession.clearTransactions()
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
         testSession.disableDialogs = true
         testSession.askToBuyEnabled = false
+
+        let clearedBeforeTest = await waitUntil {
+            await self.unfinishedTransactionIDs().isEmpty
+        }
+        XCTAssertTrue(clearedBeforeTest, "SKTestSession must start with no unfinished transactions")
 
         mockClient = SKTestPaymentClient()
         storage = SKTestInMemoryStorage()
@@ -59,8 +84,6 @@ final class StoreKitSessionIntegrationTests: XCTestCase {
     override func tearDown() async throws {
         cancellables.removeAll()
         await appactor.reset()
-        testSession?.clearTransactions()
-        testSession?.resetToDefaultState()
         testSession = nil
         if let tempDirectory {
             try? FileManager.default.removeItem(at: tempDirectory)
@@ -435,6 +458,16 @@ final class StoreKitSessionIntegrationTests: XCTestCase {
         await configureSDK(appUserId: "sk_restore_user")
         let boughtTx = try await testSession.buyProduct(identifier: ProductID.monthly)
 
+        let appearedInEntitlements = await waitUntil {
+            for await result in Transaction.currentEntitlements {
+                if case .verified(let tx) = result, tx.id == boughtTx.id {
+                    return true
+                }
+            }
+            return false
+        }
+        XCTAssertTrue(appearedInEntitlements, "SKTestSession purchase should appear in Transaction.currentEntitlements")
+
         mockClient.postRestoreHandler = { [self] request in
             XCTAssertEqual(request.appUserId, "sk_restore_user")
             XCTAssertEqual(request.sourceIntent, "restore")
@@ -583,6 +616,11 @@ final class StoreKitSessionIntegrationTests: XCTestCase {
                 revocationSynced.fulfill()
             }
         }
+
+        let preRefundFinished = await waitUntil {
+            await self.unfinishedTransactionIDs().isEmpty
+        }
+        XCTAssertTrue(preRefundFinished, "Initial purchase transaction should finish before issuing refund")
 
         try testSession.refundTransaction(identifier: txID)
 

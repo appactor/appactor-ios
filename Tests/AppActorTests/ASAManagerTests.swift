@@ -549,11 +549,18 @@ final class ASAAttributionTests: XCTestCase {
 
     func testLiveTokenProviderCancelledBeforeUnavailableReturnsCancellationError() async {
         let provider = AppActorASALiveTokenProvider()
+        let readyToFetch = AsyncSignal()
+        let enteredTask = expectation(description: "Child task suspended before token fetch")
+
         let task = Task { () -> AppActorASATokenResult in
-            await Task.yield()
+            enteredTask.fulfill()
+            await readyToFetch.wait()
             return await provider.attributionToken()
         }
+
+        await fulfillment(of: [enteredTask], timeout: 2.0)
         task.cancel()
+        await readyToFetch.signal()
 
         let result = await task.value
         guard case .error(let err) = result else {
