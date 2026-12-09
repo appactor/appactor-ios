@@ -1019,13 +1019,15 @@ final class AppActorPaymentClient: AppActorPaymentClientProtocol, Sendable {
 
                 default:
                     // 5xx — retry
-                    lastError = makeServerError(
+                    let serverError = makeServerError(
                         statusCode: http.statusCode,
                         data: data,
                         http: http,
                         requestId: requestId,
                         signatureVerified: signatureVerified
                     )
+                    retryAfterOverride = serverError.retryAfterSeconds
+                    lastError = serverError
                     Log.network.warn("\(http.statusCode) \(Self.loggedPath(path)), retrying…")
                     continue
                 }
@@ -1075,7 +1077,8 @@ final class AppActorPaymentClient: AppActorPaymentClientProtocol, Sendable {
     ///   resolves the retry delay from the `Retry-After` header, falling back to the envelope.
     /// - 400..<500 → uses envelope `code`/`message` verbatim (no defaults), carrying `scope`
     ///   and `retryAfterSeconds` from the envelope.
-    /// - default (incl. 5xx) → defaults `code` to `INTERNAL_ERROR`; no `scope`/`retryAfter`.
+    /// - default (incl. 5xx) → defaults `code` to `INTERNAL_ERROR` and resolves the retry delay
+    ///   from the `Retry-After` header, falling back to the envelope; no `scope`.
     private func makeServerError(
         statusCode: Int,
         data: Data,
@@ -1113,12 +1116,15 @@ final class AppActorPaymentClient: AppActorPaymentClientProtocol, Sendable {
             )
 
         default:
+            let retryAfter = parseRetryAfterHeader(http.value(forHTTPHeaderField: "Retry-After"))
+                ?? errorInfo?.retryAfterSeconds
             return AppActorError.serverError(
                 httpStatus: statusCode,
                 code: errorInfo?.code ?? "INTERNAL_ERROR",
                 message: errorInfo?.message,
                 details: errorInfo?.details,
                 requestId: requestId,
+                retryAfterSeconds: retryAfter,
                 isSignatureVerified: signatureVerified
             )
         }

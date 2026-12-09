@@ -166,4 +166,57 @@ final class ASAEnableTests: XCTestCase {
         XCTAssertEqual(mockClient.attributionCalls.first?.userId, "recovered-user")
     }
 
+    func testResetInvalidatesInFlightASAManagerSoStale200DoesNotWriteKeychainOrStorage() async throws {
+        let config = AppActorPaymentConfiguration(apiKey: "pk_test_asa_reset_race")
+        appactor.configureForTesting(config: config, client: mockClient, storage: storage)
+        storage.setAppUserId("user_race")
+
+        let postEntered = expectation(description: "In-flight ASA POST started")
+        let releasePost = AsyncSignal()
+        let keychainMarkCount = LockedCounter()
+
+        mockClient.attributionHandler = { _ in
+            postEntered.fulfill()
+            await releasePost.wait()
+            return AppActorASAAttributionResponseDTO(
+                status: "ok",
+                attribution: AppActorASAAttributionResultDTO(attributionStatus: "attributed", campaignId: 99)
+            )
+        }
+
+        let keychain = AppActorASAManager.KeychainBridge(
+            firstInstallOnDevice: { true },
+            firstInstallOnAccount: { true },
+            markAttributionCompleted: { keychainMarkCount.increment() }
+        )
+        let manager = AppActorASAManager(
+            client: mockClient,
+            storage: storage,
+            tokenProvider: MockASATokenProvider(),
+            options: AppActorASAOptions(debugMode: false),
+            sdkVersion: "1.0.0-test",
+            keychain: keychain
+        )
+        appactor.asaManager = manager
+
+        let orphanedForegroundTask = Task {
+            await manager.performAttributionIfNeeded()
+        }
+        await fulfillment(of: [postEntered], timeout: 2.0)
+
+        await appactor.reset()
+        await releasePost.signal()
+        _ = await orphanedForegroundTask.value
+
+        XCTAssertFalse(storage.asaAttributionCompleted, "Reset must prevent orphaned ASA task from marking completed")
+        XCTAssertEqual(keychainMarkCount.value, 0, "Reset must prevent orphaned ASA task from writing Keychain")
+    }
+
+}
+
+private final class LockedCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _value = 0
+    var value: Int { lock.withLock { _value } }
+    func increment() { lock.withLock { _value += 1 } }
 }

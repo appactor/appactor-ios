@@ -39,6 +39,11 @@ final class AppActorASALiveTokenProvider: AppActorASATokenProviderProtocol, Send
     private static let retryDelay: UInt64 = 1_000_000_000 // 1s in nanoseconds
 
     func attributionToken() async -> AppActorASATokenResult {
+        guard !Task.isCancelled else {
+            Log.attribution.debug("Token fetch cancelled")
+            return .error(CancellationError())
+        }
+
         #if targetEnvironment(simulator)
         // Simulator doesn't support AdServices at runtime — return immediately.
         Log.attribution.debug("Simulator detected, skipping attribution token fetch")

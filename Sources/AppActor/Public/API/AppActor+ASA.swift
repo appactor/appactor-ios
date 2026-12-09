@@ -20,7 +20,7 @@ extension AppActor {
     /// try AppActor.shared.enableAppleSearchAdsTracking()
     /// ```
     ///
-    /// - Parameter options: ASA configuration. Default values enable auto-tracking.
+    /// - Parameter options: ASA configuration (optional; defaults perform server-authoritative install attribution).
     /// - Throws: ``AppActorError/notConfigured`` if the SDK is not configured.
     public func enableAppleSearchAdsTracking(options: AppActorASAOptions = .init()) throws {
         guard paymentLifecycle == .configured,

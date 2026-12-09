@@ -568,4 +568,94 @@ final class PaymentClientSignatureTests: XCTestCase {
             XCTAssertFalse(error.isPermanentClientError)
         }
     }
+
+    func testPostASAAttributionPreservesRetryAfterOn503HeaderAndBody() async throws {
+        PaymentClientURLProtocol.handler = { request in
+            let body = #"{"error":{"code":"ASA_OVERLOADED","message":"Try again later"},"requestId":"req_503_hdr"}"#
+            let response = HTTPURLResponse(
+                url: request.url!,
+                statusCode: 503,
+                httpVersion: "HTTP/1.1",
+                headerFields: ["Retry-After": "42", "Content-Type": "application/json"]
+            )!
+            return (response, Data(body.utf8))
+        }
+        let client = makeClient(requireSignatures: false)
+        let req = AppActorASAAttributionRequest(
+            userId: "user_1",
+            attributionToken: "tok",
+            osVersion: "18.0",
+            appVersion: "1.0",
+            libVersion: "1.0.0",
+            firstInstallOnDevice: true,
+            firstInstallOnAccount: true,
+            installDate: "2026-12-01"
+        )
+
+        do {
+            _ = try await client.postASAAttribution(req)
+            XCTFail("Expected 503 error")
+        } catch let error as AppActorError {
+            XCTAssertEqual(error.kind, .server)
+            XCTAssertEqual(error.httpStatus, 503)
+            XCTAssertEqual(error.code, "ASA_OVERLOADED")
+            XCTAssertEqual(error.retryAfterSeconds, 42)
+        }
+
+        PaymentClientURLProtocol.handler = { request in
+            let body = #"{"error":{"code":"ASA_OVERLOADED","message":"Body retry","retryAfterSeconds":17.5},"requestId":"req_503_body"}"#
+            let response = HTTPURLResponse(
+                url: request.url!,
+                statusCode: 503,
+                httpVersion: "HTTP/1.1",
+                headerFields: ["Content-Type": "application/json"]
+            )!
+            return (response, Data(body.utf8))
+        }
+
+        do {
+            _ = try await client.postASAAttribution(req)
+            XCTFail("Expected 503 body fallback error")
+        } catch let error as AppActorError {
+            XCTAssertEqual(error.httpStatus, 503)
+            XCTAssertEqual(error.retryAfterSeconds, 17.5)
+        }
+    }
+
+    func testPerformRetryableRequestHonorsRetryAfterOn503() async throws {
+        var attempt = 0
+        PaymentClientURLProtocol.handler = { request in
+            attempt += 1
+            if attempt == 1 {
+                let body = #"{"error":{"code":"SERVICE_UNAVAILABLE","message":"Busy"},"requestId":"req_503_retry"}"#
+                let response = HTTPURLResponse(
+                    url: request.url!,
+                    statusCode: 503,
+                    httpVersion: "HTTP/1.1",
+                    headerFields: ["Retry-After": "2", "Content-Type": "application/json"]
+                )!
+                return (response, Data(body.utf8))
+            }
+            let body = #"{"data":{"currentOffering":null,"offerings":[],"productEntitlements":{}},"requestId":"req_200_ok"}"#
+            let response = HTTPURLResponse(
+                url: request.url!,
+                statusCode: 200,
+                httpVersion: "HTTP/1.1",
+                headerFields: ["Content-Type": "application/json"]
+            )!
+            return (response, Data(body.utf8))
+        }
+
+        let start = Date()
+        let result = try await makeClient(requireSignatures: false).getOfferings(eTag: nil)
+        let elapsed = Date().timeIntervalSince(start)
+
+        guard case .fresh(_, _, let requestId, _) = result else {
+            return XCTFail("Expected .fresh response after 503 retry")
+        }
+        XCTAssertEqual(requestId, "req_200_ok")
+        XCTAssertEqual(attempt, 2)
+        // First retry ownDelay = 1.0 + jitter (< 2.0), so elapsed >= 1.9 confirms Retry-After: 2 was honored.
+        XCTAssertGreaterThanOrEqual(elapsed, 1.9, "503 Retry-After header must override shorter exponential backoff")
+    }
 }

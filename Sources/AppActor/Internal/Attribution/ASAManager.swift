@@ -41,6 +41,14 @@ actor AppActorASAManager {
     /// Actor isolation ensures check-and-set is atomic (no `await` between guard and flag set).
     private var isPerformingAttribution = false
 
+    /// Set by `invalidate()` when the owning SDK session resets so in-flight calls
+    /// never persist completion or install-date state after `reset()` wipes storage.
+    private var isInvalidated = false
+
+    private var isCancelledOrInvalidated: Bool {
+        isInvalidated || Task.isCancelled
+    }
+
     init(
         client: any AppActorPaymentClientProtocol,
         storage: any AppActorPaymentStorage,
@@ -59,6 +67,12 @@ actor AppActorASAManager {
         self.sleep = sleep
     }
 
+    /// Marks this manager invalidated so any suspended attribution call exits without writing
+    /// to storage or Keychain after `AppActor.reset()`.
+    func invalidate() {
+        isInvalidated = true
+    }
+
     // MARK: - Attribution
 
     /// Performs ASA attribution if not already completed for this install.
@@ -73,7 +87,7 @@ actor AppActorASAManager {
     ///    - On token provider error or exhausted transient retries → defer to next launch.
     @discardableResult
     func performAttributionIfNeeded() async -> AppActorASAAttributionResult? {
-        guard !Task.isCancelled else { return nil }
+        guard !isCancelledOrInvalidated else { return nil }
 
         // [M1] Re-entrancy guard: prevents duplicate POSTs if called concurrently
         guard !isPerformingAttribution else {
@@ -92,6 +106,10 @@ actor AppActorASAManager {
 
         // 1. Get attribution token (tri-state: token / unavailable / error)
         let tokenResult = await tokenProvider.attributionToken()
+        guard !isCancelledOrInvalidated else {
+            Log.attribution.debug("Attribution cancelled/invalidated after token fetch.")
+            return nil
+        }
 
         let token: String
         switch tokenResult {
@@ -100,11 +118,10 @@ actor AppActorASAManager {
         case .unavailable:
             // Platform doesn't support ASA → mark organic
             Log.attribution.info("No attribution token available (unsupported platform), marking as completed (organic).")
-            storage.setAsaAttributionCompleted(true)
-            keychain.markAttributionCompleted()
+            guard persistAttributionCompleted() else { return nil }
             return nil
         case .error(let error):
-            if error is CancellationError || Task.isCancelled {
+            if error is CancellationError || isCancelledOrInvalidated {
                 Log.attribution.debug("Attribution token fetch cancelled.")
                 return nil
             }
@@ -118,6 +135,7 @@ actor AppActorASAManager {
         }
 
         // 2. Require only a local app user ID under the RC-style identity model.
+        guard !isCancelledOrInvalidated else { return nil }
         guard let userId = storage.currentAppUserId else {
             Log.attribution.info("App user ID unavailable, deferring ASA attribution.")
             return nil
@@ -144,8 +162,8 @@ actor AppActorASAManager {
         // 4. POST with retry for transient failures
         var lastRetryAfter: TimeInterval? = nil
         for attempt in 0..<Self.maxAttributionAttempts {
-            guard !Task.isCancelled else {
-                Log.attribution.debug("Attribution cancelled.")
+            guard !isCancelledOrInvalidated else {
+                Log.attribution.debug("Attribution cancelled or invalidated.")
                 return nil
             }
 
@@ -161,10 +179,18 @@ actor AppActorASAManager {
                     Log.attribution.debug("Attribution cancelled during backoff.")
                     return nil
                 }
+                guard !isCancelledOrInvalidated else {
+                    Log.attribution.debug("Attribution cancelled/invalidated after backoff.")
+                    return nil
+                }
             }
 
             do {
                 let response = try await client.postASAAttribution(request)
+                guard !isCancelledOrInvalidated else {
+                    Log.attribution.debug("Attribution cancelled/invalidated after POST.")
+                    return nil
+                }
 
                 Log.attribution.info("← 200 /v1/asa/attribution | status: \(response.status), attributionStatus: \(response.attribution.attributionStatus)")
 
@@ -175,19 +201,21 @@ actor AppActorASAManager {
 
                 // Backend handles Apple resolution (including async retries for `unresolved`),
                 // so any `status == "ok"` completes the client's attribution upload.
-                storage.setAsaAttributionCompleted(true)
-                keychain.markAttributionCompleted()
+                guard persistAttributionCompleted() else { return nil }
                 let result = AppActorASAAttributionResult(dto: response.attribution)
                 Log.attribution.info("Attribution completed: \(result.attributionStatus)")
                 return result
 
             } catch let error as AppActorError {
+                guard !isCancelledOrInvalidated else {
+                    Log.attribution.debug("Attribution cancelled/invalidated during error handling.")
+                    return nil
+                }
                 Log.attribution.error("← ERROR /v1/asa/attribution | HTTP \(error.httpStatus ?? 0), kind: \(error.kind), message: \(error.localizedDescription)")
                 // Only mark completed on definitive 4xx client errors (not 429)
                 if error.isPermanentClientError {
                     Log.attribution.error("Attribution permanent error (\(error.httpStatus ?? 0)): \(error.localizedDescription)")
-                    storage.setAsaAttributionCompleted(true)
-                    keychain.markAttributionCompleted()
+                    _ = persistAttributionCompleted()
                     return nil
                 }
 
@@ -205,6 +233,10 @@ actor AppActorASAManager {
                 Log.attribution.debug("Attribution cancelled (URLError).")
                 return nil
             } catch {
+                guard !isCancelledOrInvalidated else {
+                    Log.attribution.debug("Attribution cancelled/invalidated during error handling.")
+                    return nil
+                }
                 // Unknown error — treat as transient
                 Log.attribution.warn("Attribution error (attempt \(attempt + 1)): \(error.localizedDescription)")
                 continue
@@ -214,6 +246,13 @@ actor AppActorASAManager {
         // All retries exhausted — do NOT mark completed, will retry on next bootstrap/foreground
         Log.attribution.warn("Attribution failed after \(Self.maxAttributionAttempts) attempts, will retry on next launch.")
         return nil
+    }
+
+    private func persistAttributionCompleted() -> Bool {
+        guard !isCancelledOrInvalidated else { return false }
+        storage.setAsaAttributionCompleted(true)
+        keychain.markAttributionCompleted()
+        return true
     }
 
     // MARK: - Diagnostics

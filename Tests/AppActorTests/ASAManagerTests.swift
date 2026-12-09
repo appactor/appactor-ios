@@ -466,6 +466,225 @@ final class ASAAttributionTests: XCTestCase {
         XCTAssertFalse(storage.asaAttributionCompleted)
         XCTAssertEqual(keychainState.markCompletedCount, 0)
     }
+
+    // MARK: - Full Backend Wire Contract Decoding
+
+    func testAttributionResultDTODecodesFullBackendWireContract() throws {
+        let attributedJSON = """
+        {
+            "status": "ok",
+            "attribution": {
+                "attributionStatus": "attributed",
+                "resolutionSource": "server_resolved",
+                "appleOrgId": 42,
+                "campaignId": 1001,
+                "campaignName": "Brand Search",
+                "adGroupId": 2002,
+                "adGroupName": "Exact Match",
+                "keywordId": 3003,
+                "keywordName": "appactor",
+                "creativeSetId": 4004,
+                "adId": 5005,
+                "conversionType": "download",
+                "claimType": "click",
+                "region": "US",
+                "supplyPlacement": "SEARCH_RESULTS",
+                "clickDate": "2026-12-09T10:15:30Z",
+                "impressionDate": "2026-12-09T10:15:00Z"
+            }
+        }
+        """
+
+        let decodedAttributed = try JSONDecoder().decode(
+            AppActorASAAttributionResponseDTO.self,
+            from: Data(attributedJSON.utf8)
+        )
+        XCTAssertEqual(decodedAttributed.status, "ok")
+        let result = AppActorASAAttributionResult(dto: decodedAttributed.attribution)
+        XCTAssertEqual(result.attributionStatus, .attributed)
+        XCTAssertEqual(result.resolutionSource, "server_resolved")
+        XCTAssertEqual(result.appleOrgId, 42)
+        XCTAssertEqual(result.campaignId, 1001)
+        XCTAssertEqual(result.campaignName, "Brand Search")
+        XCTAssertEqual(result.adGroupId, 2002)
+        XCTAssertEqual(result.adGroupName, "Exact Match")
+        XCTAssertEqual(result.keywordId, 3003)
+        XCTAssertEqual(result.keywordName, "appactor")
+        XCTAssertEqual(result.creativeSetId, 4004)
+        XCTAssertEqual(result.adId, 5005)
+        XCTAssertEqual(result.conversionType, "download")
+        XCTAssertEqual(result.claimType, "click")
+        XCTAssertEqual(result.region, "US")
+        XCTAssertEqual(result.supplyPlacement, "SEARCH_RESULTS")
+        XCTAssertEqual(result.clickDate, "2026-12-09T10:15:30Z")
+        XCTAssertEqual(result.impressionDate, "2026-12-09T10:15:00Z")
+
+        let statuses: [(String, AppActorASAAttributionStatus, String?)] = [
+            ("organic", .organic, "server_resolved"),
+            ("unresolved", .unresolved, "unresolved_no_usable_fallback"),
+            ("error", .error, nil)
+        ]
+        for (rawStatus, expectedStatus, resolutionSource) in statuses {
+            let sourceJSON = resolutionSource.map { "\"resolutionSource\": \"\($0)\"," } ?? ""
+            let payload = """
+            {
+                "status": "ok",
+                "attribution": {
+                    \(sourceJSON)
+                    "attributionStatus": "\(rawStatus)"
+                }
+            }
+            """
+            let dto = try JSONDecoder().decode(
+                AppActorASAAttributionResponseDTO.self,
+                from: Data(payload.utf8)
+            )
+            let mapped = AppActorASAAttributionResult(dto: dto.attribution)
+            XCTAssertEqual(mapped.attributionStatus, expectedStatus)
+            XCTAssertEqual(mapped.resolutionSource, resolutionSource)
+        }
+    }
+
+    // MARK: - Cancellation & Invalidation Races
+
+    func testLiveTokenProviderCancelledBeforeUnavailableReturnsCancellationError() async {
+        let provider = AppActorASALiveTokenProvider()
+        let task = Task { () -> AppActorASATokenResult in
+            await Task.yield()
+            return await provider.attributionToken()
+        }
+        task.cancel()
+
+        let result = await task.value
+        guard case .error(let err) = result else {
+            return XCTFail("Cancelled token fetch must return .error(CancellationError()), not .unavailable")
+        }
+        XCTAssertTrue(err is CancellationError)
+    }
+
+    func testAttributionCancelledWhileTokenUnavailableDoesNotPersistCompletionOrInstallDate() async {
+        final class CancellingUnavailableTokenProvider: AppActorASATokenProviderProtocol, @unchecked Sendable {
+            var onFetchStarted: (@Sendable () -> Void)?
+            func attributionToken() async -> AppActorASATokenResult {
+                onFetchStarted?()
+                try? await Task.sleep(nanoseconds: 50_000_000)
+                return .unavailable
+            }
+        }
+
+        let cancellingProvider = CancellingUnavailableTokenProvider()
+        storage.set("user_123", forKey: AppActorPaymentStorageKey.appUserId)
+        let manager = AppActorASAManager(
+            client: client,
+            storage: storage,
+            tokenProvider: cancellingProvider,
+            options: makeDefaultOptions(),
+            sdkVersion: "1.0.0-test",
+            keychain: keychainState.bridge,
+            sleep: sleepRecorder.handler
+        )
+
+        var task: Task<AppActorASAAttributionResult?, Never>!
+        let started = expectation(description: "Token fetch entered")
+        cancellingProvider.onFetchStarted = { started.fulfill() }
+
+        task = Task {
+            await manager.performAttributionIfNeeded()
+        }
+        await fulfillment(of: [started], timeout: 2.0)
+        task.cancel()
+        let result = await task.value
+
+        XCTAssertNil(result)
+        XCTAssertFalse(storage.asaAttributionCompleted, "Cancelled fetch returning .unavailable must not persist completion")
+        XCTAssertEqual(keychainState.markCompletedCount, 0)
+        XCTAssertNil(storage.string(forKey: AppActorPaymentStorageKey.asaInstallDate))
+    }
+
+    func testAttributionInvalidatedDuringBackoffExitsWithoutPostingNextAttempt() async {
+        client.attributionHandler = { _ in throw make500Error() }
+        final class ManagerBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var manager: AppActorASAManager?
+            func set(_ manager: AppActorASAManager) { lock.withLock { self.manager = manager } }
+            func get() -> AppActorASAManager? { lock.withLock { manager } }
+        }
+        let managerHolder = ManagerBox()
+        let enteredBackoff = expectation(description: "Entered backoff sleep")
+
+        storage.set("user_123", forKey: AppActorPaymentStorageKey.appUserId)
+        let manager = AppActorASAManager(
+            client: client,
+            storage: storage,
+            tokenProvider: tokenProvider,
+            options: makeDefaultOptions(),
+            sdkVersion: "1.0.0-test",
+            keychain: keychainState.bridge,
+            sleep: { _ in
+                enteredBackoff.fulfill()
+                await managerHolder.get()?.invalidate()
+            }
+        )
+        managerHolder.set(manager)
+
+        let result = await manager.performAttributionIfNeeded()
+        await fulfillment(of: [enteredBackoff], timeout: 2.0)
+
+        XCTAssertNil(result)
+        XCTAssertEqual(client.attributionCalls.count, 1, "Invalidation during backoff must stop before attempt 2")
+        XCTAssertFalse(storage.asaAttributionCompleted)
+        XCTAssertEqual(keychainState.markCompletedCount, 0)
+    }
+
+    func testAttributionInvalidatedDuringPostSuccessDoesNotPersistCompletion() async {
+        let postSuspended = expectation(description: "POST suspended in flight")
+        let allowPostReturn = AsyncSignal()
+
+        client.attributionHandler = { _ in
+            postSuspended.fulfill()
+            await allowPostReturn.wait()
+            return makeAttributionResponse(attributionStatus: "attributed", campaignId: 777)
+        }
+
+        let manager = makeManager()
+        let task = Task {
+            await manager.performAttributionIfNeeded()
+        }
+
+        await fulfillment(of: [postSuspended], timeout: 2.0)
+        await manager.invalidate()
+        await allowPostReturn.signal()
+
+        let result = await task.value
+        XCTAssertNil(result)
+        XCTAssertFalse(storage.asaAttributionCompleted, "Invalidated manager must not persist completion after 200 ok")
+        XCTAssertEqual(keychainState.markCompletedCount, 0)
+    }
+
+    func testAttributionInvalidatedDuringPostPermanent400DoesNotPersistCompletion() async {
+        let postSuspended = expectation(description: "POST suspended before 400")
+        let allowPostReturn = AsyncSignal()
+
+        client.attributionHandler = { _ in
+            postSuspended.fulfill()
+            await allowPostReturn.wait()
+            throw make400Error()
+        }
+
+        let manager = makeManager()
+        let task = Task {
+            await manager.performAttributionIfNeeded()
+        }
+
+        await fulfillment(of: [postSuspended], timeout: 2.0)
+        await manager.invalidate()
+        await allowPostReturn.signal()
+
+        let result = await task.value
+        XCTAssertNil(result)
+        XCTAssertFalse(storage.asaAttributionCompleted, "Invalidated manager must not persist completion after 400")
+        XCTAssertEqual(keychainState.markCompletedCount, 0)
+    }
 }
 
 // MARK: - Diagnostics Tests

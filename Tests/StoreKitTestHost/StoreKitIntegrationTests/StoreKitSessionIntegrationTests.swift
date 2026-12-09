@@ -346,13 +346,18 @@ final class StoreKitSessionIntegrationTests: XCTestCase {
         let cleared = await waitUntil {
             await self.unfinishedTransactionIDs().isEmpty
         }
-        XCTAssertTrue(cleared, "Verified & accepted transaction must be finished")
+        let remainingUnfinished = await unfinishedTransactionIDs()
+        let sessionTxs = testSession.allTransactions().map { "\($0.identifier):\($0.productIdentifier):state=\($0.state.rawValue)" }
+        XCTAssertTrue(
+            cleared,
+            "Verified & accepted transaction must be finished; remainingUnfinished=\(remainingUnfinished), sessionTxs=\(sessionTxs)"
+        )
     }
 
     // MARK: - 3. Offline / Transient 503 -> .queued -> Drain Recovery
 
     func testTransient503PurchaseReturnsQueuedWithOfflineEntitlementAndRecoversOnDrain() async throws {
-        await configureSDK(appUserId: "sk_offline_user")
+        await configureSDK(appUserId: "sk_offline_user", startWatcher: true)
         let offerings = try await appactor.offerings()
         let monthly = try XCTUnwrap(offerings.current?.monthly)
 
@@ -363,7 +368,7 @@ final class StoreKitSessionIntegrationTests: XCTestCase {
                 message: "Temporary outage",
                 details: nil,
                 requestId: "req_503",
-                retryAfterSeconds: 1.5
+                retryAfterSeconds: 60
             )
         }
 
@@ -378,6 +383,7 @@ final class StoreKitSessionIntegrationTests: XCTestCase {
         XCTAssertTrue(derivedInfo.hasActiveEntitlement("pro"))
         XCTAssertTrue(appactor.customerInfo.hasActiveEntitlement("pro"))
         XCTAssertEqual(queueStore.pendingCount(), 1)
+        XCTAssertEqual(mockClient.postReceiptCalls.count, 1)
 
         let txIdString = try XCTUnwrap(purchaseInfo?.transactionId)
         let txId = try XCTUnwrap(UInt64(txIdString))
@@ -387,7 +393,7 @@ final class StoreKitSessionIntegrationTests: XCTestCase {
             "Queued purchase must remain unfinished in StoreKit until server accepts it"
         )
 
-        // Recover backend and let retry deadline become due, then drain.
+        // Recover backend, make queued item due deterministically without a hardcoded sleep, then drain.
         mockClient.postReceiptHandler = { [self] _ in
             AppActorReceiptPostResponse(
                 status: "ok",
@@ -406,19 +412,21 @@ final class StoreKitSessionIntegrationTests: XCTestCase {
             )
         }
 
-        try await Task.sleep(nanoseconds: 1_700_000_000)
+        var queuedItem = try XCTUnwrap(queueStore.snapshot().first { $0.transactionId == txIdString })
+        queuedItem.nextRetryAt = Date(timeIntervalSinceNow: -1)
+        queueStore.update(queuedItem)
+
         let refreshed = try await appactor.drainReceiptQueueAndRefreshCustomer()
 
         XCTAssertTrue(refreshed.hasActiveEntitlement("pro"))
         XCTAssertFalse(refreshed.isComputedOffline)
         XCTAssertEqual(queueStore.pendingCount(), 0)
-        XCTAssertGreaterThanOrEqual(mockClient.postReceiptCalls.count, 2)
+        XCTAssertEqual(mockClient.postReceiptCalls.count, 2)
 
-        let unfinishedAfterDrain = await unfinishedTransactionIDs()
-        XCTAssertFalse(
-            unfinishedAfterDrain.contains(txId),
-            "Transaction must be finished once drain succeeds"
-        )
+        let finishedAfterDrain = await waitUntil {
+            !(await self.unfinishedTransactionIDs().contains(txId))
+        }
+        XCTAssertTrue(finishedAfterDrain, "Transaction must be finished once drain succeeds")
     }
 
     // MARK: - 4. Restore Purchases Collects Real Transaction.currentEntitlements
@@ -430,7 +438,12 @@ final class StoreKitSessionIntegrationTests: XCTestCase {
         mockClient.postRestoreHandler = { [self] request in
             XCTAssertEqual(request.appUserId, "sk_restore_user")
             XCTAssertEqual(request.sourceIntent, "restore")
-            XCTAssertTrue(request.transactions.contains(where: { $0.transactionId == String(boughtTx.id) }))
+            let restoredItem = try XCTUnwrap(
+                request.transactions.first(where: { $0.transactionId == String(boughtTx.id) })
+            )
+            XCTAssertEqual(restoredItem.jwsRepresentation.split(separator: ".").count, 3)
+            let payload = try XCTUnwrap(AppActorASATransactionSupport.decodeJWSPayload(restoredItem.jwsRepresentation))
+            XCTAssertEqual(payload["productId"] as? String, ProductID.monthly)
             return AppActorRestoreResult(
                 customerInfo: makeActiveProCustomerInfo(appUserId: request.appUserId, productId: ProductID.monthly),
                 restoredCount: request.transactions.count,
@@ -447,11 +460,10 @@ final class StoreKitSessionIntegrationTests: XCTestCase {
         XCTAssertTrue(appactor.customerInfo.hasActiveEntitlement("pro"))
         XCTAssertEqual(mockClient.postRestoreCalls.count, 1)
 
-        let unfinishedAfterRestore = await unfinishedTransactionIDs()
-        XCTAssertFalse(
-            unfinishedAfterRestore.contains(boughtTx.id),
-            "Recorded restored transaction should be finished"
-        )
+        let finishedAfterRestore = await waitUntil {
+            !(await self.unfinishedTransactionIDs().contains(boughtTx.id))
+        }
+        XCTAssertTrue(finishedAfterRestore, "Recorded restored transaction should be finished")
     }
 
     // MARK: - 5. Quiet syncPurchases() Without AppStore.sync()
@@ -485,7 +497,10 @@ final class StoreKitSessionIntegrationTests: XCTestCase {
             XCTAssertEqual(request.sourceIntent, "sync")
             XCTAssertEqual(request.transactionId, String(boughtTx.id))
             XCTAssertEqual(request.productId, ProductID.lifetime)
-            XCTAssertNotNil(request.signedTransactionInfo)
+            let jws = try XCTUnwrap(request.signedTransactionInfo)
+            XCTAssertEqual(jws.split(separator: ".").count, 3)
+            let payload = try XCTUnwrap(AppActorASATransactionSupport.decodeJWSPayload(jws))
+            XCTAssertEqual(payload["productId"] as? String, ProductID.lifetime)
 
             return AppActorReceiptPostResponse(
                 status: "ok",
@@ -530,22 +545,24 @@ final class StoreKitSessionIntegrationTests: XCTestCase {
         let revocationSynced = expectation(description: "Revoked transaction processed and customer info refreshed")
         var fulfilled = false
 
+        var sawRevokedJWS = false
+
         mockClient.postReceiptHandler = { request in
-            if let jws = request.signedTransactionInfo,
-               let payload = AppActorASATransactionSupport.decodeJWSPayload(jws),
-               payload["revocationDate"] != nil {
-                return AppActorReceiptPostResponse(
-                    status: "permanent_error",
-                    error: AppActorReceiptErrorInfo(code: "REVOKED_TRANSACTION", message: "Transaction revoked"),
-                    requestId: "req_revoked",
-                    finishTransaction: true,
-                    signatureVerified: true
-                )
+            guard let jws = request.signedTransactionInfo else {
+                XCTFail("Expected signedTransactionInfo on post-refund receipt")
+                return AppActorReceiptPostResponse(status: "ok", requestId: "req_missing_jws")
             }
+            XCTAssertEqual(jws.split(separator: ".").count, 3)
+            let payload = AppActorASATransactionSupport.decodeJWSPayload(jws)
+            XCTAssertEqual(request.transactionId, txIdString)
+            XCTAssertEqual(request.productId, ProductID.monthly)
+            XCTAssertNotNil(payload?["revocationDate"], "Refunded transaction JWS must contain revocationDate")
+            sawRevokedJWS = true
+
             return AppActorReceiptPostResponse(
-                status: "ok",
-                customer: AppActorCustomerDTO(entitlements: [:], subscriptions: [:]),
-                requestId: "req_fallback",
+                status: "permanent_error",
+                error: AppActorReceiptErrorInfo(code: "REVOKED_TRANSACTION", message: "Transaction revoked"),
+                requestId: "req_revoked",
                 finishTransaction: true,
                 signatureVerified: true
             )
@@ -571,8 +588,14 @@ final class StoreKitSessionIntegrationTests: XCTestCase {
 
         await fulfillment(of: [revocationSynced], timeout: 10.0)
 
+        XCTAssertTrue(sawRevokedJWS, "TransactionWatcher/pipeline must forward revoked JWS receipt to backend")
         XCTAssertFalse(appactor.customerInfo.hasActiveEntitlement("pro"))
         XCTAssertGreaterThanOrEqual(mockClient.getCustomerCalls.count, 1)
+
+        let finishedAfterRevocation = await waitUntil {
+            await self.unfinishedTransactionIDs().isEmpty
+        }
+        XCTAssertTrue(finishedAfterRevocation, "Revoked transaction should be finished cleanly")
 
         var currentEntitlementIds: [UInt64] = []
         for await result in Transaction.currentEntitlements {
@@ -596,6 +619,10 @@ final class StoreKitSessionIntegrationTests: XCTestCase {
             XCTAssertEqual(request.appUserId, "sk_ask_to_buy_user")
             XCTAssertEqual(request.productId, ProductID.monthly)
             XCTAssertEqual(request.clientDeliverySource, "transaction_updates")
+            let jws = try XCTUnwrap(request.signedTransactionInfo)
+            XCTAssertEqual(jws.split(separator: ".").count, 3)
+            let payload = try XCTUnwrap(AppActorASATransactionSupport.decodeJWSPayload(jws))
+            XCTAssertEqual(payload["productId"] as? String, ProductID.monthly)
             return AppActorReceiptPostResponse(
                 status: "ok",
                 customer: makeActiveProCustomerDTO(productId: ProductID.monthly),
@@ -638,7 +665,9 @@ final class StoreKitSessionIntegrationTests: XCTestCase {
         XCTAssertTrue(appactor.customerInfo.hasActiveEntitlement("pro"))
         XCTAssertEqual(mockClient.postReceiptCalls.count, 1)
 
-        let unfinishedAfterApproval = await unfinishedTransactionIDs()
-        XCTAssertTrue(unfinishedAfterApproval.isEmpty, "Approved Ask-to-Buy transaction should be finished")
+        let finishedAfterApproval = await waitUntil {
+            await self.unfinishedTransactionIDs().isEmpty
+        }
+        XCTAssertTrue(finishedAfterApproval, "Approved Ask-to-Buy transaction should be finished")
     }
 }
