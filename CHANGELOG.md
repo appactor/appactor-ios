@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.4
+
+- Changed: simplified Apple Search Ads (ASA) attribution to a server-authoritative flow via `POST /v1/asa/attribution`, removing client-side `api-adservices.apple.com` lookups and the `/v1/asa/purchase-event` retry queue.
+- Added: `unresolved` attribution status and `resolutionSource` / `adId` / `clickDate` / `impressionDate` DTO fields, plus `503 Retry-After` parsing for ASA retries.
+- Fixed: hardened `reset()` / `invalidate()` cancellation handling and fixed `AppActorTransactionWatcher.start()` `async` listener attachment race with `Transaction.updates`.
+- Added: `StoreKitTestHost` StoreKit 2 integration test suite.
+
 ## 0.2.3
 
 - Changed: `AppActorEntitlementInfo.isActive` and `AppActorSubscriptionInfo.isActive` evaluate dynamically against the calibrated clock; offline disk cache uses a 3-day grace window, Keychain-backed AES-GCM authentication, and strict `appAccountToken` / unexpired / `!isUpgraded` StoreKit 2 isolation across users.

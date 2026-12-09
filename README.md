@@ -23,14 +23,14 @@ AppActor handles in-app purchases, subscriptions, and entitlements so you can fo
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/appactor/appactor-ios.git", from: "0.2.3")
+    .package(url: "https://github.com/appactor/appactor-ios.git", from: "0.2.4")
 ]
 ```
 
 ### CocoaPods
 
 ```ruby
-pod 'AppActor', '~> 0.2.3'
+pod 'AppActor', '~> 0.2.4'
 ```
 
 ## Quick Start
