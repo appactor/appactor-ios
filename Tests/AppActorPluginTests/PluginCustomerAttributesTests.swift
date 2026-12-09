@@ -95,10 +95,6 @@ private final class PluginAttributesTestClient: AppActorPaymentClientProtocol, @
     func postASAAttribution(_ request: AppActorASAAttributionRequest) async throws -> AppActorASAAttributionResponseDTO {
         fatalError("unused")
     }
-
-    func postASAPurchaseEvent(_ request: AppActorASAPurchaseEventRequest) async throws -> AppActorASAPurchaseEventResponseDTO {
-        fatalError("unused")
-    }
 }
 
 @MainActor

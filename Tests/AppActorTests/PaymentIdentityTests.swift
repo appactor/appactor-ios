@@ -164,7 +164,6 @@ final class PaymentIdentityTests: XCTestCase {
         appactor.asaManager = AppActorASAManager(
             client: mockClient,
             storage: storage,
-            eventStore: InMemoryASAEventStore(),
             tokenProvider: MockASATokenProvider(),
             options: AppActorASAOptions(),
             sdkVersion: "1.0.0-test"
@@ -242,7 +241,6 @@ final class PaymentIdentityTests: XCTestCase {
         appactor.asaManager = AppActorASAManager(
             client: mockClient,
             storage: storage,
-            eventStore: InMemoryASAEventStore(),
             tokenProvider: MockASATokenProvider(),
             options: AppActorASAOptions(),
             sdkVersion: "1.0.0-test"

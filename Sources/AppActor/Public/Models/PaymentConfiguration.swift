@@ -159,14 +159,14 @@ public struct AppActorPaymentConfiguration: Sendable {
 /// Configuration for Apple Search Ads attribution tracking.
 public struct AppActorASAOptions: Sendable {
 
-    /// Automatically track StoreKit 2 purchase events for ASA attribution linking.
-    /// Default `true`.
+    /// Retained for API and cross-platform plugin compatibility; no-op.
+    /// Purchase attribution is handled server-side via verified StoreKit transactions
+    /// in the main receipt pipeline. Default `true`.
     public var autoTrackPurchases: Bool
 
-    /// Track purchase events in sandbox/StoreKit Testing environments.
-    /// Default `false`. When `false`, ASA purchase event enqueue is skipped for
-    /// non-production transactions (sandbox, Xcode, simulator).
-    /// Set to `true` during development if you want to verify the ASA pipeline end-to-end.
+    /// Retained for API and cross-platform plugin compatibility; no-op.
+    /// Purchase attribution is handled server-side via verified StoreKit transactions
+    /// in the main receipt pipeline. Default `false`.
     public var trackInSandbox: Bool
 
     /// Enable verbose ASA-specific debug logging. Default `false`.

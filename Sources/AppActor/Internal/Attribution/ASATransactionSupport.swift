@@ -1,7 +1,7 @@
 import Foundation
 import StoreKit
 
-/// Resolved transaction environment used by both the receipt pipeline and ASA gating.
+/// Resolved transaction environment used by the receipt pipeline.
 enum AppActorTransactionEnvironment: String, Sendable {
     case production
     case sandbox
@@ -51,7 +51,7 @@ enum AppActorTransactionReason: String, Sendable {
     }
 }
 
-/// Shared StoreKit/JWS helpers used by the receipt pipeline and ASA attribution logic.
+/// Shared StoreKit/JWS helpers used by the receipt pipeline.
 enum AppActorASATransactionSupport {
 
     static func decodeJWSPayload(_ jws: String) -> [String: Any]? {
@@ -135,31 +135,6 @@ enum AppActorASATransactionSupport {
         return .unknown
     }
 
-    static func isEligibleForASAPurchaseEvent(
-        source: AppActorPaymentQueueItem.Source,
-        isRevoked: Bool,
-        ownershipType: Transaction.OwnershipType,
-        environment: AppActorTransactionEnvironment,
-        reason: AppActorTransactionReason,
-        trackInSandbox: Bool
-    ) -> Bool {
-        guard !isRevoked else { return false }
-        guard ownershipType == .purchased else { return false }
-
-        if !trackInSandbox && (environment == .sandbox || environment == .unknown) {
-            return false
-        }
-
-        switch source {
-        case .purchase:
-            return true
-        case .restore:
-            return false
-        case .transactionUpdates, .sweep:
-            return reason == .purchase
-        }
-    }
-
     private static func stringValue(in payload: [String: Any]?, key: String) -> String? {
         switch payload?[key] {
         case let string as String:
@@ -168,53 +143,6 @@ enum AppActorASATransactionSupport {
             return nsString as String
         default:
             return nil
-        }
-    }
-
-    /// Evaluates ASA purchase-event eligibility and dispatches enqueue/flush off the calling hot loop.
-    static func schedulePurchaseEventIfEligible(
-        asaManager: AppActorASAManager?,
-        transaction: Transaction,
-        jwsPayload: [String: Any]?,
-        source: AppActorPaymentQueueItem.Source,
-        appUserId: String,
-        trackInSandbox: Bool,
-        environment: AppActorTransactionEnvironment? = nil
-    ) {
-        guard let asaManager else { return }
-        let resolvedEnvironment = environment ?? resolveEnvironment(for: transaction, jwsPayload: jwsPayload)
-        let reason = resolveReason(for: transaction, jwsPayload: jwsPayload)
-        guard isEligibleForASAPurchaseEvent(
-            source: source,
-            isRevoked: transaction.revocationDate != nil,
-            ownershipType: transaction.ownershipType,
-            environment: resolvedEnvironment,
-            reason: reason,
-            trackInSandbox: trackInSandbox
-        ) else {
-            return
-        }
-
-        let productId = transaction.productID
-        let transactionId = String(transaction.id)
-        let originalTransactionId = String(transaction.originalID)
-        let purchaseDate = transaction.purchaseDate
-        var countryCode: String? = nil
-        if #available(iOS 17.0, macOS 14.0, *) {
-            countryCode = transaction.storefrontCountryCode
-        }
-        let codablePayload = jwsPayload?.asAnyCodable
-
-        Task.detached(priority: .utility) {
-            await asaManager.enqueuePurchaseEventCodable(
-                userId: appUserId,
-                productId: productId,
-                transactionId: transactionId,
-                originalTransactionId: originalTransactionId,
-                purchaseDate: purchaseDate,
-                countryCode: countryCode,
-                storekit2Json: codablePayload
-            )
         }
     }
 }

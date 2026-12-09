@@ -161,19 +161,6 @@ extension AppActor {
 
                     let jws = verificationResult.jwsRepresentation
                     let jwsPayload = AppActorASATransactionSupport.decodeJWSPayload(jws)
-                    if let asaManager {
-                        let asaOpts = await asaManager.asaOptionsSnapshot
-                        if asaOpts.autoTrackPurchases {
-                            AppActorASATransactionSupport.schedulePurchaseEventIfEligible(
-                                asaManager: asaManager,
-                                transaction: transaction,
-                                jwsPayload: jwsPayload,
-                                source: .purchase,
-                                appUserId: purchaseAppUserId,
-                                trackInSandbox: asaOpts.trackInSandbox
-                            )
-                        }
-                    }
 
                     let item = AppActorPaymentProcessor.makePaymentQueueItem(
                         from: transaction,

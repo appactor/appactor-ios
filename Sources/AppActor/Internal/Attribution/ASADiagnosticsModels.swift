@@ -17,6 +17,7 @@ public struct AppActorASADiagnostics: Sendable {
     public let attributionCompleted: Bool
 
     /// Number of purchase events waiting to be flushed to the server.
+    /// Retained for compatibility; always `0` because purchase attribution is handled server-side.
     public let pendingPurchaseEventCount: Int
 
     /// Whether ASA debug mode is enabled.

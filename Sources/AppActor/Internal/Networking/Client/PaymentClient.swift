@@ -22,7 +22,6 @@ protocol AppActorPaymentClientProtocol: Sendable {
 
     // ASA (Apple Search Ads)
     func postASAAttribution(_ request: AppActorASAAttributionRequest) async throws -> AppActorASAAttributionResponseDTO
-    func postASAPurchaseEvent(_ request: AppActorASAPurchaseEventRequest) async throws -> AppActorASAPurchaseEventResponseDTO
 }
 
 // MARK: - Live Client
@@ -534,14 +533,8 @@ final class AppActorPaymentClient: AppActorPaymentClientProtocol, Sendable {
         try await postASA(path: "/v1/asa/attribution", body: request)
     }
 
-    func postASAPurchaseEvent(
-        _ request: AppActorASAPurchaseEventRequest
-    ) async throws -> AppActorASAPurchaseEventResponseDTO {
-        try await postASA(path: "/v1/asa/purchase-event", body: request)
-    }
-
-    /// Fire-and-forget style POST for ASA endpoints.
-    /// Single attempt — retry is managed by ASAManager persistence queue.
+    /// Fire-and-forget style POST for ASA attribution.
+    /// Single attempt — retry is managed by ASAManager.
     /// ASA responses use flat `{ status, ... }` format (not the standard `{ data, requestId }` envelope).
     private func postASA<Body: Encodable, Response: Decodable>(
         path: String,
@@ -1026,13 +1019,15 @@ final class AppActorPaymentClient: AppActorPaymentClientProtocol, Sendable {
 
                 default:
                     // 5xx — retry
-                    lastError = makeServerError(
+                    let serverError = makeServerError(
                         statusCode: http.statusCode,
                         data: data,
                         http: http,
                         requestId: requestId,
                         signatureVerified: signatureVerified
                     )
+                    retryAfterOverride = serverError.retryAfterSeconds
+                    lastError = serverError
                     Log.network.warn("\(http.statusCode) \(Self.loggedPath(path)), retrying…")
                     continue
                 }
@@ -1082,7 +1077,8 @@ final class AppActorPaymentClient: AppActorPaymentClientProtocol, Sendable {
     ///   resolves the retry delay from the `Retry-After` header, falling back to the envelope.
     /// - 400..<500 → uses envelope `code`/`message` verbatim (no defaults), carrying `scope`
     ///   and `retryAfterSeconds` from the envelope.
-    /// - default (incl. 5xx) → defaults `code` to `INTERNAL_ERROR`; no `scope`/`retryAfter`.
+    /// - default (incl. 5xx) → defaults `code` to `INTERNAL_ERROR` and resolves the retry delay
+    ///   from the `Retry-After` header, falling back to the envelope; no `scope`.
     private func makeServerError(
         statusCode: Int,
         data: Data,
@@ -1120,12 +1116,15 @@ final class AppActorPaymentClient: AppActorPaymentClientProtocol, Sendable {
             )
 
         default:
+            let retryAfter = parseRetryAfterHeader(http.value(forHTTPHeaderField: "Retry-After"))
+                ?? errorInfo?.retryAfterSeconds
             return AppActorError.serverError(
                 httpStatus: statusCode,
                 code: errorInfo?.code ?? "INTERNAL_ERROR",
                 message: errorInfo?.message,
                 details: errorInfo?.details,
                 requestId: requestId,
+                retryAfterSeconds: retryAfter,
                 isSignatureVerified: signatureVerified
             )
         }

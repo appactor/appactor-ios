@@ -26,7 +26,6 @@ final class MockPaymentClient: AppActorPaymentClientProtocol, @unchecked Sendabl
 
     // ASA handlers
     var attributionHandler: ((AppActorASAAttributionRequest) async throws -> AppActorASAAttributionResponseDTO)?
-    var purchaseEventHandler: ((AppActorASAPurchaseEventRequest) async throws -> AppActorASAPurchaseEventResponseDTO)?
 
     // MARK: - Call Tracking (thread-safe)
 
@@ -76,9 +75,6 @@ final class MockPaymentClient: AppActorPaymentClientProtocol, @unchecked Sendabl
 
     private var _attributionCalls: [AppActorASAAttributionRequest] = []
     var attributionCalls: [AppActorASAAttributionRequest] { queue.sync { _attributionCalls } }
-
-    private var _purchaseEventCalls: [AppActorASAPurchaseEventRequest] = []
-    var purchaseEventCalls: [AppActorASAPurchaseEventRequest] { queue.sync { _purchaseEventCalls } }
 
 
     // MARK: - Protocol Implementation
@@ -246,13 +242,5 @@ final class MockPaymentClient: AppActorPaymentClientProtocol, @unchecked Sendabl
                 supplyPlacement: nil
             )
         )
-    }
-
-    func postASAPurchaseEvent(_ request: AppActorASAPurchaseEventRequest) async throws -> AppActorASAPurchaseEventResponseDTO {
-        queue.sync { _purchaseEventCalls.append(request) }
-        if let handler = purchaseEventHandler {
-            return try await handler(request)
-        }
-        return AppActorASAPurchaseEventResponseDTO(status: "ok", eventId: "evt_\(UUID().uuidString.prefix(8))")
     }
 }

@@ -2,8 +2,6 @@ import XCTest
 @testable import AppActor
 @testable import AppActorPlugin
 
-private struct PluginASATestError: Error {}
-
 private final class PluginASATestStorage: AppActorPaymentStorage, @unchecked Sendable {
     private var store: [String: String] = [:]
     private let lock = NSLock()
@@ -31,54 +29,8 @@ private final class PluginASATestStorage: AppActorPaymentStorage, @unchecked Sen
     }
 }
 
-private final class PluginASATestEventStore: AppActorASAEventStoreProtocol, @unchecked Sendable {
-    private var events: [AppActorASAStoredEvent] = []
-    private let lock = NSLock()
-
-    func enqueue(_ event: AppActorASAStoredEvent) {
-        lock.lock()
-        defer { lock.unlock() }
-        events.append(event)
-    }
-
-    func pending() -> [AppActorASAStoredEvent] {
-        lock.lock()
-        defer { lock.unlock() }
-        return events
-    }
-
-    func remove(id: String) {
-        lock.lock()
-        defer { lock.unlock() }
-        events.removeAll { $0.id == id }
-    }
-
-    func update(_ event: AppActorASAStoredEvent) {
-        lock.lock()
-        defer { lock.unlock() }
-        guard let index = events.firstIndex(where: { $0.id == event.id }) else { return }
-        events[index] = event
-    }
-
-    func clear() {
-        lock.lock()
-        defer { lock.unlock() }
-        events.removeAll()
-    }
-
-    func count() -> Int {
-        lock.lock()
-        defer { lock.unlock() }
-        return events.count
-    }
-}
-
 private struct PluginASATestTokenProvider: AppActorASATokenProviderProtocol {
     func attributionToken() async -> AppActorASATokenResult { .unavailable }
-
-    func fetchAppleAttribution(token: String) async -> AppActorASAAppleAttributionResult {
-        .error(PluginASATestError())
-    }
 }
 
 private struct PluginASATestClient: AppActorPaymentClientProtocol {
@@ -95,8 +47,26 @@ private struct PluginASATestClient: AppActorPaymentClientProtocol {
     func patchAttribution(appUserId: String, request: AppActorUpdateAttributionRequest) async throws -> AppActorMutationResult { fatalError("unused in PluginASATests") }
     func evaluateExperiments(appUserId: String, appVersion: String?, country: String?) async throws -> AppActorExperimentsEvaluateFetchResult { fatalError("unused in PluginASATests") }
     func postExperimentExposure(appUserId: String, request: AppActorExperimentExposureRequestDTO) async throws -> Bool { fatalError("unused in PluginASATests") }
-    func postASAAttribution(_ request: AppActorASAAttributionRequest) async throws -> AppActorASAAttributionResponseDTO { fatalError("unused in PluginASATests") }
-    func postASAPurchaseEvent(_ request: AppActorASAPurchaseEventRequest) async throws -> AppActorASAPurchaseEventResponseDTO { fatalError("unused in PluginASATests") }
+    func postASAAttribution(_ request: AppActorASAAttributionRequest) async throws -> AppActorASAAttributionResponseDTO {
+        AppActorASAAttributionResponseDTO(
+            status: "ok",
+            attribution: AppActorASAAttributionResultDTO(
+                attributionStatus: "organic",
+                appleOrgId: nil,
+                campaignId: nil,
+                campaignName: nil,
+                adGroupId: nil,
+                adGroupName: nil,
+                keywordId: nil,
+                keywordName: nil,
+                creativeSetId: nil,
+                conversionType: nil,
+                claimType: nil,
+                region: nil,
+                supplyPlacement: nil
+            )
+        )
+    }
 }
 
 @MainActor
@@ -119,6 +89,50 @@ final class PluginASATests: XCTestCase {
         XCTAssertEqual(request.autoTrackPurchases, false)
         XCTAssertEqual(request.trackInSandbox, true)
         XCTAssertEqual(request.debugMode, true)
+    }
+
+    func testEnableASATrackingThroughPluginPreservesDiagnosticsSchema() async throws {
+        let appActor = AppActor.shared
+        let storage = PluginASATestStorage()
+        let config = AppActorPaymentConfiguration(apiKey: "pk_test_plugin_asa")
+        appActor.configureForTesting(config: config, client: PluginASATestClient(), storage: storage)
+        defer {
+            appActor.asaTask?.cancel()
+            appActor.asaTask = nil
+            appActor.asaManager = nil
+            appActor.paymentConfig = nil
+            appActor.paymentStorage = nil
+            appActor.paymentClient = nil
+            appActor.paymentETagManager = nil
+            appActor.offeringsManager = nil
+            appActor.customerManager = nil
+            appActor.remoteConfigManager = nil
+            appActor.experimentManager = nil
+            appActor.paymentProcessor = nil
+            appActor.transactionWatcher = nil
+            appActor.paymentQueueStore = nil
+            appActor.isBootstrapComplete = false
+            appActor.paymentLifecycle = .idle
+        }
+
+        let enableJson = await AppActorPlugin.shared.execute(
+            method: "enable_apple_search_ads_tracking",
+            withJson: #"{"auto_track_purchases":false,"track_in_sandbox":true,"debug_mode":true}"#
+        )
+        let enableEnvelope = try parseEnvelope(enableJson)
+        XCTAssertNotNil(enableEnvelope["success"])
+
+        await appActor.asaTask?.value
+
+        let diagJson = await AppActorPlugin.shared.execute(method: "get_asa_diagnostics", withJson: "{}")
+        let diagEnvelope = try parseEnvelope(diagJson)
+        let success = try XCTUnwrap(diagEnvelope["success"] as? [String: Any])
+
+        XCTAssertEqual(success["attribution_completed"] as? Bool, true)
+        XCTAssertEqual(success["pending_purchase_event_count"] as? Int, 0)
+        XCTAssertEqual(success["debug_mode"] as? Bool, true)
+        XCTAssertEqual(success["auto_track_purchases"] as? Bool, false)
+        XCTAssertEqual(success["track_in_sandbox"] as? Bool, true)
     }
 
     func testGetASADiagnosticsReturnsNullWhenNotConfigured() async throws {
@@ -146,7 +160,6 @@ final class PluginASATests: XCTestCase {
         }
 
         appActor.asaManager = makeASAManager(
-            pendingPurchaseEventCount: 2,
             options: AppActorASAOptions(
                 autoTrackPurchases: false,
                 trackInSandbox: true,
@@ -160,13 +173,13 @@ final class PluginASATests: XCTestCase {
         let success = try XCTUnwrap(envelope["success"] as? [String: Any])
 
         XCTAssertEqual(success["attribution_completed"] as? Bool, true)
-        XCTAssertEqual(success["pending_purchase_event_count"] as? Int, 2)
+        XCTAssertEqual(success["pending_purchase_event_count"] as? Int, 0)
         XCTAssertEqual(success["debug_mode"] as? Bool, true)
         XCTAssertEqual(success["auto_track_purchases"] as? Bool, false)
         XCTAssertEqual(success["track_in_sandbox"] as? Bool, true)
     }
 
-    func testGetPendingASAPurchaseEventCountReturnsCount() async throws {
+    func testGetPendingASAPurchaseEventCountReturnsZero() async throws {
         let appActor = AppActor.shared
         let originalManager = appActor.asaManager
 
@@ -174,7 +187,7 @@ final class PluginASATests: XCTestCase {
             appActor.asaManager = originalManager
         }
 
-        appActor.asaManager = makeASAManager(pendingPurchaseEventCount: 3)
+        appActor.asaManager = makeASAManager()
 
         let json = await AppActorPlugin.shared.execute(
             method: "get_pending_asa_purchase_event_count",
@@ -182,7 +195,7 @@ final class PluginASATests: XCTestCase {
         )
         let envelope = try parseEnvelope(json)
 
-        XCTAssertEqual(envelope["success"] as? Int, 3)
+        XCTAssertEqual(envelope["success"] as? Int, 0)
     }
 
     func testASAInstallStateRequestsReturnBooleans() async throws {
@@ -203,7 +216,6 @@ final class PluginASATests: XCTestCase {
     }
 
     private func makeASAManager(
-        pendingPurchaseEventCount: Int,
         options: AppActorASAOptions = AppActorASAOptions(),
         attributionCompleted: Bool = false
     ) -> AppActorASAManager {
@@ -211,34 +223,9 @@ final class PluginASATests: XCTestCase {
         storage.set("user_123", forKey: AppActorPaymentStorageKey.appUserId)
         storage.setAsaAttributionCompleted(attributionCompleted)
 
-        let eventStore = PluginASATestEventStore()
-        for index in 0..<pendingPurchaseEventCount {
-            let request = AppActorASAPurchaseEventRequest(
-                userId: "user_123",
-                productId: "product_\(index)",
-                transactionId: nil,
-                originalTransactionId: nil,
-                purchaseDate: "2025-01-01T00:00:00Z",
-                countryCode: nil,
-                storekit2Json: nil,
-                appVersion: "1.0.0",
-                osVersion: "18.0",
-                libVersion: "1.0.0"
-            )
-            eventStore.enqueue(
-                AppActorASAStoredEvent(
-                    id: "event_\(index)",
-                    request: request,
-                    retryCount: 0,
-                    createdAt: Date()
-                )
-            )
-        }
-
         return AppActorASAManager(
             client: PluginASATestClient(),
             storage: storage,
-            eventStore: eventStore,
             tokenProvider: PluginASATestTokenProvider(),
             options: options,
             sdkVersion: "1.0.0"

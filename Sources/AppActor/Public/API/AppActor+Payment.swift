@@ -288,9 +288,11 @@ extension AppActor {
         if let manager = offeringsManager {
             Task { await manager.setBackground(false) }
         }
-        foregroundTask?.cancel()
-        foregroundTask = Task { [weak self] in
-            guard let self else { return }
+        let superseded = foregroundTask
+        superseded?.cancel()
+        foregroundTask = Task { @MainActor [weak self] in
+            _ = await superseded?.value
+            guard let self, !Task.isCancelled, self.paymentLifecycle == .configured else { return }
             await self.runForegroundMaintenance()
         }
         Log.sdk.debug("App became active — offerings TTL set to 5m, running foreground sync")
@@ -328,10 +330,8 @@ extension AppActor {
         // Retry deferred ASA work using the current local app user ID.
         if let asaManager = self.asaManager {
             await asaManager.performAttributionIfNeeded()
-            guard !Task.isCancelled else { return }
-            await asaManager.flushPendingPurchaseEvents()
         }
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled, paymentLifecycle == .configured else { return }
 
         // Throttled unfinished sweep on foreground return so missed/external transactions are surfaced
         if let watcher = self.transactionWatcher {
@@ -654,16 +654,17 @@ extension AppActor {
 
         // ── Phase 2: Cancel + await all tracked tasks ──
         // The ASA task runs independently after configure completes.
-        // The foreground task runs ASA flush + sync + customer refresh.
+        // The foreground task runs ASA retry + sweep + receipt drain + subscription sync + customer refresh.
         // Cancelling a tracked task doesn't reach the managers' shared fetches it may be waiting
-        // on (see cancelInFlight()), so reset() cancels those too, or the awaits below would last
-        // until their retry cycle ends (about 96 s on a stalled network).
+        // on (see cancelInFlight()), so reset() cancels/invalidates those too, or the awaits below
+        // would last until their retry cycle ends (about 96 s on a stalled network).
         asaTask?.cancel()
         foregroundTask?.cancel()
         paymentContext.startupTask?.cancel()
         stalenessTimerTask?.cancel()
         offeringsPrefetchTask?.cancel()
         profileContextSyncTask?.cancel()
+        await asaManager?.invalidate()
         await customerManager?.cancelInFlight()
         await offeringsManager?.cancelInFlight()
         await asaTask?.value
@@ -712,9 +713,9 @@ extension AppActor {
             storage.remove(forKey: AppActorPaymentStorageKey.lastRequestId)
             storage.clearAppAccountToken()
             storage.setAsaAttributionCompleted(false)
-            storage.clearAsaSentOriginalTransactionIds()
+            storage.remove(forKey: AppActorPaymentStorageKey.asaSentOriginalTransactionIds)
             storage.remove(forKey: AppActorPaymentStorageKey.asaInstallDate)
-            storage.clearAsaTokenOnlyAttempts()
+            storage.remove(forKey: AppActorPaymentStorageKey.asaTokenOnlyAttempts)
             storage.remove(forKey: AppActorPaymentStorageKey.customerAttributesQueue)
             storage.remove(forKey: AppActorPaymentStorageKey.pendingPurchaseContexts)
             storage.remove(forKey: AppActorPaymentStorageKey.foldedAnonymousAppUser)
@@ -745,7 +746,11 @@ extension AppActor {
         customerAttributesManager.resetToDefaultStorage(clearQueue: true)
 
         AppActorAtomicJSONQueueStore.deletePersistedFile()
-        AppActorASAFileEventStore.deletePersistedFile()
+        for legacyASAFile in ["asa_events.json", "appactor_asa_events.json"] {
+            try? FileManager.default.removeItem(
+                at: AppActorAtomicJSONQueueStore.defaultDirectory.appendingPathComponent(legacyASAFile)
+            )
+        }
         AppActorClock.reset()
 
         // ── Phase 4: State transition complete ──

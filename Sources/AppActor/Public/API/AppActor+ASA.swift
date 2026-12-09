@@ -20,7 +20,7 @@ extension AppActor {
     /// try AppActor.shared.enableAppleSearchAdsTracking()
     /// ```
     ///
-    /// - Parameter options: ASA configuration. Default values enable auto-tracking.
+    /// - Parameter options: ASA configuration (optional; defaults perform server-authoritative install attribution).
     /// - Throws: ``AppActorError/notConfigured`` if the SDK is not configured.
     public func enableAppleSearchAdsTracking(options: AppActorASAOptions = .init()) throws {
         guard paymentLifecycle == .configured,
@@ -38,23 +38,17 @@ extension AppActor {
         let manager = AppActorASAManager(
             client: client,
             storage: storage,
-            eventStore: AppActorASAFileEventStore(),
             options: options,
             sdkVersion: AppActorSDK.version
         )
         self.asaManager = manager
-        Log.attribution.info("📊 ASA tracking enabled (autoTrackPurchases: \(options.autoTrackPurchases))")
+        Log.attribution.info("📊 ASA tracking enabled (debugMode: \(options.debugMode))")
 
-        // Single fire-and-forget task: wire watcher first, then run attribution
-        let watcher = options.autoTrackPurchases ? transactionWatcher : nil
+        // Single fire-and-forget task to perform server-authoritative install attribution
         asaTask = Task { @MainActor in
             guard !Task.isCancelled else { return }
-            if let watcher {
-                await watcher.configureASATracking(manager: manager, trackInSandbox: options.trackInSandbox)
-            }
             let asaStart = CFAbsoluteTimeGetCurrent()
             await manager.performAttributionIfNeeded()
-            await manager.flushPendingPurchaseEvents()
             let elapsed = Int((CFAbsoluteTimeGetCurrent() - asaStart) * 1000)
             Log.attribution.info("  ⏱ ASA: \(elapsed) ms")
         }
@@ -72,11 +66,11 @@ extension AppActor {
 
     /// Number of pending ASA purchase events waiting to be flushed.
     ///
-    /// Returns `0` if ASA is not enabled.
+    /// Retained for public API compatibility. Always returns `0` because purchase
+    /// attribution is derived server-side from verified StoreKit transactions.
     public var pendingASAPurchaseEventCount: Int {
         get async {
-            guard let manager = asaManager else { return 0 }
-            return await manager.pendingPurchaseEventCount()
+            0
         }
     }
 
