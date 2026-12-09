@@ -951,6 +951,168 @@ extension CustomerAttributesTests {
         XCTAssertEqual(bucket.attribution, winter)
     }
 
+    func testDeliveredAnonymousAttributionClearsTargetsStaleQueuedAttributionOnLogIn() async throws {
+        storage.setAppUserId("user_b")
+        let offline = AppActorError.networkError(URLError(.notConnectedToInternet))
+        client.patchAttributesHandler = { _, _ in throw offline }
+        client.patchAttributionHandler = { _, _ in throw offline }
+
+        try await AppActor.shared.updateAttribution(network: "winter_net", campaign: "winter")
+        try await appactor.logOut()
+        await appactor.paymentContext.profileContextSyncTask?.value
+
+        client.patchAttributesHandler = nil
+        client.patchAttributionHandler = nil
+        try await AppActor.shared.updateAttribution(network: "summer_net", campaign: "summer")
+
+        let callsBeforeLogin = client.patchAttributionCalls.count
+        XCTAssertEqual(
+            client.patchAttributionCalls.last?.request.attribution.campaign,
+            "summer"
+        )
+
+        client.loginHandler = { _ in
+            AppActorLoginResult(
+                appUserId: "user_b",
+                customerInfo: AppActorCustomerInfo(appUserId: "user_b"),
+                customerETag: nil,
+                requestId: "req_login",
+                signatureVerified: false
+            )
+        }
+        _ = try await appactor.logIn(newAppUserId: "user_b")
+        await appactor.paymentContext.profileContextSyncTask?.value
+        try await appactor.flushPendingCustomerAttributeWritesForAllUsers()
+
+        let postLoginCalls = Array(client.patchAttributionCalls.dropFirst(callsBeforeLogin))
+        XCTAssertTrue(postLoginCalls.isEmpty)
+        XCTAssertNil(appactor.customerAttributesManager.pendingBucket(appUserId: "user_b"))
+        XCTAssertNil(storage.string(forKey: AppActorPaymentStorageKey.customerAttributesQueue))
+    }
+
+    func testPermanentlyRejectedAnonymousAttributionDoesNotClearTargetsQueuedAttribution() async throws {
+        storage.setAppUserId("user_b")
+        let offline = AppActorError.networkError(URLError(.notConnectedToInternet))
+        client.patchAttributesHandler = { _, _ in throw offline }
+        client.patchAttributionHandler = { _, _ in throw offline }
+
+        try await AppActor.shared.updateAttribution(network: "winter_net", campaign: "winter")
+        try await appactor.logOut()
+        await appactor.paymentContext.profileContextSyncTask?.value
+
+        client.patchAttributesHandler = nil
+        let invalid400 = AppActorError.serverError(
+            httpStatus: 400,
+            code: "BAD_ATTRIBUTION",
+            message: nil,
+            details: nil,
+            requestId: nil
+        )
+        client.patchAttributionHandler = { appUserId, _ in
+            if appUserId != "user_b" { throw invalid400 }
+            return AppActorMutationResult(requestId: nil)
+        }
+        try await AppActor.shared.updateAttribution(network: "bad_net", campaign: "invalid")
+
+        client.patchAttributionHandler = nil
+        let callsBeforeLogin = client.patchAttributionCalls.count
+        client.loginHandler = { _ in
+            AppActorLoginResult(
+                appUserId: "user_b",
+                customerInfo: AppActorCustomerInfo(appUserId: "user_b"),
+                customerETag: nil,
+                requestId: "req_login",
+                signatureVerified: false
+            )
+        }
+        _ = try await appactor.logIn(newAppUserId: "user_b")
+        await appactor.paymentContext.profileContextSyncTask?.value
+        try await appactor.flushPendingCustomerAttributeWritesForAllUsers()
+
+        let postLoginCalls = Array(client.patchAttributionCalls.dropFirst(callsBeforeLogin))
+        XCTAssertEqual(postLoginCalls.map(\.appUserId), ["user_b"])
+        XCTAssertEqual(postLoginCalls.first?.request.attribution.campaign, "winter")
+        XCTAssertNil(appactor.customerAttributesManager.pendingBucket(appUserId: "user_b"))
+    }
+
+    func testLegacy024DeliveredAttributionsSeedsDeliveredUserIdsWhenAnotherBucketHasQueuedAttribution() throws {
+        let queueStorage = InMemoryPaymentStorage()
+        let legacyDeliveredJSON = """
+        {
+          "buckets": {
+            "user_b": {
+              "attributes": {},
+              "unsetAttributeKeys": [],
+              "integrationIdentifiers": {},
+              "unsetIntegrationIdentifierKeys": [],
+              "attribution": { "provider": "custom", "network": "winter_net", "campaign": "winter" },
+              "updatedAt": 1700000000
+            }
+          },
+          "customAttributionSnapshots": {
+            "user_b": { "provider": "custom", "network": "winter_net", "campaign": "winter" },
+            "anon_a": { "provider": "custom", "network": "summer_net", "campaign": "summer" }
+          },
+          "deliveredAttributions": {
+            "anon_a": { "provider": "custom", "network": "summer_net", "campaign": "summer" }
+          }
+        }
+        """
+        queueStorage.set(legacyDeliveredJSON, forKey: AppActorPaymentStorageKey.customerAttributesQueue)
+
+        let reloaded = AppActorCustomerAttributesManager(storage: queueStorage, client: client)
+        reloaded.moveQueuedMutations(from: "anon_a", to: "user_b")
+
+        XCTAssertNil(reloaded.pendingBucket(appUserId: "user_b")?.attribution)
+        XCTAssertTrue(reloaded.pendingUserIds().isEmpty)
+        XCTAssertNil(queueStorage.string(forKey: AppActorPaymentStorageKey.customerAttributesQueue))
+
+        // Also cover older format without deliveredAttributions key (only customAttributionSnapshots).
+        let legacySnapshotOnlyJSON = """
+        {
+          "buckets": {
+            "user_b": {
+              "attributes": {},
+              "unsetAttributeKeys": [],
+              "integrationIdentifiers": {},
+              "unsetIntegrationIdentifierKeys": [],
+              "attribution": { "provider": "custom", "network": "winter_net", "campaign": "winter" },
+              "updatedAt": 1700000000
+            }
+          },
+          "customAttributionSnapshots": {
+            "anon_a": { "provider": "custom", "network": "summer_net", "campaign": "summer" }
+          }
+        }
+        """
+        queueStorage.set(legacySnapshotOnlyJSON, forKey: AppActorPaymentStorageKey.customerAttributesQueue)
+
+        let reloadedSnapshotOnly = AppActorCustomerAttributesManager(storage: queueStorage, client: client)
+        reloadedSnapshotOnly.moveQueuedMutations(from: "anon_a", to: "user_b")
+
+        XCTAssertNil(reloadedSnapshotOnly.pendingBucket(appUserId: "user_b")?.attribution)
+        XCTAssertTrue(reloadedSnapshotOnly.pendingUserIds().isEmpty)
+        XCTAssertNil(queueStorage.string(forKey: AppActorPaymentStorageKey.customerAttributesQueue))
+    }
+
+    func testMultiHopFoldedAttributionClearsTargetsStaleQueuedAttribution() async throws {
+        let queueStorage = InMemoryPaymentStorage()
+        let manager = AppActorCustomerAttributesManager(storage: queueStorage, client: client)
+        let autumn = AppActorAttribution(provider: "custom", campaignName: "autumn")
+        try manager.enqueueAttribution(appUserId: "user_c", attribution: autumn)
+
+        let summer = AppActorAttribution(provider: "custom", campaignName: "summer")
+        try manager.enqueueAttribution(appUserId: "anon_a", attribution: summer)
+        try await manager.flush(appUserId: "anon_a")
+
+        manager.moveQueuedMutations(from: "anon_a", to: "user_b")
+        manager.moveQueuedMutations(from: "user_b", to: "user_c")
+
+        XCTAssertNil(manager.pendingBucket(appUserId: "user_c"))
+        XCTAssertTrue(manager.pendingUserIds().isEmpty)
+        XCTAssertNil(queueStorage.string(forKey: AppActorPaymentStorageKey.customerAttributesQueue))
+    }
+
     func testUnsigned400DoesNotDropQueuedCustomerAttributes() async throws {
         let unsigned400 = AppActorError.serverError(
             httpStatus: 400,
