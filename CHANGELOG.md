@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.0
+
+- Changed (Breaking): removed duplicate static convenience methods on `AppActor` (`AppActor.shared` is now the single API entry point across all public methods).
+- Removed (Breaking): removed the 6 integration ID shortcut helpers (`setAppsflyerID`, `setAppsFlyerID`, `setAdjustID`, `setBranchID`, `setFirebaseAppInstanceID`, `setOneSignalID`) and 6 single-field attribution shortcut helpers (`setMediaSource`, `setCampaign`, `setAdGroup`, `setAd`, `setKeyword`, `setCreative`) from `AppActor` and `AppActorPlugin`; use `setIntegrationIdentifier(_:_:)` and `updateAttribution(_:)` instead.
+- Changed: removed `updateCustomAttribution` / `mergeCustomAttribution` snapshot state and exposed `asaFirstInstallOnDevice` and `asaFirstInstallOnAccount` as `public nonisolated var`.
+- Fixed: preserved anonymous-user attribution precedence (`deliveredAttributionUserIds`) across `logIn(_:)` identity folds so stale queued attribution on the destination account cannot overwrite newer attribution from the folded anonymous user.
+
 ## 0.2.4
 
 - Changed: simplified Apple Search Ads (ASA) attribution to a server-authoritative flow via `POST /v1/asa/attribution`, removing client-side `api-adservices.apple.com` lookups and the `/v1/asa/purchase-event` retry queue.
