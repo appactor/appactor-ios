@@ -221,7 +221,6 @@ private final class MockPluginExperimentClient: AppActorPaymentClientProtocol, @
     func deleteIntegrationIdentifier(appUserId: String, key: String) async throws -> AppActorMutationResult { AppActorMutationResult(requestId: nil) }
     func patchAttribution(appUserId: String, request: AppActorUpdateAttributionRequest) async throws -> AppActorMutationResult { AppActorMutationResult(requestId: nil) }
     func postASAAttribution(_ request: AppActorASAAttributionRequest) async throws -> AppActorASAAttributionResponseDTO { fatalError("unused") }
-    func postASAPurchaseEvent(_ request: AppActorASAPurchaseEventRequest) async throws -> AppActorASAPurchaseEventResponseDTO { fatalError("unused") }
 
     func evaluateExperiments(appUserId: String, appVersion: String?, country: String?) async throws -> AppActorExperimentsEvaluateFetchResult {
         lock.withLock { _evaluateCallsCount += 1 }

@@ -22,7 +22,6 @@ protocol AppActorPaymentClientProtocol: Sendable {
 
     // ASA (Apple Search Ads)
     func postASAAttribution(_ request: AppActorASAAttributionRequest) async throws -> AppActorASAAttributionResponseDTO
-    func postASAPurchaseEvent(_ request: AppActorASAPurchaseEventRequest) async throws -> AppActorASAPurchaseEventResponseDTO
 }
 
 // MARK: - Live Client
@@ -534,14 +533,8 @@ final class AppActorPaymentClient: AppActorPaymentClientProtocol, Sendable {
         try await postASA(path: "/v1/asa/attribution", body: request)
     }
 
-    func postASAPurchaseEvent(
-        _ request: AppActorASAPurchaseEventRequest
-    ) async throws -> AppActorASAPurchaseEventResponseDTO {
-        try await postASA(path: "/v1/asa/purchase-event", body: request)
-    }
-
-    /// Fire-and-forget style POST for ASA endpoints.
-    /// Single attempt — retry is managed by ASAManager persistence queue.
+    /// Fire-and-forget style POST for ASA attribution.
+    /// Single attempt — retry is managed by ASAManager.
     /// ASA responses use flat `{ status, ... }` format (not the standard `{ data, requestId }` envelope).
     private func postASA<Body: Encodable, Response: Decodable>(
         path: String,

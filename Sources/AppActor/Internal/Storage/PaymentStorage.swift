@@ -31,14 +31,11 @@ enum AppActorPaymentStorageKey {
 
     // ASA (Apple Search Ads) keys
     static let asaAttributionCompleted = "appactor_asa_attribution_completed"
-    /// JSON array of originalTransactionIds already sent to ASA backend.
-    /// Provides lifetime dedup — renewals with the same originalTransactionId are skipped
-    /// even after the pending event has been flushed and removed from the event store.
+    /// Legacy key retained only so `reset()` can clean up upgrades from older SDK versions.
     static let asaSentOriginalTransactionIds = "appactor_asa_sent_original_tx_ids"
     /// ISO 8601 timestamp of first SDK initialization for this install.
     static let asaInstallDate = "appactor_asa_install_date"
-    /// Number of times attribution was POSTed with token-only (Apple transient failure).
-    /// Prevents infinite re-posts when Apple API is persistently unavailable.
+    /// Legacy key retained only so `reset()` can clean up upgrades from older SDK versions.
     static let asaTokenOnlyAttempts = "appactor_asa_token_only_attempts"
 
     /// Legacy readiness key from pre-RC-style identity. Cleared on configure/reset.
@@ -301,65 +298,6 @@ extension AppActorPaymentStorage {
         let date = formatter.string(from: Date())
         set(date, forKey: AppActorPaymentStorageKey.asaInstallDate)
         return date
-    }
-
-    // MARK: - ASA Sent Transaction Tracking
-
-    /// Returns the set of originalTransactionIds already sent to the ASA backend.
-    func asaSentOriginalTransactionIds() -> Set<String> {
-        guard let raw = string(forKey: AppActorPaymentStorageKey.asaSentOriginalTransactionIds),
-              !raw.isEmpty else { return [] }
-
-        // JSON array format (starts with "[")
-        if raw.hasPrefix("["),
-           let data = raw.data(using: .utf8),
-           let array = try? JSONDecoder().decode([String].self, from: data) {
-            return Set(array)
-        }
-
-        // Legacy comma-separated migration or corrupt JSON — filter empty tokens.
-        // Will be rewritten as JSON on next markAsaSentOriginalTransactionId() call.
-        let ids = raw.components(separatedBy: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
-        return Set(ids)
-    }
-
-    /// Records an originalTransactionId as sent. Future enqueues with this ID will be skipped.
-    func markAsaSentOriginalTransactionId(_ id: String) {
-        guard !id.isEmpty else { return }
-        var ids = asaSentOriginalTransactionIds()
-        ids.insert(id)
-        if let data = try? JSONEncoder().encode(Array(ids)),
-           let json = String(data: data, encoding: .utf8) {
-            set(json, forKey: AppActorPaymentStorageKey.asaSentOriginalTransactionIds)
-        }
-    }
-
-    /// Checks if an originalTransactionId has already been sent.
-    func isAsaOriginalTransactionIdSent(_ id: String) -> Bool {
-        asaSentOriginalTransactionIds().contains(id)
-    }
-
-    /// Clears all sent originalTransactionIds (used by reset()).
-    func clearAsaSentOriginalTransactionIds() {
-        remove(forKey: AppActorPaymentStorageKey.asaSentOriginalTransactionIds)
-    }
-
-    // MARK: - ASA Token-Only Attempt Tracking
-
-    /// Number of times attribution was sent with token-only (Apple API transient failure).
-    var asaTokenOnlyAttempts: Int {
-        guard let raw = string(forKey: AppActorPaymentStorageKey.asaTokenOnlyAttempts),
-              let value = Int(raw) else { return 0 }
-        return value
-    }
-
-    func incrementAsaTokenOnlyAttempts() {
-        let current = asaTokenOnlyAttempts
-        set(String(current + 1), forKey: AppActorPaymentStorageKey.asaTokenOnlyAttempts)
-    }
-
-    func clearAsaTokenOnlyAttempts() {
-        remove(forKey: AppActorPaymentStorageKey.asaTokenOnlyAttempts)
     }
 
 }

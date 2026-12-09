@@ -90,11 +90,14 @@ final class ASAEnableTests: XCTestCase {
         XCTAssertNotNil(appactor.asaTask)
     }
 
-    // MARK: - Options Propagation
+    // MARK: - Options Propagation & Compatibility
 
-    func testEnableASARespectsOptions() throws {
+    func testEnableASARespectsOptionsAndPendingCountIsZero() async throws {
         let config = AppActorPaymentConfiguration(apiKey: "pk_test_asa_opts")
         appactor.configureForTesting(config: config, client: mockClient, storage: storage)
+
+        let beforeCount = await appactor.pendingASAPurchaseEventCount
+        XCTAssertEqual(beforeCount, 0)
 
         let options = AppActorASAOptions(
             autoTrackPurchases: false,
@@ -104,6 +107,36 @@ final class ASAEnableTests: XCTestCase {
         try appactor.enableAppleSearchAdsTracking(options: options)
 
         XCTAssertNotNil(appactor.asaManager)
+        let afterCount = await appactor.pendingASAPurchaseEventCount
+        XCTAssertEqual(afterCount, 0)
+
+        let diag = await appactor.asaDiagnostics()
+        XCTAssertEqual(diag?.pendingPurchaseEventCount, 0)
+        XCTAssertEqual(diag?.autoTrackPurchases, false)
+        XCTAssertEqual(diag?.trackInSandbox, true)
+        XCTAssertEqual(diag?.debugMode, true)
+    }
+
+    func testResetRemovesLegacyASAKeysAndEventFiles() async throws {
+        let config = AppActorPaymentConfiguration(apiKey: "pk_test_asa_reset")
+        appactor.configureForTesting(config: config, client: mockClient, storage: storage)
+
+        storage.set("[\"orig_1\"]", forKey: AppActorPaymentStorageKey.asaSentOriginalTransactionIds)
+        storage.set("2", forKey: AppActorPaymentStorageKey.asaTokenOnlyAttempts)
+
+        let dir = AppActorAtomicJSONQueueStore.defaultDirectory
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let legacyASAFile1 = dir.appendingPathComponent("asa_events.json")
+        let legacyASAFile2 = dir.appendingPathComponent("appactor_asa_events.json")
+        try Data("[]".utf8).write(to: legacyASAFile1)
+        try Data("[]".utf8).write(to: legacyASAFile2)
+
+        await appactor.reset()
+
+        XCTAssertNil(storage.string(forKey: AppActorPaymentStorageKey.asaSentOriginalTransactionIds))
+        XCTAssertNil(storage.string(forKey: AppActorPaymentStorageKey.asaTokenOnlyAttempts))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: legacyASAFile1.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: legacyASAFile2.path))
     }
 
     func testForegroundRetriesDeferredAttributionAfterLocalIdentityRecovers() async throws {
@@ -115,7 +148,6 @@ final class ASAEnableTests: XCTestCase {
         let manager = AppActorASAManager(
             client: mockClient,
             storage: storage,
-            eventStore: InMemoryASAEventStore(),
             tokenProvider: MockASATokenProvider(),
             options: AppActorASAOptions(autoTrackPurchases: true, debugMode: false),
             sdkVersion: "1.0.0-test"

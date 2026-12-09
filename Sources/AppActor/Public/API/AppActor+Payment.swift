@@ -328,8 +328,6 @@ extension AppActor {
         // Retry deferred ASA work using the current local app user ID.
         if let asaManager = self.asaManager {
             await asaManager.performAttributionIfNeeded()
-            guard !Task.isCancelled else { return }
-            await asaManager.flushPendingPurchaseEvents()
         }
         guard !Task.isCancelled else { return }
 
@@ -712,9 +710,9 @@ extension AppActor {
             storage.remove(forKey: AppActorPaymentStorageKey.lastRequestId)
             storage.clearAppAccountToken()
             storage.setAsaAttributionCompleted(false)
-            storage.clearAsaSentOriginalTransactionIds()
+            storage.remove(forKey: AppActorPaymentStorageKey.asaSentOriginalTransactionIds)
             storage.remove(forKey: AppActorPaymentStorageKey.asaInstallDate)
-            storage.clearAsaTokenOnlyAttempts()
+            storage.remove(forKey: AppActorPaymentStorageKey.asaTokenOnlyAttempts)
             storage.remove(forKey: AppActorPaymentStorageKey.customerAttributesQueue)
             storage.remove(forKey: AppActorPaymentStorageKey.pendingPurchaseContexts)
             storage.remove(forKey: AppActorPaymentStorageKey.foldedAnonymousAppUser)
@@ -745,7 +743,11 @@ extension AppActor {
         customerAttributesManager.resetToDefaultStorage(clearQueue: true)
 
         AppActorAtomicJSONQueueStore.deletePersistedFile()
-        AppActorASAFileEventStore.deletePersistedFile()
+        for legacyASAFile in ["asa_events.json", "appactor_asa_events.json"] {
+            try? FileManager.default.removeItem(
+                at: AppActorAtomicJSONQueueStore.defaultDirectory.appendingPathComponent(legacyASAFile)
+            )
+        }
         AppActorClock.reset()
 
         // ── Phase 4: State transition complete ──

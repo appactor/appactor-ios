@@ -40,8 +40,6 @@ actor AppActorTransactionWatcher {
     private let storage: AppActorPaymentStorage
     private let silentSyncFetcher: any AppActorStoreKitSilentSyncFetcherProtocol
     private var listenerTask: Task<Void, Never>?
-    private var asaManager: AppActorASAManager?
-    private var asaTrackInSandbox = false
     static let foregroundSweepCooldown: TimeInterval = 60
     private var isSweeping = false
     private var lastSweepAt: Date?
@@ -84,21 +82,6 @@ actor AppActorTransactionWatcher {
         self.storage = storage
         self.silentSyncFetcher = silentSyncFetcher
         self.pendingPurchaseContexts = AppActorPendingPurchaseContextBuffer(storage: storage)
-    }
-
-    /// Configures ASA purchase event tracking through the transaction watcher.
-    ///
-    /// When configured, verified transactions processed by the watcher can
-    /// enqueue ASA purchase events when they represent an initial purchase in
-    /// an allowed environment — eliminating the need for manual ASA tracking
-    /// at each call site.
-    ///
-    /// - Parameters:
-    ///   - manager: The ASA manager to enqueue events into.
-    ///   - trackInSandbox: When `true`, sandbox transactions are also tracked.
-    func configureASATracking(manager: AppActorASAManager, trackInSandbox: Bool = false) {
-        self.asaManager = manager
-        self.asaTrackInSandbox = trackInSandbox
     }
 
     /// Starts listening for `Transaction.updates`.
@@ -478,17 +461,5 @@ actor AppActorTransactionWatcher {
             clientPurchaseContext: clientPurchaseContext
         )
         await processor.enqueue(item: item, transaction: transaction)
-
-        // Dispatch ASA tracking off the Transaction.updates / sweep hot loop so network I/O
-        // never stalls transaction delivery. ASAManager deduplicates by originalTransactionId.
-        AppActorASATransactionSupport.schedulePurchaseEventIfEligible(
-            asaManager: asaManager,
-            transaction: transaction,
-            jwsPayload: jwsPayload,
-            source: source,
-            appUserId: appUserId,
-            trackInSandbox: asaTrackInSandbox,
-            environment: environment
-        )
     }
 }

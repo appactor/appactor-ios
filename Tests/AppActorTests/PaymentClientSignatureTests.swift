@@ -558,8 +558,7 @@ final class PaymentClientSignatureTests: XCTestCase {
                     libVersion: "1.0.0",
                     firstInstallOnDevice: true,
                     firstInstallOnAccount: true,
-                    installDate: "2026-12-01",
-                    asaAttributionResponse: nil
+                    installDate: "2026-12-01"
                 )
             )
             XCTFail("Expected unsigned 400 ASA error")
