@@ -740,7 +740,7 @@ final class ASADiagnosticsTests: XCTestCase {
 
     @MainActor
     func testKeychainFirstInstallAccessorsReturnBooleans() {
-        _ = AppActor.asaFirstInstallOnDevice
-        _ = AppActor.asaFirstInstallOnAccount
+        _ = AppActor.shared.asaFirstInstallOnDevice
+        _ = AppActor.shared.asaFirstInstallOnAccount
     }
 }

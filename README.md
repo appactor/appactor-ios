@@ -97,9 +97,9 @@ collection, call `collectDeviceIdentifiers()`, which includes the same profile
 context and may also send `$idfv` on supported iOS devices. The host app is
 responsible for the matching App Store privacy disclosure when it opts in.
 
-Integration identifiers (`setAppsflyerID`, `setAdjustID`, custom integration
-IDs) and acquisition helpers (`updateAttribution`, `setCampaign`, etc.) stay on
-their integration/attribution endpoints; they are not written through
+Integration identifiers (`AppActor.shared.setIntegrationIdentifier(...)`) and
+attribution updates (`AppActor.shared.updateAttribution(...)`) stay on their
+dedicated integration/attribution endpoints; they are not written through
 `setAttributes(_:)`.
 
 ## Payment Restore & Retry Policy

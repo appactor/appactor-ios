@@ -9,7 +9,6 @@ final class AppActorCustomerAttributesManager: @unchecked Sendable {
     private let lock = NSLock()
     private var storage: any AppActorPaymentStorage
     private var client: (any AppActorPaymentClientProtocol)?
-    private var customAttributionSnapshots: [String: AppActorAttribution] = [:]
 
     init(
         storage: any AppActorPaymentStorage = AppActorUserDefaultsPaymentStorage(),
@@ -36,7 +35,6 @@ final class AppActorCustomerAttributesManager: @unchecked Sendable {
                 storage.remove(forKey: AppActorPaymentStorageKey.customerAttributesQueue)
                 defaultStorage.remove(forKey: AppActorPaymentStorageKey.customerAttributesQueue)
             }
-            customAttributionSnapshots.removeAll()
             storage = defaultStorage
             client = nil
         }
@@ -104,32 +102,25 @@ final class AppActorCustomerAttributesManager: @unchecked Sendable {
             bucket.attribution = attribution
             bucket.updatedAt = Date()
             state.buckets[appUserId] = bucket
-            customAttributionSnapshots[appUserId] = attribution
-            state.customAttributionSnapshots[appUserId] = attribution
             trimQueuedUsers(&state, preserving: appUserId)
         }
     }
 
     /// Moves `appUserId`'s queue state to `newAppUserId`, which the server has folded it into:
     /// its queued writes go under what that user has queued (they are newer) and before any made
-    /// from now on. Its attribution, queued or delivered, replaces that user's: on the server the
-    /// newer attribution wins the merge, and on this device the anonymous one is the newer.
+    /// from now on. If `appUserId` has a queued attribution, it replaces `newAppUserId`'s
+    /// older queued attribution: on the server the newer attribution wins.
     func moveQueuedMutations(from appUserId: String, to newAppUserId: String) {
         lock.withLock {
             guard appUserId != newAppUserId else { return }
             var state = loadState(from: storage)
-            let moved = state.buckets[appUserId]
-            let snapshot = customAttributionSnapshots[appUserId] ?? state.customAttributionSnapshots[appUserId]
-            let delivered = state.deliveredAttributions[appUserId]
-            guard moved != nil || snapshot != nil || delivered != nil else { return }
+            guard let moved = state.buckets[appUserId] else { return }
 
             var bucket = state.buckets[newAppUserId] ?? PendingBucket()
-            if let moved {
-                bucket.queue(attributes: moved.attributes, unsetKeys: moved.unsetAttributeKeys)
-                bucket.queue(integrationIdentifiers: moved.integrationIdentifiers, unsetKeys: moved.unsetIntegrationIdentifierKeys)
-            }
-            if moved?.attribution != nil || snapshot != nil || delivered != nil {
-                bucket.attribution = moved?.attribution
+            bucket.queue(attributes: moved.attributes, unsetKeys: moved.unsetAttributeKeys)
+            bucket.queue(integrationIdentifiers: moved.integrationIdentifiers, unsetKeys: moved.unsetIntegrationIdentifierKeys)
+            if let attribution = moved.attribution {
+                bucket.attribution = attribution
             }
             // Too many to queue for one user: left under the old ID, which the server resolves to
             // the same user.
@@ -137,60 +128,8 @@ final class AppActorCustomerAttributesManager: @unchecked Sendable {
             bucket.updatedAt = Date()
             state.update(bucket, for: newAppUserId)
             state.buckets.removeValue(forKey: appUserId)
-
-            customAttributionSnapshots.removeValue(forKey: appUserId)
-            state.customAttributionSnapshots.removeValue(forKey: appUserId)
-            state.deliveredAttributions.removeValue(forKey: appUserId)
-            if let snapshot {
-                customAttributionSnapshots[newAppUserId] = snapshot
-                state.customAttributionSnapshots[newAppUserId] = snapshot
-            }
-            if let delivered {
-                state.deliveredAttributions[newAppUserId] = delivered
-            }
             trimQueuedUsers(&state, preserving: newAppUserId)
             saveState(state, to: storage)
-        }
-    }
-
-    func mergeCustomAttribution(
-        appUserId: String,
-        patch: AppActorAttribution,
-        clearing fieldsToClear: Set<AppActorCustomAttributionField> = []
-    ) -> AppActorAttribution {
-        lock.withLock {
-            var state = loadState(from: storage)
-            let queuedAttribution = state.buckets[appUserId]?.attribution
-            let persistedSnapshot = state.customAttributionSnapshots[appUserId]
-            var merged = customAttributionSnapshots[appUserId] ?? persistedSnapshot ?? queuedAttribution ?? AppActorAttribution()
-            merged.provider = patch.provider ?? merged.provider ?? "custom"
-            merged.status = patch.status ?? merged.status
-            merged.providerName = fieldsToClear.contains(.mediaSource) ? nil : patch.providerName ?? merged.providerName
-            merged.campaignId = patch.campaignId ?? merged.campaignId
-            merged.campaignName = fieldsToClear.contains(.campaign) ? nil : patch.campaignName ?? merged.campaignName
-            merged.adGroupId = patch.adGroupId ?? merged.adGroupId
-            merged.adGroupName = fieldsToClear.contains(.adGroup) ? nil : patch.adGroupName ?? merged.adGroupName
-            merged.adId = patch.adId ?? merged.adId
-            merged.adName = fieldsToClear.contains(.ad) ? nil : patch.adName ?? merged.adName
-            merged.creativeId = patch.creativeId ?? merged.creativeId
-            merged.creativeName = fieldsToClear.contains(.creative) ? nil : patch.creativeName ?? merged.creativeName
-            merged.keywordId = patch.keywordId ?? merged.keywordId
-            merged.keyword = fieldsToClear.contains(.keyword) ? nil : patch.keyword ?? merged.keyword
-            merged.network = fieldsToClear.contains(.mediaSource) ? nil : patch.network ?? merged.network
-            merged.source = fieldsToClear.contains(.mediaSource) ? nil : patch.source ?? merged.source
-            merged.medium = patch.medium ?? merged.medium
-            merged.campaign = fieldsToClear.contains(.campaign) ? nil : patch.campaign ?? merged.campaign
-            merged.adGroup = fieldsToClear.contains(.adGroup) ? nil : patch.adGroup ?? merged.adGroup
-            merged.ad = fieldsToClear.contains(.ad) ? nil : patch.ad ?? merged.ad
-            merged.creative = fieldsToClear.contains(.creative) ? nil : patch.creative ?? merged.creative
-            merged.clickId = patch.clickId ?? merged.clickId
-            merged.attributedAt = patch.attributedAt ?? merged.attributedAt
-            merged.metadata.merge(patch.metadata) { _, new in new }
-            customAttributionSnapshots[appUserId] = merged
-            state.customAttributionSnapshots[appUserId] = merged
-            trimQueuedUsers(&state, preserving: appUserId)
-            saveState(state, to: storage)
-            return merged
         }
     }
 
@@ -247,13 +186,13 @@ final class AppActorCustomerAttributesManager: @unchecked Sendable {
                 }
 
                 if let attribution = bucket.attribution {
-                    let delivered = try await deliver {
+                    try await deliver {
                         _ = try await client.patchAttribution(
                             appUserId: appUserId,
                             request: AppActorUpdateAttributionRequest(attribution: attribution)
                         )
                     }
-                    removeFlushedAttribution(appUserId: appUserId, attribution: attribution, delivered: delivered)
+                    removeFlushedAttribution(appUserId: appUserId, attribution: attribution)
                 }
             } catch let error as AppActorError where error.isTransient {
                 Log.customer.debug("Customer attribute flush deferred: \(error.localizedDescription)")
@@ -373,30 +312,17 @@ final class AppActorCustomerAttributesManager: @unchecked Sendable {
         return batches
     }
 
-    /// Removes a delivered or rejected attribution from the queue. The server replaces the whole
-    /// attribution on every PATCH, so the helpers' merge base must stay what it last accepted: a
-    /// rejected attribution is rolled back to that, instead of being sent again with every later
-    /// update or dropped along with the fields already delivered.
+    /// Removes a delivered or permanently rejected attribution from the queue.
     private func removeFlushedAttribution(
         appUserId: String,
-        attribution: AppActorAttribution,
-        delivered: Bool
+        attribution: AppActorAttribution
     ) {
         try? mutateState { state in
-            if var bucket = state.buckets[appUserId] {
-                if bucket.attribution == attribution {
-                    bucket.attribution = nil
-                }
-                state.update(bucket, for: appUserId)
+            guard var bucket = state.buckets[appUserId] else { return }
+            if bucket.attribution == attribution {
+                bucket.attribution = nil
             }
-            if delivered {
-                state.deliveredAttributions[appUserId] = attribution
-            } else if customAttributionSnapshots[appUserId] == attribution
-                        || state.customAttributionSnapshots[appUserId] == attribution {
-                let lastDelivered = state.deliveredAttributions[appUserId]
-                customAttributionSnapshots[appUserId] = lastDelivered
-                state.customAttributionSnapshots[appUserId] = lastDelivered
-            }
+            state.update(bucket, for: appUserId)
         }
     }
 
@@ -450,15 +376,6 @@ final class AppActorCustomerAttributesManager: @unchecked Sendable {
     }
 }
 
-enum AppActorCustomAttributionField: Hashable {
-    case mediaSource
-    case campaign
-    case adGroup
-    case ad
-    case keyword
-    case creative
-}
-
 private func enforceCaps(_ bucket: AppActorCustomerAttributesManager.PendingBucket) throws {
     guard bucket.attributes.count + bucket.unsetAttributeKeys.count <= AppActorCustomerAttributesManager.maxQueuedAttributesPerUser else {
         throw AppActorError.validationError("Too many queued customer attribute mutations")
@@ -484,33 +401,20 @@ private func trimQueuedUsers(
 extension AppActorCustomerAttributesManager {
     struct PendingState: Codable, Sendable, Equatable {
         var buckets: [String: PendingBucket] = [:]
-        var customAttributionSnapshots: [String: AppActorAttribution] = [:]
-        /// The attribution the server last accepted, per user.
-        var deliveredAttributions: [String: AppActorAttribution] = [:]
 
         init() {}
 
         private enum CodingKeys: String, CodingKey {
             case buckets
-            case customAttributionSnapshots
-            case deliveredAttributions
         }
 
         init(from decoder: Decoder) throws {
             let container = try decoder.container(keyedBy: CodingKeys.self)
-            buckets = try container.decode([String: PendingBucket].self, forKey: .buckets)
-            customAttributionSnapshots = try container.decode([String: AppActorAttribution].self, forKey: .customAttributionSnapshots)
-            if let delivered = try container.decodeIfPresent([String: AppActorAttribution].self, forKey: .deliveredAttributions) {
-                deliveredAttributions = delivered
-            } else {
-                // A queue saved before this key existed: a snapshot with nothing queued behind
-                // it was delivered, so it is what the server last accepted.
-                deliveredAttributions = customAttributionSnapshots.filter { buckets[$0.key]?.attribution == nil }
-            }
+            buckets = try container.decodeIfPresent([String: PendingBucket].self, forKey: .buckets) ?? [:]
         }
 
         var isEmpty: Bool {
-            buckets.isEmpty && customAttributionSnapshots.isEmpty && deliveredAttributions.isEmpty
+            buckets.isEmpty
         }
 
         mutating func update(_ bucket: PendingBucket, for appUserId: String) {

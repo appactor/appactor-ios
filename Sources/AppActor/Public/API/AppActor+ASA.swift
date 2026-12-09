@@ -80,7 +80,7 @@ extension AppActor {
     ///
     /// Returns `true` if no Keychain entry exists (first launch after fresh install).
     /// Persists across uninstall/reinstall on the same device.
-    public static var asaFirstInstallOnDevice: Bool {
+    public var asaFirstInstallOnDevice: Bool {
         AppActorASAKeychainHelper.firstInstallOnDevice
     }
 
@@ -88,7 +88,7 @@ extension AppActor {
     ///
     /// Returns `true` if no Keychain entry exists.
     /// Syncs across devices on the same Apple account via iCloud Keychain.
-    public static var asaFirstInstallOnAccount: Bool {
+    public var asaFirstInstallOnAccount: Bool {
         AppActorASAKeychainHelper.firstInstallOnAccount
     }
 

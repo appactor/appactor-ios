@@ -6,6 +6,6 @@ struct GetASAFirstInstallOnDeviceRequest: AppActorPluginRequest {
 
     @MainActor
     func execute() async throws -> AppActorPluginResult {
-        .encoding(AppActor.asaFirstInstallOnDevice)
+        .encoding(AppActor.shared.asaFirstInstallOnDevice)
     }
 }
