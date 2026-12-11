@@ -171,7 +171,12 @@ extension AppActor {
         self.remoteConfigManager = AppActorRemoteConfigManager(client: client, etagManager: etagManager)
 
         // Initialize experiment manager
-        self.experimentManager = AppActorExperimentManager(client: client, etagManager: etagManager, storage: storage)
+        self.experimentManager = AppActorExperimentManager(
+            client: client,
+            etagManager: etagManager,
+            storage: storage,
+            apiKey: config.apiKey
+        )
 
         // Initialize payment pipeline
         let queueStore = AppActorAtomicJSONQueueStore()
@@ -447,6 +452,11 @@ extension AppActor {
         }
 
         // Guarantee endIdentityTransition is called on ALL exit paths (success, error, cancellation).
+        let anonymousStickyToken: String? = isCurrentIdAnonymous
+            ? await experimentManager?.stickyToken(for: currentId)
+            : nil
+        guard isSessionCurrent(session) else { throw await sessionEnded() }
+
         let loginResult: AppActorLoginResult
         do {
             // Wait for in-flight receipt POSTs to complete before identity transition.
@@ -456,7 +466,7 @@ extension AppActor {
             try await flushCustomerAttributesBestEffortBeforeIdentityTransition(appUserId: currentId)
 
             guard isSessionCurrent(session) else { throw AppActorError.notConfigured }
-            loginResult = try await client.login(request)
+            loginResult = try await client.login(request, stickyToken: anonymousStickyToken)
         } catch {
             // Flush buffered transactions with their captured (old) appUserId before rethrowing
             await endIdentityTransition(of: watcher)
@@ -477,7 +487,19 @@ extension AppActor {
         await etagMgr?.clear(.customer(appUserId: currentId))
         for appUserId in Set([currentId, loginResult.appUserId]) {
             await rcManager?.clearCache(appUserId: appUserId)
-            await expManager?.clearCache(appUserId: appUserId)
+            // Always clear outgoing user's sticky token on anonymous fold or account switch;
+            // keep an identified user's own token on same-user re-login, and keep target's
+            // existing token unless replaced by a re-signed anonymous token below.
+            let shouldClearSticky = (appUserId == currentId) && (isCurrentIdAnonymous || loginResult.appUserId != currentId)
+            await expManager?.clearCache(appUserId: appUserId, clearStickyToken: shouldClearSticky)
+        }
+        if isCurrentIdAnonymous, let resignedSticky = loginResult.experimentStickyToken {
+            await expManager?.adoptStickyToken(
+                resignedSticky,
+                for: loginResult.appUserId,
+                clearingPrevious: currentId,
+                verified: loginResult.signatureVerified
+            )
         }
         guard isSessionCurrent(session) else { throw await sessionEnded() }
 
@@ -588,7 +610,7 @@ extension AppActor {
         await paymentProcessor?.clearPostedLedger(forAppUserId: currentId.isEmpty ? nil : currentId)
         await etagMgr?.clear(.customer(appUserId: currentId))
         await rcManager?.clearCache(appUserId: currentId)
-        await expManager?.clearCache(appUserId: currentId)
+        await expManager?.clearCache(appUserId: currentId, clearStickyToken: true)
         guard isSessionCurrent(session) else { throw await sessionEnded() }
         if !currentId.isEmpty {
             storage.setAutomaticProfileContextFingerprint(nil, appUserId: currentId)
@@ -723,6 +745,7 @@ extension AppActor {
             storage.clearLegacyIdentityState()
         }
 
+        await experimentManager?.clearCache(appUserId: nil, clearStickyToken: true)
         await paymentETagManager?.clearAll()
         await offeringsManager?.clearCache()
 

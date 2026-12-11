@@ -20,6 +20,23 @@ struct AppActorLoginResult: Sendable {
     let customerETag: String?
     let requestId: String?
     let signatureVerified: Bool
+    let experimentStickyToken: String?
+
+    init(
+        appUserId: String,
+        customerInfo: AppActorCustomerInfo,
+        customerETag: String?,
+        requestId: String?,
+        signatureVerified: Bool,
+        experimentStickyToken: String? = nil
+    ) {
+        self.appUserId = appUserId
+        self.customerInfo = customerInfo
+        self.customerETag = customerETag
+        self.requestId = requestId
+        self.signatureVerified = signatureVerified
+        self.experimentStickyToken = experimentStickyToken
+    }
 }
 
 /// Flat response DTO for `POST /v1/payment/login`.

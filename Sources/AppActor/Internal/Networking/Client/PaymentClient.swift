@@ -20,8 +20,37 @@ protocol AppActorPaymentClientProtocol: Sendable {
     func evaluateExperiments(appUserId: String, appVersion: String?, country: String?) async throws -> AppActorExperimentsEvaluateFetchResult
     func postExperimentExposure(appUserId: String, request: AppActorExperimentExposureRequestDTO) async throws -> Bool
 
+    // Experiment sticky-token aware overloads (default implementations preserve mock compatibility)
+    func login(_ request: AppActorLoginRequest, stickyToken: String?) async throws -> AppActorLoginResult
+    func evaluateExperiments(appUserId: String, appVersion: String?, country: String?, stickyToken: String?) async throws -> AppActorExperimentsEvaluateFetchResult
+    func postExperimentExposure(appUserId: String, request: AppActorExperimentExposureRequestDTO, stickyToken: String?) async throws -> AppActorExperimentExposureFetchResult
+
     // ASA (Apple Search Ads)
     func postASAAttribution(_ request: AppActorASAAttributionRequest) async throws -> AppActorASAAttributionResponseDTO
+}
+
+extension AppActorPaymentClientProtocol {
+    func login(_ request: AppActorLoginRequest, stickyToken: String?) async throws -> AppActorLoginResult {
+        try await login(request)
+    }
+
+    func evaluateExperiments(
+        appUserId: String,
+        appVersion: String?,
+        country: String?,
+        stickyToken: String?
+    ) async throws -> AppActorExperimentsEvaluateFetchResult {
+        try await evaluateExperiments(appUserId: appUserId, appVersion: appVersion, country: country)
+    }
+
+    func postExperimentExposure(
+        appUserId: String,
+        request: AppActorExperimentExposureRequestDTO,
+        stickyToken: String?
+    ) async throws -> AppActorExperimentExposureFetchResult {
+        let accepted = try await postExperimentExposure(appUserId: appUserId, request: request)
+        return AppActorExperimentExposureFetchResult(accepted: accepted, stickyToken: nil)
+    }
 }
 
 // MARK: - Live Client
@@ -45,6 +74,7 @@ final class AppActorPaymentClient: AppActorPaymentClientProtocol, Sendable {
     private static let signatureStatusHeader = "X-AppActor-Signature-Status"
     private static let signatureApiKeyHeader = "X-AppActor-Signature-Api-Key"
     private static let remoteConfigRequiresUserContextHeader = "X-AppActor-Remote-Config-Requires-User-Context"
+    private static let experimentStickyHeader = AppActorExperimentStickyToken.headerName
 
     init(
         baseURL: URL,
@@ -86,11 +116,18 @@ final class AppActorPaymentClient: AppActorPaymentClientProtocol, Sendable {
     // MARK: - Public API
 
     func login(_ request: AppActorLoginRequest) async throws -> AppActorLoginResult {
+        try await login(request, stickyToken: nil)
+    }
+
+    func login(_ request: AppActorLoginRequest, stickyToken: String?) async throws -> AppActorLoginResult {
         let path = "/v1/payment/login"
         let url = baseURL.appendingPathComponent(path)
         var urlRequest = URLRequest(url: url)
         urlRequest.httpMethod = "POST"
         urlRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        if let sanitizedSticky = AppActorExperimentStickyToken.sanitize(stickyToken) {
+            urlRequest.setValue(sanitizedSticky, forHTTPHeaderField: Self.experimentStickyHeader)
+        }
         let nonce = applyAuth(to: &urlRequest, path: path)
         urlRequest.httpBody = try encoder.encode(request)
         urlRequest.timeoutInterval = 30
@@ -115,12 +152,16 @@ final class AppActorPaymentClient: AppActorPaymentClientProtocol, Sendable {
                 requestId: dto.requestId
             )
             let responseETag = self.normalizeETag(http.value(forHTTPHeaderField: "ETag"))
+            let responseSticky = AppActorExperimentStickyToken.sanitize(
+                http.value(forHTTPHeaderField: Self.experimentStickyHeader)
+            )
             return AppActorLoginResult(
                 appUserId: dto.appUserId,
                 customerInfo: customerInfo,
                 customerETag: responseETag,
                 requestId: dto.requestId ?? requestId,
-                signatureVerified: signatureVerified
+                signatureVerified: signatureVerified,
+                experimentStickyToken: responseSticky
             )
         }
     }
@@ -266,6 +307,15 @@ final class AppActorPaymentClient: AppActorPaymentClientProtocol, Sendable {
         appVersion: String?,
         country: String?
     ) async throws -> AppActorExperimentsEvaluateFetchResult {
+        try await evaluateExperiments(appUserId: appUserId, appVersion: appVersion, country: country, stickyToken: nil)
+    }
+
+    func evaluateExperiments(
+        appUserId: String,
+        appVersion: String?,
+        country: String?,
+        stickyToken: String?
+    ) async throws -> AppActorExperimentsEvaluateFetchResult {
         let path = "/v1/experiments/evaluate"
         guard var components = URLComponents(url: try url(encodedPath: path), resolvingAgainstBaseURL: false) else {
             throw AppActorError.networkError(URLError(.badURL))
@@ -283,6 +333,9 @@ final class AppActorPaymentClient: AppActorPaymentClientProtocol, Sendable {
         var urlRequest = URLRequest(url: url)
         urlRequest.httpMethod = "POST"
         urlRequest.setValue("application/json", forHTTPHeaderField: "Accept")
+        if let sanitizedSticky = AppActorExperimentStickyToken.sanitize(stickyToken) {
+            urlRequest.setValue(sanitizedSticky, forHTTPHeaderField: Self.experimentStickyHeader)
+        }
         let nonce = applyAuth(to: &urlRequest, path: path)
         urlRequest.timeoutInterval = 30
 
@@ -296,7 +349,15 @@ final class AppActorPaymentClient: AppActorPaymentClientProtocol, Sendable {
                 let envelope = try self.decoder.decode(
                     AppActorPaymentResponse<AppActorExperimentsEvaluateResponseDTO>.self, from: data
                 )
-                return .success(envelope.data, requestId: envelope.requestId ?? requestId, signatureVerified: signatureVerified)
+                let responseSticky = AppActorExperimentStickyToken.sanitize(
+                    http.value(forHTTPHeaderField: Self.experimentStickyHeader)
+                ) ?? AppActorExperimentStickyToken.sanitize(envelope.data.stickyToken)
+                return .success(
+                    envelope.data,
+                    requestId: envelope.requestId ?? requestId,
+                    signatureVerified: signatureVerified,
+                    stickyToken: responseSticky
+                )
             } catch {
                 Log.network.error("Decode failed for \(Self.loggedPath(path)): \(error)")
                 throw AppActorError.decodingError(error, requestId: requestId)
@@ -308,6 +369,14 @@ final class AppActorPaymentClient: AppActorPaymentClientProtocol, Sendable {
         appUserId: String,
         request: AppActorExperimentExposureRequestDTO
     ) async throws -> Bool {
+        try await postExperimentExposure(appUserId: appUserId, request: request, stickyToken: nil).accepted
+    }
+
+    func postExperimentExposure(
+        appUserId: String,
+        request: AppActorExperimentExposureRequestDTO,
+        stickyToken: String?
+    ) async throws -> AppActorExperimentExposureFetchResult {
         let path = "/v1/experiments/exposures"
         guard var components = URLComponents(url: try url(encodedPath: path), resolvingAgainstBaseURL: false) else {
             throw AppActorError.networkError(URLError(.badURL))
@@ -321,13 +390,16 @@ final class AppActorPaymentClient: AppActorPaymentClientProtocol, Sendable {
         urlRequest.httpMethod = "POST"
         urlRequest.setValue("application/json", forHTTPHeaderField: "Accept")
         urlRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        if let sanitizedSticky = AppActorExperimentStickyToken.sanitize(stickyToken) {
+            urlRequest.setValue(sanitizedSticky, forHTTPHeaderField: Self.experimentStickyHeader)
+        }
         let nonce = applyAuth(to: &urlRequest, path: path)
         urlRequest.httpBody = try encoder.encode(request)
         urlRequest.timeoutInterval = 30
 
         Log.network.debug("experiment exposure → \(Self.loggedPath(path))")
 
-        return try await performRetryableRequest(urlRequest, path: path, sentNonce: nonce) { data, http, _, requestId in
+        return try await performRetryableRequest(urlRequest, path: path, sentNonce: nonce) { data, http, signatureVerified, requestId in
             guard (200..<300).contains(http.statusCode) else {
                 throw AppActorError.serverError(httpStatus: http.statusCode, code: "UNEXPECTED_STATUS", message: nil, details: nil, requestId: requestId)
             }
@@ -335,7 +407,14 @@ final class AppActorPaymentClient: AppActorPaymentClientProtocol, Sendable {
                 let envelope = try self.decoder.decode(
                     AppActorPaymentResponse<AppActorExperimentExposureResponseDTO>.self, from: data
                 )
-                return envelope.data.accepted
+                let responseSticky = AppActorExperimentStickyToken.sanitize(
+                    http.value(forHTTPHeaderField: Self.experimentStickyHeader)
+                )
+                return AppActorExperimentExposureFetchResult(
+                    accepted: envelope.data.accepted,
+                    stickyToken: responseSticky,
+                    signatureVerified: signatureVerified
+                )
             } catch {
                 Log.network.error("Decode failed for \(Self.loggedPath(path)): \(error)")
                 throw AppActorError.decodingError(error, requestId: requestId)

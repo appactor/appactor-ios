@@ -10,6 +10,7 @@ enum AppActorCacheResource: Hashable, Sendable {
     case remoteConfigsContext(appUserId: String?, appVersion: String?, country: String?)
     case experiments(appUserId: String)
     case experimentsContext(appUserId: String, appVersion: String?, country: String?)
+    case experimentSticky(apiKeyHash: String, appUserId: String)
 
     /// Filename-safe key used for disk persistence.
     var cacheKey: String {
@@ -31,6 +32,8 @@ enum AppActorCacheResource: Hashable, Sendable {
             return Self.experimentsPrefix(appUserId: appUserId)
         case .experimentsContext(let appUserId, let appVersion, let country):
             return "\(Self.experimentsPrefix(appUserId: appUserId))_\(Self.contextHash(appVersion: appVersion, country: country))"
+        case .experimentSticky(let apiKeyHash, let appUserId):
+            return "exp_sticky_\(apiKeyHash)_\(Self.hash(appUserId))"
         }
     }
 
@@ -46,6 +49,12 @@ enum AppActorCacheResource: Hashable, Sendable {
 
     static func experimentsPrefix(appUserId: String) -> String {
         "experiments_\(hash(appUserId))"
+    }
+
+    /// Collision-safe, filesystem-safe 16-hex-char SHA-256 scope hash for an API key.
+    /// Never embeds raw key material in cache filenames.
+    static func apiKeyHash(_ apiKey: String) -> String {
+        hash(apiKey)
     }
 
     private static func contextHash(appVersion: String?, country: String?) -> String {

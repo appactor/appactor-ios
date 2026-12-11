@@ -11,6 +11,7 @@ final class MockPaymentClient: AppActorPaymentClientProtocol, @unchecked Sendabl
     // MARK: - Handlers
 
     var loginHandler: ((AppActorLoginRequest) async throws -> AppActorLoginResult)?
+    var loginWithStickyHandler: ((AppActorLoginRequest, String?) async throws -> AppActorLoginResult)?
     var getOfferingsHandler: ((String?) async throws -> AppActorOfferingsFetchResult)?
     var getCustomerHandler: ((String, String?) async throws -> AppActorCustomerFetchResult)?
     var postReceiptHandler: ((AppActorReceiptPostRequest) async throws -> AppActorReceiptPostResponse)?
@@ -22,7 +23,9 @@ final class MockPaymentClient: AppActorPaymentClientProtocol, @unchecked Sendabl
     var patchAttributionHandler: ((String, AppActorUpdateAttributionRequest) async throws -> AppActorMutationResult)?
     var getRemoteConfigsHandler: ((String?, String?, String?, String?) async throws -> AppActorRemoteConfigFetchResult)?
     var evaluateExperimentsHandler: ((String, String?, String?) async throws -> AppActorExperimentsEvaluateFetchResult)?
+    var evaluateExperimentsWithStickyHandler: ((String, String?, String?, String?) async throws -> AppActorExperimentsEvaluateFetchResult)?
     var postExperimentExposureHandler: ((String, AppActorExperimentExposureRequestDTO) async throws -> Bool)?
+    var postExperimentExposureWithStickyHandler: ((String, AppActorExperimentExposureRequestDTO, String?) async throws -> AppActorExperimentExposureFetchResult)?
 
     // ASA handlers
     var attributionHandler: ((AppActorASAAttributionRequest) async throws -> AppActorASAAttributionResponseDTO)?
@@ -33,6 +36,9 @@ final class MockPaymentClient: AppActorPaymentClientProtocol, @unchecked Sendabl
 
     private var _loginCalls: [AppActorLoginRequest] = []
     var loginCalls: [AppActorLoginRequest] { queue.sync { _loginCalls } }
+
+    private var _loginStickyTokens: [String?] = []
+    var loginStickyTokens: [String?] { queue.sync { _loginStickyTokens } }
 
     private var _getOfferingsCalls: [String?] = []
     var getOfferingsCalls: [String?] { queue.sync { _getOfferingsCalls } }
@@ -80,7 +86,17 @@ final class MockPaymentClient: AppActorPaymentClientProtocol, @unchecked Sendabl
     // MARK: - Protocol Implementation
 
     func login(_ request: AppActorLoginRequest) async throws -> AppActorLoginResult {
-        queue.sync { _loginCalls.append(request) }
+        try await login(request, stickyToken: nil)
+    }
+
+    func login(_ request: AppActorLoginRequest, stickyToken: String?) async throws -> AppActorLoginResult {
+        queue.sync {
+            _loginCalls.append(request)
+            _loginStickyTokens.append(stickyToken)
+        }
+        if let handler = loginWithStickyHandler {
+            return try await handler(request, stickyToken)
+        }
         if let handler = loginHandler {
             return try await handler(request)
         }
@@ -195,9 +211,19 @@ final class MockPaymentClient: AppActorPaymentClientProtocol, @unchecked Sendabl
         queue.sync { _evaluateExperimentsCalls }
     }
 
+    private var _evaluateExperimentsStickyTokens: [String?] = []
+    var evaluateExperimentsStickyTokens: [String?] {
+        queue.sync { _evaluateExperimentsStickyTokens }
+    }
+
     private var _postExperimentExposureCalls: [(appUserId: String, request: AppActorExperimentExposureRequestDTO)] = []
     var postExperimentExposureCalls: [(appUserId: String, request: AppActorExperimentExposureRequestDTO)] {
         queue.sync { _postExperimentExposureCalls }
+    }
+
+    private var _postExperimentExposureStickyTokens: [String?] = []
+    var postExperimentExposureStickyTokens: [String?] {
+        queue.sync { _postExperimentExposureStickyTokens }
     }
 
     func evaluateExperiments(
@@ -205,7 +231,22 @@ final class MockPaymentClient: AppActorPaymentClientProtocol, @unchecked Sendabl
         appVersion: String?,
         country: String?
     ) async throws -> AppActorExperimentsEvaluateFetchResult {
-        queue.sync { _evaluateExperimentsCalls.append((appUserId, appVersion, country)) }
+        try await evaluateExperiments(appUserId: appUserId, appVersion: appVersion, country: country, stickyToken: nil)
+    }
+
+    func evaluateExperiments(
+        appUserId: String,
+        appVersion: String?,
+        country: String?,
+        stickyToken: String?
+    ) async throws -> AppActorExperimentsEvaluateFetchResult {
+        queue.sync {
+            _evaluateExperimentsCalls.append((appUserId, appVersion, country))
+            _evaluateExperimentsStickyTokens.append(stickyToken)
+        }
+        if let handler = evaluateExperimentsWithStickyHandler {
+            return try await handler(appUserId, appVersion, country, stickyToken)
+        }
         if let handler = evaluateExperimentsHandler {
             return try await handler(appUserId, appVersion, country)
         }
@@ -220,11 +261,26 @@ final class MockPaymentClient: AppActorPaymentClientProtocol, @unchecked Sendabl
         appUserId: String,
         request: AppActorExperimentExposureRequestDTO
     ) async throws -> Bool {
-        queue.sync { _postExperimentExposureCalls.append((appUserId, request)) }
-        if let handler = postExperimentExposureHandler {
-            return try await handler(appUserId, request)
+        try await postExperimentExposure(appUserId: appUserId, request: request, stickyToken: nil).accepted
+    }
+
+    func postExperimentExposure(
+        appUserId: String,
+        request: AppActorExperimentExposureRequestDTO,
+        stickyToken: String?
+    ) async throws -> AppActorExperimentExposureFetchResult {
+        queue.sync {
+            _postExperimentExposureCalls.append((appUserId, request))
+            _postExperimentExposureStickyTokens.append(stickyToken)
         }
-        return true
+        if let handler = postExperimentExposureWithStickyHandler {
+            return try await handler(appUserId, request, stickyToken)
+        }
+        if let handler = postExperimentExposureHandler {
+            let accepted = try await handler(appUserId, request)
+            return AppActorExperimentExposureFetchResult(accepted: accepted, stickyToken: nil)
+        }
+        return AppActorExperimentExposureFetchResult(accepted: true, stickyToken: nil)
     }
 
     func postASAAttribution(_ request: AppActorASAAttributionRequest) async throws -> AppActorASAAttributionResponseDTO {

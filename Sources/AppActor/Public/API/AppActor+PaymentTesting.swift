@@ -32,7 +32,8 @@ extension AppActor {
         self.experimentManager = experimentManager ?? AppActorExperimentManager(
             client: client,
             etagManager: etagManager,
-            storage: storage
+            storage: storage,
+            apiKey: config.apiKey
         )
         self.paymentCachedExperiments = [:]
         self.customerManager = customerManager ?? AppActorCustomerManager(

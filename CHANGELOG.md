@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.1
+
+- Added: persisted HMAC-signed `X-AppActor-Experiment-Sticky` token support across `POST /v1/experiments/evaluate`, `POST /v1/experiments/exposures`, and anonymous-to-identified `POST /v1/payment/login` handoffs.
+- Added: encrypted per-`(apiKeyHash, appUserId)` sticky token storage with 4096-byte / printable-ASCII validation, fail-open corruption handling, generation-guarded concurrent update protection, and automatic clearing on `logOut()` / `reset()` and zero carryover on identified-to-identified account switches.
+
 ## 0.3.0
 
 - Changed (Breaking): removed duplicate static convenience methods on `AppActor` (`AppActor.shared` is now the single API entry point across all public methods).

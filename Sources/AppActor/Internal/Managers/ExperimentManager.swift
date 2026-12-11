@@ -16,6 +16,7 @@ actor AppActorExperimentManager {
     private let client: AppActorPaymentClientProtocol
     private let etagManager: AppActorETagManager
     private let storage: (any AppActorPaymentStorage)?
+    private let apiKeyHash: String
     private let dateProvider: @Sendable () -> Date
 
     // MARK: - In-Memory State
@@ -35,6 +36,12 @@ actor AppActorExperimentManager {
     private var inFlightTasks: [CacheContext: Task<[String: AppActorExperimentAssignment], Error>] = [:]
     private var inFlightGenerations: [CacheContext: UInt64] = [:]
     private var nextInFlightGeneration: UInt64 = 0
+
+    /// Per-user HMAC-signed sticky assignment tokens, isolated by `(apiKeyHash, appUserId)` on disk
+    /// and protected by monotonic `stickyGenerations` to prevent stale in-flight overwrites.
+    private var stickyTokensByUser: [String: String] = [:]
+    private var stickyGenerationsByUser: [String: UInt64] = [:]
+    private var globalStickyGeneration: UInt64 = 0
 
     /// Dedup ledger of already-reported exposures: `"\(appUserId):\(experimentId):\(variantId):\(assignedAt)"`.
     private var reportedExposureKeys: Set<String> = []
@@ -56,11 +63,13 @@ actor AppActorExperimentManager {
         client: AppActorPaymentClientProtocol,
         etagManager: AppActorETagManager,
         storage: (any AppActorPaymentStorage)? = nil,
+        apiKey: String = "",
         dateProvider: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.client = client
         self.etagManager = etagManager
         self.storage = storage
+        self.apiKeyHash = AppActorCacheResource.apiKeyHash(apiKey)
         self.dateProvider = dateProvider
     }
 
@@ -185,21 +194,85 @@ actor AppActorExperimentManager {
         inFlightExposureKeys.insert(dedupKey)
         defer { inFlightExposureKeys.remove(dedupKey) }
 
-        let accepted = try await client.postExperimentExposure(
+        let stickySnapshot = captureStickyGeneration(for: appUserId)
+        let stickyToken = await loadStickyToken(for: appUserId)
+
+        let exposureResult = try await client.postExperimentExposure(
             appUserId: appUserId,
             request: AppActorExperimentExposureRequestDTO(
                 experimentId: assignment.experimentId,
                 variantId: assignment.variantId
-            )
+            ),
+            stickyToken: stickyToken
         )
+        if let updatedSticky = exposureResult.stickyToken {
+            await persistStickyTokenIfCurrent(
+                updatedSticky,
+                for: appUserId,
+                expectedSnapshot: stickySnapshot,
+                verified: exposureResult.signatureVerified
+            )
+        }
         markExposureReported(dedupKey)
-        return accepted
+        return exposureResult.accepted
+    }
+
+    // MARK: - Sticky Token Lifecycle
+
+    /// Returns the validated sticky token for `appUserId` (memory first, then encrypted disk).
+    /// Malformed, non-ASCII, or oversized (`> 4096` chars) stored entries are fail-open deleted.
+    func stickyToken(for appUserId: String) async -> String? {
+        await loadStickyToken(for: appUserId)
+    }
+
+    /// Persists a validated re-signed sticky token returned by `POST /v1/payment/login`
+    /// under `targetAppUserId`, clearing any outgoing anonymous user's token.
+    func adoptStickyToken(
+        _ rawToken: String?,
+        for targetAppUserId: String,
+        clearingPrevious previousAppUserId: String? = nil,
+        verified: Bool = true
+    ) async {
+        if let previousAppUserId, previousAppUserId != targetAppUserId {
+            await clearStickyToken(for: previousAppUserId)
+        }
+        guard let sanitized = AppActorExperimentStickyToken.sanitize(rawToken) else {
+            return
+        }
+        let snapshot = captureStickyGeneration(for: targetAppUserId)
+        await persistStickyTokenIfCurrent(
+            sanitized,
+            for: targetAppUserId,
+            expectedSnapshot: snapshot,
+            verified: verified
+        )
+    }
+
+    /// Clears the sticky token for `appUserId` (memory + encrypted disk) and bumps its generation
+    /// so any stale in-flight request for this user cannot write it back.
+    func clearStickyToken(for appUserId: String) async {
+        bumpStickyGeneration(for: appUserId)
+        stickyTokensByUser.removeValue(forKey: appUserId)
+        await etagManager.clear(stickyResource(for: appUserId))
+    }
+
+    /// Clears all in-memory sticky tokens and bumps the global sticky generation (`reset()`).
+    func clearAllStickyTokens() async {
+        globalStickyGeneration &+= 1
+        let users = Array(stickyTokensByUser.keys)
+        stickyTokensByUser.removeAll()
+        stickyGenerationsByUser.removeAll()
+        for userId in users {
+            await etagManager.clear(stickyResource(for: userId))
+        }
     }
 
     // MARK: - Cache Invalidation
 
     /// Clears cached experiment assignments for `appUserId` (memory + encrypted disk).
-    func clearCache(appUserId: String?) async {
+    /// Set `clearStickyToken` to `true` on identity transitions (`logOut`, `logIn`, `reset`);
+    /// keep `false` on same-user entitlement updates so enrolled experiments stay sticky.
+    func clearCache(appUserId: String?, clearStickyToken: Bool = false) async {
         lastRequestId = nil
         guard let appUserId = AppActorPaymentValidation.nonBlankAppUserId(appUserId) else {
             for (_, task) in inFlightTasks {
@@ -212,6 +285,9 @@ actor AppActorExperimentManager {
             reportedExposureKeys.removeAll()
             inFlightExposureKeys.removeAll()
             didHydrateReportedExposures = false
+            if clearStickyToken {
+                await clearAllStickyTokens()
+            }
             return
         }
 
@@ -226,6 +302,9 @@ actor AppActorExperimentManager {
             lastCacheContext = nil
         }
         await etagManager.clearExperiments(appUserId: appUserId)
+        if clearStickyToken {
+            await self.clearStickyToken(for: appUserId)
+        }
     }
 
     // MARK: - Single-Flight Batch Evaluation
@@ -277,17 +356,33 @@ actor AppActorExperimentManager {
         context: CacheContext,
         generation: UInt64
     ) async throws -> [String: AppActorExperimentAssignment] {
+        let stickySnapshot = captureStickyGeneration(for: context.appUserId)
+        let incomingStickyToken = await loadStickyToken(for: context.appUserId)
+        try ensureFetchStillCurrent(context: context, generation: generation)
+
         let result = try await client.evaluateExperiments(
             appUserId: context.appUserId,
             appVersion: context.appVersion,
-            country: context.country
+            country: context.country,
+            stickyToken: incomingStickyToken
         )
         try ensureFetchStillCurrent(context: context, generation: generation)
 
-        guard case .success(let dto, let requestId, let signatureVerified) = result else {
+        guard case .success(let dto, let requestId, let signatureVerified, let responseStickyToken) = result else {
             return [:]
         }
         lastRequestId = requestId
+
+        if let effectiveSticky = AppActorExperimentStickyToken.sanitize(responseStickyToken)
+            ?? AppActorExperimentStickyToken.sanitize(dto.stickyToken) {
+            await persistStickyTokenIfCurrent(
+                effectiveSticky,
+                for: context.appUserId,
+                expectedSnapshot: stickySnapshot,
+                verified: signatureVerified
+            )
+            try ensureFetchStillCurrent(context: context, generation: generation)
+        }
 
         var mapped: [String: AppActorExperimentAssignment] = [:]
         mapped.reserveCapacity(dto.assignments.count)
@@ -413,6 +508,80 @@ actor AppActorExperimentManager {
 
     private func resource(for context: CacheContext) -> AppActorCacheResource {
         .experimentsContext(appUserId: context.appUserId, appVersion: context.appVersion, country: context.country)
+    }
+
+    private func stickyResource(for appUserId: String) -> AppActorCacheResource {
+        .experimentSticky(apiKeyHash: apiKeyHash, appUserId: appUserId)
+    }
+
+    private struct StickyGenerationSnapshot: Equatable {
+        let global: UInt64
+        let user: UInt64
+    }
+
+    private func captureStickyGeneration(for appUserId: String) -> StickyGenerationSnapshot {
+        StickyGenerationSnapshot(
+            global: globalStickyGeneration,
+            user: stickyGenerationsByUser[appUserId] ?? 0
+        )
+    }
+
+    private func isStickyGenerationCurrent(_ snapshot: StickyGenerationSnapshot, for appUserId: String) -> Bool {
+        globalStickyGeneration == snapshot.global && (stickyGenerationsByUser[appUserId] ?? 0) == snapshot.user
+    }
+
+    private func bumpStickyGeneration(for appUserId: String) {
+        stickyGenerationsByUser[appUserId] = (stickyGenerationsByUser[appUserId] ?? 0) &+ 1
+    }
+
+    private func loadStickyToken(for appUserId: String) async -> String? {
+        if let cached = stickyTokensByUser[appUserId] {
+            if let valid = AppActorExperimentStickyToken.sanitize(cached) {
+                return valid
+            }
+            // Fail-open delete malformed/oversized in-memory + disk token.
+            stickyTokensByUser.removeValue(forKey: appUserId)
+            await etagManager.clear(stickyResource(for: appUserId))
+            return nil
+        }
+        let snapshot = captureStickyGeneration(for: appUserId)
+        let res = stickyResource(for: appUserId)
+        guard let entry = await etagManager.cached(String.self, for: res, clearOnDecodeFailure: true) else {
+            return nil
+        }
+        guard isStickyGenerationCurrent(snapshot, for: appUserId) else {
+            return nil
+        }
+        guard let valid = AppActorExperimentStickyToken.sanitize(entry.value) else {
+            // Fail-open delete malformed, non-ASCII, or >4096 stored token.
+            await etagManager.clear(res)
+            return nil
+        }
+        stickyTokensByUser[appUserId] = valid
+        return valid
+    }
+
+    private func persistStickyTokenIfCurrent(
+        _ rawToken: String,
+        for appUserId: String,
+        expectedSnapshot: StickyGenerationSnapshot,
+        verified: Bool
+    ) async {
+        guard let valid = AppActorExperimentStickyToken.sanitize(rawToken) else {
+            return
+        }
+        guard isStickyGenerationCurrent(expectedSnapshot, for: appUserId) else {
+            return
+        }
+        let res = stickyResource(for: appUserId)
+        stickyTokensByUser[appUserId] = valid
+        await etagManager.storeFresh(valid, for: res, eTag: nil, verified: verified)
+        if !isStickyGenerationCurrent(expectedSnapshot, for: appUserId) {
+            if stickyTokensByUser[appUserId] == valid {
+                stickyTokensByUser.removeValue(forKey: appUserId)
+            }
+            await etagManager.clear(res)
+        }
     }
 
     private func ensureFetchStillCurrent(context: CacheContext, generation: UInt64) throws {
