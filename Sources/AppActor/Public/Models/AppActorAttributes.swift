@@ -89,6 +89,39 @@ public enum AppActorIntegrationIdentifier: String, Sendable, Codable, CaseIterab
     case mixpanelDistinctId = "mixpanel_distinct_id"
     case facebookAnonymousId = "fb_anon_id"
     case oneSignalId = "onesignal_id"
+    case postHogDistinctId = "posthog_distinct_id"
+    case segmentAnonymousId = "segment_anonymous_id"
+    case segmentUserId = "segment_user_id"
+    case brazeExternalId = "braze_external_id"
+    case customerIoId = "customer_io_id"
+    case cleverTapId = "clevertap_id"
+    case mParticleId = "mparticle_id"
+    case iterableUserId = "iterable_user_id"
+    case statsigUserId = "statsig_user_id"
+    case oneSignalExternalId = "onesignal_external_id"
+    case intercomUserId = "intercom_user_id"
+    case airshipChannelId = "airship_channel_id"
+    case airshipNamedUserId = "airship_named_user_id"
+    case singularId = "singular_id"
+    case tenjinId = "tenjin_id"
+    case airbridgeDeviceId = "airbridge_device_id"
+    case kochavaDeviceId = "kochava_device_id"
+    case fbp = "fbp"
+    case fbc = "fbc"
+    case fbLoginId = "fb_login_id"
+    case ttclid = "ttclid"
+    case ttp = "ttp"
+    case tikTokExternalId = "tiktok_external_id"
+    case gclid = "gclid"
+    case gbraid = "gbraid"
+    case wbraid = "wbraid"
+    case scClickId = "sc_click_id"
+    case scCookie1 = "sc_cookie1"
+    case gaClientId = "ga_client_id"
+    case idfa = "idfa"
+    case idfv = "idfv"
+    case gpsAdid = "gps_adid"
+    case appSetId = "app_set_id"
 }
 
 extension AppActorAttributeValue: ExpressibleByStringLiteral {
@@ -356,6 +389,8 @@ enum AppActorAttributeKey {
     static let displayName = "$displayName"
     static let phoneNumber = "$phoneNumber"
     static let apnsToken = "$apnsToken"
+    static let idfa = "$idfa"
+    static let fcmToken = "$fcmToken"
     static let idfv = "$idfv"
     static let bundleId = "$bundleId"
     static let locale = "$locale"
@@ -429,7 +464,7 @@ enum AppActorAttributeKey {
 
     static func validateReserved(_ key: String) throws {
         switch key {
-        case email, displayName, phoneNumber, apnsToken, idfv,
+        case email, displayName, phoneNumber, apnsToken, fcmToken, idfv, idfa,
             bundleId, locale, timezone, platform, platformFlavor, platformVersion,
             deviceModel, osVersion, sdkVersion, appVersion, appBuild,
             storefrontCountry, ipCountry, localeCountry, attConsentStatus:

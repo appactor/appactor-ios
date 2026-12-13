@@ -23,14 +23,14 @@ AppActor handles in-app purchases, subscriptions, and entitlements so you can fo
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/appactor/appactor-ios.git", from: "0.3.2")
+    .package(url: "https://github.com/appactor/appactor-ios.git", from: "0.3.3")
 ]
 ```
 
 ### CocoaPods
 
 ```ruby
-pod 'AppActor', :git => 'https://github.com/appactor/appactor-ios.git', :tag => '0.3.2'
+pod 'AppActor', :git => 'https://github.com/appactor/appactor-ios.git', :tag => '0.3.3'
 ```
 
 ## Migrating to 0.3.2
@@ -96,15 +96,40 @@ try await AppActor.shared.setAttributes([
 `$attConsentStatus` when available. `$ipCountry` is server/proxy-derived; the iOS
 SDK does not perform IP geolocation.
 
-AppActor does not collect IDFV by default. If you intentionally need device ID
-collection, call `collectDeviceIdentifiers()`, which includes the same profile
-context and may also send `$idfv` on supported iOS devices. The host app is
-responsible for the matching App Store privacy disclosure when it opts in.
+Call `try await AppActor.shared.collectDeviceIdentifiers()` to opt in to device IDs.
+It can send `$idfv`. For automatic IDFA collection the host must load
+AppTrackingTransparency and AdSupport and already have ATT authorization.
+The SDK links neither framework and never requests permission. Manual
+`idfa` writes also require existing ATT authorization and a nonzero UUID.
+Call again after a consent change. With denied or restricted status, the
+next flush for that user queues deletions for IDFA fields previously sent
+by this SDK. The host app controls consent and privacy disclosures.
+`$idfa` and `$fcmToken` are reserved keys.
 
 Integration identifiers (`AppActor.shared.setIntegrationIdentifier(...)`) and
 attribution updates (`AppActor.shared.updateAttribution(...)`) stay on their
 dedicated integration/attribution endpoints; they are not written through
 `setAttributes(_:)`.
+
+### Campaign links and integration IDs
+
+Pass a trusted incoming link to `try await AppActor.shared.collectAttributionFromUrl(url)` after consent.
+The helper reads only the query. It saves `ttclid`, `gclid`, `gbraid` and
+`wbraid` as integration IDs. The first available ID in that order, then
+`fbclid`, becomes `click_id`. The raw `fbclid` is kept in attribution
+metadata separately from `fbc`.
+
+`utm_source`, `utm_medium`, `utm_campaign`, `utm_term`, `utm_content` and
+`utm_id` map to source, medium, campaign, keyword, creative and campaign ID.
+The provider is `deep_link`. The first valid `utm_source` sets `source`,
+`network` and `provider_name`, with `deep_link` as the fallback. The first
+valid value wins per key. Empty values, control characters, zero-width spaces,
+byte order marks and oversized values are skipped. Limits in UTF-16 units
+are 8192 per link, 64 for source, 120 for campaign ID and 255 for other
+values. No full URL or IP is sent.
+
+`AppActorIntegrationIdentifier` supports 42 keys, including separate
+`onesignal_id` and `onesignal_external_id` values. The string API remains available.
 
 ## Payment Restore & Retry Policy
 

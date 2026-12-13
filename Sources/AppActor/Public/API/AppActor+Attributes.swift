@@ -1,9 +1,6 @@
 import Foundation
 import StoreKit
 import CryptoKit
-#if canImport(AppTrackingTransparency)
-import AppTrackingTransparency
-#endif
 #if canImport(UIKit)
 import UIKit
 #endif
@@ -56,31 +53,30 @@ extension AppActor {
     /// Collects system profile context plus optional device/customer identifiers
     /// that are not sent by default.
     ///
-    /// AppActor does not collect IDFV automatically. Calling this method may send
-    /// `$idfv` on supported iOS devices. The host app remains responsible for
+    /// On iOS this may send `$idfv` and, with existing ATT authorization and
+    /// host-linked AdSupport, `$idfa`. This never requests permission.
+    /// The host app remains responsible for
     /// its App Store privacy disclosure when it opts in to identifier collection.
     public func collectDeviceIdentifiers() async throws {
         try await collectSystemProfileContext(includeDeviceIdentifiers: true)
     }
 
     func collectAutomaticProfileContext() async throws {
-        try await collectSystemProfileContext(includeDeviceIdentifiers: false, gateOnFingerprint: true)
+        try await collectSystemProfileContext(includeDeviceIdentifiers: false)
     }
 
     func collectAutomaticProfileContextIfCurrent(appUserId: String) async throws {
         try await collectSystemProfileContext(
             includeDeviceIdentifiers: false,
             targetAppUserId: appUserId,
-            requireCurrentIdentity: true,
-            gateOnFingerprint: true
+            requireCurrentIdentity: true
         )
     }
 
     private func collectSystemProfileContext(
         includeDeviceIdentifiers: Bool,
         targetAppUserId: String? = nil,
-        requireCurrentIdentity: Bool = false,
-        gateOnFingerprint: Bool = false
+        requireCurrentIdentity: Bool = false
     ) async throws {
         var attributes: [String: AppActorAttributeValue] = [:]
 
@@ -120,7 +116,11 @@ extension AppActor {
         if let storefrontCountry = await Self.currentStorefrontCountryCode() {
             attributes[AppActorAttributeKey.storefrontCountry] = .string(storefrontCountry)
         }
-        if let attConsentStatus = Self.attConsentStatus {
+        let consent = Self.attConsentStatus
+        if let idfa = Self.authorizedIDFA(optedIn: includeDeviceIdentifiers, consent: consent, read: Self.readIDFA) {
+            attributes[AppActorAttributeKey.idfa] = .string(idfa)
+        }
+        if let attConsentStatus = consent {
             attributes[AppActorAttributeKey.attConsentStatus] = .string(attConsentStatus)
         }
 
@@ -141,12 +141,16 @@ extension AppActor {
             return
         }
 
-        // Change-detection: skip the redundant automatic-attribute PATCH when the device
-        // context is identical to what was last confirmed delivered for this user.
-        let fingerprint = gateOnFingerprint ? Self.profileContextFingerprint(attributes) : nil
-        if let fingerprint,
-           paymentStorage?.automaticProfileContextFingerprint(appUserId: effectiveAppUserId) == fingerprint {
-            Log.customer.debug("Automatic profile context unchanged since last delivery — skipping attribute write")
+        // Keep explicit and automatic payloads separate. Only the former can include device IDs.
+        let fingerprint = Self.profileContextFingerprint(attributes)
+        let deviceKey = AppActorPaymentStorageKey.deviceIdentifiersFingerprintPrefix + effectiveAppUserId
+        let automaticFingerprint = includeDeviceIdentifiers
+            ? Self.profileContextFingerprint(attributes.filter {
+                $0.key != AppActorAttributeKey.idfa && $0.key != AppActorAttributeKey.idfv
+            })
+            : fingerprint
+        if paymentStorage?.automaticProfileContextFingerprint(appUserId: effectiveAppUserId) == automaticFingerprint,
+           !includeDeviceIdentifiers || paymentStorage?.string(forKey: deviceKey) == fingerprint {
             return
         }
 
@@ -159,9 +163,9 @@ extension AppActor {
         // Persist the fingerprint only once the bucket is actually delivered (queue drained),
         // not merely "flush didn't throw" — `flush` swallows transient errors and leaves the
         // bucket queued, so a transient failure must re-send on the next launch.
-        if let fingerprint,
-           customerAttributesManager.pendingBucket(appUserId: effectiveAppUserId)?.isEmpty ?? true {
-            paymentStorage?.setAutomaticProfileContextFingerprint(fingerprint, appUserId: effectiveAppUserId)
+        if customerAttributesManager.pendingBucket(appUserId: effectiveAppUserId)?.isEmpty ?? true {
+            paymentStorage?.setAutomaticProfileContextFingerprint(automaticFingerprint, appUserId: effectiveAppUserId)
+            if includeDeviceIdentifiers { paymentStorage?.set(fingerprint, forKey: deviceKey) }
         }
     }
 
@@ -195,6 +199,9 @@ extension AppActor {
             throw AppActorError.validationError("Integration identifier value must be at most 1024 bytes")
         }
 
+        if TrackingAuthorization.isIDFA(key) {
+            guard Self.attConsentStatus == "authorized", TrackingAuthorization.validIDFA(value) else { return }
+        }
         let appUserId = try attributesAppUserId()
         try customerAttributesManager.enqueueIntegrationIdentifier(
             appUserId: appUserId,
@@ -220,6 +227,21 @@ extension AppActor {
 
     public func unsetIntegrationIdentifier(_ type: AppActorIntegrationIdentifier) async throws {
         try await unsetIntegrationIdentifier(type.rawValue)
+    }
+
+    /// Collects only supported click IDs and campaign fields from an incoming link.
+    public func collectAttributionFromUrl(_ url: String) async throws {
+        guard let link = AttributionURL(url) else { return }
+        try validateAttribution(link.attribution)
+        let user = try attributesAppUserId()
+        try customerAttributesManager.enqueueAttribution(
+            appUserId: user, attribution: link.attribution, identifiers: link.identifiers
+        )
+        try await flushIfConfigured(appUserId: user)
+    }
+
+    public func collectAttributionFromUrl(_ url: URL) async throws {
+        try await collectAttributionFromUrl(url.absoluteString)
     }
 
     public func updateAttribution(_ attribution: AppActorAttribution) async throws {
@@ -413,24 +435,28 @@ extension AppActor {
         return nil
     }
 
-    private static var attConsentStatus: String? {
-        #if canImport(AppTrackingTransparency) && !os(watchOS)
-        switch ATTrackingManager.trackingAuthorizationStatus {
-        case .notDetermined:
-            return "not_determined"
-        case .restricted:
-            return "restricted"
-        case .denied:
-            return "denied"
-        case .authorized:
-            return "authorized"
-        @unknown default:
-            return "unknown"
-        }
+    static func authorizedIDFA(optedIn: Bool, consent: String?, read: () -> UUID?) -> String? {
+        guard optedIn, consent == "authorized", let uuid = read(),
+              TrackingAuthorization.validIDFA(uuid.uuidString) else { return nil }
+        return uuid.uuidString
+    }
+
+    // Only use AdSupport when loaded by the host. No autolink or ATT prompt.
+    private static func readIDFA() -> UUID? {
+        #if os(iOS)
+        let shared = NSSelectorFromString("sharedManager")
+        let identifier = NSSelectorFromString("advertisingIdentifier")
+        guard let type = NSClassFromString("ASIdentifierManager") as? NSObject.Type,
+              type.responds(to: shared),
+              let manager = type.perform(shared)?.takeUnretainedValue() as? NSObject,
+              manager.responds(to: identifier) else { return nil }
+        return manager.perform(identifier)?.takeUnretainedValue() as? UUID
         #else
         return nil
         #endif
     }
+
+    static var attConsentStatus: String? { TrackingAuthorization.status }
 
     private static func normalizedCountryCode(_ raw: String?) -> String? {
         guard let raw else { return nil }

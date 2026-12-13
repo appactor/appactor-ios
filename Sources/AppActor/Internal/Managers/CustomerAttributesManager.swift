@@ -7,13 +7,16 @@ final class AppActorCustomerAttributesManager: @unchecked Sendable {
     fileprivate static let maxIntegrationIdentifiersPerRequest = 25
 
     private let lock = NSLock()
+    private let trackingStatus: @Sendable () -> String?
     private var storage: any AppActorPaymentStorage
     private var client: (any AppActorPaymentClientProtocol)?
 
     init(
         storage: any AppActorPaymentStorage = AppActorUserDefaultsPaymentStorage(),
-        client: (any AppActorPaymentClientProtocol)? = nil
+        client: (any AppActorPaymentClientProtocol)? = nil,
+        trackingStatus: @escaping @Sendable () -> String? = { TrackingAuthorization.status }
     ) {
+        self.trackingStatus = trackingStatus
         self.storage = storage
         self.client = client
     }
@@ -95,10 +98,13 @@ final class AppActorCustomerAttributesManager: @unchecked Sendable {
 
     func enqueueAttribution(
         appUserId: String,
-        attribution: AppActorAttribution
+        attribution: AppActorAttribution,
+        identifiers: [String: String] = [:]
     ) throws {
         try mutateState { state in
             var bucket = state.buckets[appUserId] ?? PendingBucket()
+            bucket.queue(integrationIdentifiers: identifiers)
+            try enforceCaps(bucket)
             bucket.attribution = attribution
             bucket.updatedAt = Date()
             state.buckets[appUserId] = bucket
@@ -116,6 +122,10 @@ final class AppActorCustomerAttributesManager: @unchecked Sendable {
             var state = loadState(from: storage)
             let moved = state.buckets[appUserId]
             let wasDelivered = state.deliveredAttributionUserIds.contains(appUserId)
+            if let keys = state.idfaKeys.removeValue(forKey: appUserId) {
+                state.idfaKeys[newAppUserId, default: []].formUnion(keys)
+                saveState(state, to: storage)
+            }
             guard moved != nil || wasDelivered else { return }
 
             var bucket = state.buckets[newAppUserId] ?? PendingBucket()
@@ -145,6 +155,43 @@ final class AppActorCustomerAttributesManager: @unchecked Sendable {
         }
     }
 
+    /// Remember which destinations may need a delete, never a second copy of the ID.
+    private func rememberIDFA(_ keys: [String], appUserId: String) throws {
+        guard !keys.isEmpty else { return }
+        try mutateState { $0.idfaKeys[appUserId, default: []].formUnion(keys) }
+    }
+
+    // Purge before any network call. An unrelated offline write must not keep a
+    // revoked ID in storage until connectivity returns.
+    private func reconcileIDFA(appUserId: String) {
+        lock.withLock {
+            var state = loadState(from: storage)
+            var bucket = state.buckets[appUserId] ?? PendingBucket()
+            let pendingIDs = bucket.integrationIdentifiers.keys.filter(TrackingAuthorization.isIDFA)
+            let idfa = AppActorAttributeKey.idfa
+            let consent = AppActorAttributeKey.attConsentStatus
+            guard state.idfaKeys[appUserId] != nil || bucket.attributes[idfa] != nil ||
+                  bucket.attributes[consent] == .string("authorized") || !pendingIDs.isEmpty else { return }
+            let status = trackingStatus()
+            guard status != "authorized" else { return }
+
+            bucket.attributes.removeValue(forKey: idfa)
+            if bucket.attributes[consent] == .string("authorized") {
+                bucket.attributes.removeValue(forKey: consent)
+            }
+            for key in pendingIDs { bucket.integrationIdentifiers.removeValue(forKey: key) }
+            if status == "denied" || status == "restricted",
+               let sent = state.idfaKeys.removeValue(forKey: appUserId) {
+                if sent.contains(idfa) {
+                    bucket.queue(attributes: [:], unsetKeys: [idfa])
+                }
+                bucket.queue(integrationIdentifiers: [:], unsetKeys: sent.filter { $0 != idfa }.sorted())
+            }
+            state.update(bucket, for: appUserId)
+            saveState(state, to: storage)
+        }
+    }
+
     /// Delivers the user's queued mutations.
     ///
     /// A transient failure (network, 429, 5xx) stops the flush and keeps everything queued.
@@ -153,12 +200,23 @@ final class AppActorCustomerAttributesManager: @unchecked Sendable {
     /// later call happens to flush. The server rejects a whole PATCH for one bad key, so a
     /// rejected batch is split in halves until the bad keys are isolated.
     func flush(appUserId: String) async throws {
+        reconcileIDFA(appUserId: appUserId)
         guard let client = currentClient() else { return }
 
         while let bucket = pendingBucket(appUserId: appUserId), !bucket.isEmpty {
             do {
+                // Recheck at each send, including retries and split batches.
                 if !bucket.attributes.isEmpty {
                     try await deliverIsolatingRejections(bucket.attributes) { attributes in
+                        var attributes = attributes
+                        if let id = attributes[AppActorAttributeKey.idfa] {
+                            if case .string(let value) = id, TrackingAuthorization.validIDFA(value), self.trackingStatus() == "authorized" {
+                                try self.rememberIDFA([AppActorAttributeKey.idfa], appUserId: appUserId)
+                            } else {
+                                attributes.removeValue(forKey: AppActorAttributeKey.idfa)
+                            }
+                        }
+                        guard !attributes.isEmpty else { return }
                         _ = try await client.patchAttributes(
                             appUserId: appUserId,
                             request: AppActorSetAttributesRequest(attributes: attributes)
@@ -181,6 +239,12 @@ final class AppActorCustomerAttributesManager: @unchecked Sendable {
 
                 for identifiers in integrationIdentifierBatches(bucket.integrationIdentifiers) {
                     try await deliverIsolatingRejections(identifiers) { identifiers in
+                        let identifiers = identifiers.filter { key, value in
+                            !TrackingAuthorization.isIDFA(key) ||
+                                (TrackingAuthorization.validIDFA(value) && self.trackingStatus() == "authorized")
+                        }
+                        guard !identifiers.isEmpty else { return }
+                        try self.rememberIDFA(identifiers.keys.filter(TrackingAuthorization.isIDFA), appUserId: appUserId)
                         _ = try await client.patchIntegrationIdentifiers(
                             appUserId: appUserId,
                             request: AppActorSetIntegrationIdentifiersRequest(integrationIdentifiers: identifiers)
@@ -428,12 +492,14 @@ extension AppActorCustomerAttributesManager {
     struct PendingState: Codable, Sendable, Equatable {
         var buckets: [String: PendingBucket] = [:]
         var deliveredAttributionUserIds: Set<String> = []
+        var idfaKeys: [String: Set<String>] = [:]
 
         init() {}
 
         private enum CodingKeys: String, CodingKey {
             case buckets
             case deliveredAttributionUserIds
+            case idfaKeys
         }
 
         private enum LegacyCodingKeys: String, CodingKey {
@@ -444,6 +510,7 @@ extension AppActorCustomerAttributesManager {
         init(from decoder: Decoder) throws {
             let container = try decoder.container(keyedBy: CodingKeys.self)
             buckets = try container.decodeIfPresent([String: PendingBucket].self, forKey: .buckets) ?? [:]
+            idfaKeys = try container.decodeIfPresent([String: Set<String>].self, forKey: .idfaKeys) ?? [:]
             var deliveredUserIds = try container.decodeIfPresent(Set<String>.self, forKey: .deliveredAttributionUserIds) ?? []
 
             let hasQueuedAttribution = buckets.values.contains { $0.attribution != nil }
@@ -467,7 +534,7 @@ extension AppActorCustomerAttributesManager {
         }
 
         var isEmpty: Bool {
-            buckets.isEmpty && deliveredAttributionUserIds.isEmpty
+            buckets.isEmpty && deliveredAttributionUserIds.isEmpty && idfaKeys.isEmpty
         }
 
         mutating func pruneDeliveredAttributionUserIdsIfNeeded() {

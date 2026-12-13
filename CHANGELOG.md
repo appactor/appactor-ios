@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.3
+
+- Align campaign source fields and reject invisible URL values. Read ATT dynamically, check manual and queued IDFA writes, and queue deletions after revocation. Parse URL separators as Unicode scalars.
+- Added 33 integration identifier keys while preserving the original nine wire values.
+- Added `collectAttributionFromUrl` for campaign parameters and TikTok, Google and Meta click IDs.
+- Added ATT-gated IDFA collection, reserved `$idfa` and `$fcmToken`, and included device IDs in explicit collection change detection. Queued IDFA is dropped if authorization is revoked.
+
 ## 0.3.2
 
 - Breaking changes for Swift callers. Use `try await AppActor.configure(...)` to catch local validation errors. Network and StoreKit startup still run in the background. `logOut()` now returns Void.

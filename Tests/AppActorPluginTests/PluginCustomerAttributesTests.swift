@@ -197,6 +197,34 @@ final class PluginCustomerAttributesTests: XCTestCase {
         XCTAssertTrue(client.attributionCalls.isEmpty)
     }
 
+    func testIntegrationIdentifierWireContract() async throws {
+        let expected = [
+            "appsflyer_id", "adjust_adid", "branch_id", "firebase_app_instance_id",
+            "amplitude_user_id", "amplitude_device_id", "mixpanel_distinct_id", "fb_anon_id",
+            "onesignal_id", "posthog_distinct_id", "segment_anonymous_id", "segment_user_id",
+            "braze_external_id", "customer_io_id", "clevertap_id", "mparticle_id",
+            "iterable_user_id", "statsig_user_id", "onesignal_external_id", "intercom_user_id",
+            "airship_channel_id", "airship_named_user_id", "singular_id", "tenjin_id",
+            "airbridge_device_id", "kochava_device_id", "fbp", "fbc",
+            "fb_login_id", "ttclid", "ttp", "tiktok_external_id",
+            "gclid", "gbraid", "wbraid", "sc_click_id",
+            "sc_cookie1", "ga_client_id", "idfa", "idfv",
+            "gps_adid", "app_set_id",
+        ]
+        XCTAssertEqual(AppActorIntegrationIdentifier.allCases.map(\.rawValue), expected)
+        for key in expected {
+            let result = await AppActorPlugin.shared.execute(
+                method: "set_integration_identifier", withJson: #"{"type":"\#(key)","value":"id"}"#
+            )
+            XCTAssertEqual(try parseEnvelope(result)["success"] as? Bool, true)
+            if key == "idfa" {
+                XCTAssertNil(client.integrationIdentifierCalls.last?.1.integrationIdentifiers[key])
+            } else {
+                XCTAssertEqual(client.integrationIdentifierCalls.last?.1.integrationIdentifiers, [key: "id"])
+            }
+        }
+    }
+
     func testSetIntegrationIdentifierSupportsKeyAndTypeAndNullClear() async throws {
         let missingValue = await AppActorPlugin.shared.execute(
             method: "set_integration_identifier",
