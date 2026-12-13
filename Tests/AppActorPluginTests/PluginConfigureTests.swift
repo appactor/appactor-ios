@@ -1,6 +1,6 @@
 import XCTest
 @testable import AppActorPlugin
-@_spi(AppActorPluginSupport) import AppActor
+import AppActor
 
 @MainActor
 final class PluginConfigureTests: XCTestCase {

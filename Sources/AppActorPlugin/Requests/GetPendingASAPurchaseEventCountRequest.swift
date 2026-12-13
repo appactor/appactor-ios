@@ -6,7 +6,6 @@ struct GetPendingASAPurchaseEventCountRequest: AppActorPluginRequest {
 
     @MainActor
     func execute() async throws -> AppActorPluginResult {
-        let count = await AppActor.shared.pendingASAPurchaseEventCount
-        return .encoding(count)
+        return .encoding(0)
     }
 }

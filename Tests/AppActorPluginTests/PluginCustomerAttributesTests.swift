@@ -1,5 +1,5 @@
 import XCTest
-@testable import AppActor
+@_spi(AppActorPlugin) @testable import AppActor
 @testable import AppActorPlugin
 
 private final class PluginAttributesTestStorage: AppActorPaymentStorage, @unchecked Sendable {
@@ -130,6 +130,37 @@ final class PluginCustomerAttributesTests: XCTestCase {
         client = nil
         storage = nil
         try await super.tearDown()
+    }
+
+    func testLogoutPreservesBooleanAcknowledgement() async throws {
+        storage.setAppUserId("user")
+        let json = await AppActorPlugin.shared.execute(method: "log_out", withJson: "{}")
+        let envelope = try parseEnvelope(json)
+        let success = try XCTUnwrap(envelope["success"] as? [String: Any])
+        XCTAssertEqual(success["value"] as? Bool, true)
+        XCTAssertTrue(AppActor.shared.isAnonymous)
+    }
+
+    func testLegacyCustomerDatesSurviveCacheAndPluginEncoding() throws {
+        let json = """
+        {
+            "requestDate":"2026-01-01T00:00:00.125Z",
+            "firstSeen":"2026-01-01T00:00:00Z",
+            "subscriptions":{"premium":{"expiresDate":"2026-01-01T00:00:00.125Z"}},
+            "nonSubscriptions":{"coins":[{"purchaseDate":"2026-01-01T00:00:00Z"}]}
+        }
+        """
+        let info = try JSONDecoder().decode(AppActorCustomerInfo.self, from: Data(json.utf8))
+        let cached = try JSONDecoder().decode(AppActorCustomerInfo.self, from: JSONEncoder().encode(info))
+        XCTAssertEqual(info, cached)
+        let data = try AppActorPluginCoder.encoder.encode(PluginCustomerInfo(from: cached))
+        let payload = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        XCTAssertEqual(payload["request_date"] as? String, "2026-01-01T00:00:00.125Z")
+        XCTAssertEqual(payload["first_seen"] as? String, "2026-01-01T00:00:00.000Z")
+        let subscriptions = try XCTUnwrap(payload["subscriptions"] as? [String: [String: Any]])
+        XCTAssertEqual(subscriptions["premium"]?["expires_date"] as? String, "2026-01-01T00:00:00.125Z")
+        let purchases = try XCTUnwrap(payload["non_subscriptions"] as? [String: [[String: Any]]])
+        XCTAssertEqual(purchases["coins"]?.first?["purchase_date"] as? String, "2026-01-01T00:00:00.000Z")
     }
 
     func testSetAttributeRequestRoutesToNativeSDK() async throws {

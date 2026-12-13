@@ -224,8 +224,8 @@ final class SafetyAuditFixtureTests: XCTestCase {
         let subscription = AppActorSubscriptionInfo(
             productIdentifier: "com.app.annual",
             isActive: true,
-            expiresDate: "2024-11-14T00:00:00Z",
-            purchaseDate: "2023-11-14T00:00:00Z",
+            expiresDate: AppActorCustomerDateParser.date(from: "2024-11-14T00:00:00Z"),
+            purchaseDate: AppActorCustomerDateParser.date(from: "2023-11-14T00:00:00Z"),
             periodType: .annual,
             store: .appStore,
             status: "active",
@@ -234,7 +234,7 @@ final class SafetyAuditFixtureTests: XCTestCase {
 
         let nonSubscription = AppActorNonSubscription(
             productIdentifier: "com.app.gems_100",
-            purchaseDate: "2023-11-14T00:00:00Z",
+            purchaseDate: AppActorCustomerDateParser.date(from: "2023-11-14T00:00:00Z"),
             store: .appStore,
             isSandbox: false,
             isConsumable: true,
@@ -248,9 +248,9 @@ final class SafetyAuditFixtureTests: XCTestCase {
             consumableBalances: nil,
             snapshotDate: Date(timeIntervalSince1970: 1_700_000_000),
             appUserId: "app_user_test_123",
-            requestDate: "2024-01-15T10:30:00Z",
-            firstSeen: "2023-11-14T00:00:00Z",
-            lastSeen: "2024-01-15T10:30:00Z"
+            requestDate: AppActorCustomerDateParser.date(from: "2024-01-15T10:30:00Z"),
+            firstSeen: AppActorCustomerDateParser.date(from: "2023-11-14T00:00:00Z"),
+            lastSeen: AppActorCustomerDateParser.date(from: "2024-01-15T10:30:00Z")
         )
 
         // Encode and write fixture
@@ -271,9 +271,9 @@ final class SafetyAuditFixtureTests: XCTestCase {
         XCTAssertEqual(decoded.subscriptions.count, 1)
         XCTAssertEqual(decoded.subscriptions["com.app.annual"]?.isActive, true)
         XCTAssertEqual(decoded.nonSubscriptions.count, 1)
-        XCTAssertEqual(decoded.requestDate, "2024-01-15T10:30:00Z")
-        XCTAssertEqual(decoded.firstSeen, "2023-11-14T00:00:00Z")
-        XCTAssertEqual(decoded.lastSeen, "2024-01-15T10:30:00Z")
+        XCTAssertEqual(decoded.requestDate, AppActorCustomerDateParser.date(from: "2024-01-15T10:30:00Z"))
+        XCTAssertEqual(decoded.firstSeen, AppActorCustomerDateParser.date(from: "2023-11-14T00:00:00Z"))
+        XCTAssertEqual(decoded.lastSeen, AppActorCustomerDateParser.date(from: "2024-01-15T10:30:00Z"))
     }
 
     // MARK: AppActorCustomerInfo — Empty (edge case)

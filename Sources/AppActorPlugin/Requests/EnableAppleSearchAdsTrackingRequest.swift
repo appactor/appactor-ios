@@ -10,10 +10,8 @@ struct EnableAppleSearchAdsTrackingRequest: AppActorPluginRequest {
 
     @MainActor
     func execute() async throws -> AppActorPluginResult {
-        var options = AppActorASAOptions()
-        if let autoTrack = autoTrackPurchases { options.autoTrackPurchases = autoTrack }
-        if let sandbox = trackInSandbox { options.trackInSandbox = sandbox }
-        if let debug = debugMode { options.debugMode = debug }
+        // Legacy purchase flags are decoded for wrappers. Attribution runs server-side.
+        let options = AppActorASAOptions(debugMode: debugMode ?? false)
         try AppActor.shared.enableAppleSearchAdsTracking(options: options)
         return .successVoid
     }

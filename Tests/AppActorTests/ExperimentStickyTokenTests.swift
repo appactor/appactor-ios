@@ -616,7 +616,7 @@ final class ExperimentStickyTokenTests: XCTestCase {
         let storedBeforeLogout = await appactor.experimentManager?.stickyToken(for: "user_second_account")
         XCTAssertEqual(storedBeforeLogout, secondUserSticky)
 
-        _ = try await appactor.logOut()
+        try await appactor.logOut()
         let storedAfterLogout = await appactor.experimentManager?.stickyToken(for: "user_second_account")
         XCTAssertNil(storedAfterLogout, "logOut() must clear outgoing user's sticky token")
 

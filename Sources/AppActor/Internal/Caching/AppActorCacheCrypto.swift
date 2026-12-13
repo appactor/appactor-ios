@@ -201,7 +201,20 @@ private struct SystemCacheKeychainStore: AppActorCacheKeychainStore {
 }
 
 enum AppActorCacheCrypto {
+    #if DEBUG && targetEnvironment(simulator) && APPACTOR_SIMULATOR_TESTS
+    // Hostless SwiftPM simulator tests have no Keychain entitlement. Use one random
+    // key per test process and exercise the same encrypted disk format and AAD.
+    private struct TestKeychain: AppActorCacheKeychainStore {
+        private let key = SymmetricKey(size: .bits256)
+        func readKey() -> AppActorCacheKeyReadResult { .found(key) }
+        func writeKey(_ key: SymmetricKey) -> AppActorCacheKeyWriteResult { .duplicateItem }
+        func deleteKey() {}
+    }
+
+    private static let shared = AppActorCacheCryptoEngine(keychain: TestKeychain())
+    #else
     private static let shared = AppActorCacheCryptoEngine()
+    #endif
 
     /// Encrypts and authenticates `plaintext`, binding it to `cacheKey`.
     static func seal(_ plaintext: Data, cacheKey: String) -> Data? {

@@ -13,7 +13,8 @@ struct PluginASADiagnostics: Encodable, Sendable {
         self.attributionCompleted = diagnostics.attributionCompleted
         self.pendingPurchaseEventCount = diagnostics.pendingPurchaseEventCount
         self.debugMode = diagnostics.debugMode
-        self.autoTrackPurchases = diagnostics.autoTrackPurchases
-        self.trackInSandbox = diagnostics.trackInSandbox
+        // Preserve the legacy defaults on the wire. Purchase tracking is server-side.
+        self.autoTrackPurchases = true
+        self.trackInSandbox = false
     }
 }

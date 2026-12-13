@@ -9,7 +9,7 @@ import Combine
 ///
 /// ```swift
 /// // Setup (call once in App init)
-/// await AppActor.configure(apiKey: "pk_YOUR_PUBLIC_API_KEY")
+/// try await AppActor.configure(apiKey: "pk_YOUR_PUBLIC_API_KEY")
 ///
 /// // Check entitlements
 /// if AppActor.shared.customerInfo.entitlements["premium"]?.isActive == true { ... }
@@ -105,17 +105,7 @@ public final class AppActor: ObservableObject {
     ///
     /// - Parameter placement: Optional host-app placement where the purchase was initiated.
     /// - Returns: A `PurchaseResult` with the updated `CustomerInfo` on success.
-    public func purchase(package: AppActorPackage, quantity: Int = 1) async throws -> AppActorPurchaseResult {
-        try await purchase(package: package, quantity: quantity, placement: nil)
-    }
-
-    /// Purchases the product in the given package and records the host-app placement.
-    public func purchase(package: AppActorPackage, placement: String?) async throws -> AppActorPurchaseResult {
-        try await purchase(package: package, quantity: 1, placement: placement)
-    }
-
-    /// Purchases the product in the given package and records the host-app placement.
-    public func purchase(package: AppActorPackage, quantity: Int, placement: String?) async throws -> AppActorPurchaseResult {
+    public func purchase(package: AppActorPackage, quantity: Int = 1, placement: String? = nil) async throws -> AppActorPurchaseResult {
         guard package.store == .appStore else {
             throw AppActorError.validationError("Package '\(package.id)' is not purchasable via StoreKit on iOS")
         }
@@ -456,7 +446,7 @@ public final class AppActor: ObservableObject {
     /// - Throws: ``AppActorError`` if payment mode is not configured.
     /// - Returns: The latest customer info from the server.
     @discardableResult
-    public func drainReceiptQueueAndRefreshCustomer() async throws -> AppActorCustomerInfo {
+    @_spi(AppActorPlugin) public func drainReceiptQueueAndRefreshCustomer() async throws -> AppActorCustomerInfo {
         guard paymentLifecycle == .configured else {
             throw AppActorError.notConfigured
         }
@@ -793,7 +783,6 @@ final class AppActorPaymentContext {
     var foregroundTask: Task<Void, Never>?
     var startupTask: Task<Void, Never>?
     var isRevertingStartup: Bool = false
-    var configurationError: AppActorError?
     var stalenessTimerTask: Task<Void, Never>?
     var offeringsPrefetchTask: Task<Void, Never>?
     var profileContextSyncTask: Task<Void, Never>?
@@ -851,7 +840,6 @@ final class AppActorPaymentContext {
         return true
     }
 
-    var offerings: AppActorOfferings?
     var baseOfferings: AppActorOfferings?
     var remoteConfigs: AppActorRemoteConfigs?
     var cachedExperiments: [String: AppActorExperimentAssignment] = [:]
@@ -879,6 +867,13 @@ final class AppActorPaymentContext {
     nonisolated static var _isBootstrapComplete: Bool {
         get { _bootstrapCompleteBox.get() }
         set { _bootstrapCompleteBox.set(newValue) }
+    }
+
+    nonisolated private static let _offeringsBox = AppActorLockedBox<AppActorOfferings?>(nil)
+
+    nonisolated static var _offerings: AppActorOfferings? {
+        get { _offeringsBox.get() }
+        set { _offeringsBox.set(newValue) }
     }
 
     // _remoteConfigs is mutated on every fetch + cleared on login/logout/reset → needs lock.

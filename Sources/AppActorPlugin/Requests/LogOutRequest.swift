@@ -6,8 +6,8 @@ struct LogOutRequest: AppActorPluginRequest {
 
     @MainActor
     func execute() async throws -> AppActorPluginResult {
-        let isAnonymous = try await AppActor.shared.logOut()
-        return .encoding(LogOutResponse(value: isAnonymous))
+        try await AppActor.shared.logOut()
+        return .encoding(LogOutResponse(value: true))
     }
 }
 

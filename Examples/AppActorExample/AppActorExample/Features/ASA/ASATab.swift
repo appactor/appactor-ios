@@ -58,11 +58,6 @@ struct ASAScreen: View {
                             valueColor: asa.attributionCompleted ? PRTheme.success : PRTheme.warning
                         )
 
-                        InfoRow(
-                            label: "Auto-Track Purchases",
-                            value: asa.autoTrackPurchases ? "On" : "Off",
-                            valueColor: asa.autoTrackPurchases ? PRTheme.success : .secondary
-                        )
 
                         InfoRow(
                             label: "Debug Mode",
@@ -70,11 +65,6 @@ struct ASAScreen: View {
                             valueColor: asa.debugMode ? PRTheme.info : .secondary
                         )
 
-                        InfoRow(
-                            label: "Track In Sandbox",
-                            value: asa.trackInSandbox ? "On" : "Off",
-                            valueColor: asa.trackInSandbox ? PRTheme.info : .secondary
-                        )
                     }
 
                     Text("Updated: \(asa.formattedTime)")

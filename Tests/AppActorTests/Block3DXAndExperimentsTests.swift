@@ -179,7 +179,7 @@ final class Block3DXAndExperimentsTests: XCTestCase {
         )
 
         let start = Date()
-        await appactor.configureAndStart(config, testClient: stalledClient)
+        try await appactor.configureAndStart(config, testClient: stalledClient)
         let elapsed = Date().timeIntervalSince(start)
 
         XCTAssertLessThan(elapsed, 1.0, "configure() must return immediately without awaiting stalled network fetches")
@@ -191,26 +191,35 @@ final class Block3DXAndExperimentsTests: XCTestCase {
 
         // Calling configureAndStart while healthy background startup is still in flight must NOT block.
         let secondStart = Date()
-        await appactor.configureAndStart(config, testClient: stalledClient)
+        try await appactor.configureAndStart(config, testClient: stalledClient)
         let secondElapsed = Date().timeIntervalSince(secondStart)
         XCTAssertLessThan(secondElapsed, 0.5, "Duplicate configure() must immediately hit .configured guard without awaiting background startup")
 
         await appactor.reset()
     }
 
-    func testInvalidConfigurationExposesConfigurationErrorConsistentlyWithoutCrashing() async {
+    func testCachedOfferingsCanBeReadOffMainActor() async {
+        let original = appactor.paymentOfferings
+        defer { appactor.paymentOfferings = original }
+        appactor.paymentOfferings = AppActorOfferings(current: nil, all: [:])
+        let cached = await Task.detached { AppActor.shared.cachedOfferings }.value
+        XCTAssertNotNil(cached)
+        appactor.paymentOfferings = nil
+        let cleared = await Task.detached { AppActor.shared.cachedOfferings }.value
+        XCTAssertNil(cleared)
+    }
+
+    func testInvalidConfigurationThrowsBeforeStartingBootstrap() async throws {
         await appactor.reset()
-
-        let badConfig = AppActorPaymentConfiguration(
-            apiKey: "   ",
-            baseURL: URL(string: "https://api.test.appactor.com")!
-        )
-        let configured = appactor.configureInternal(badConfig)
-
-        XCTAssertFalse(configured)
+        do {
+            try await AppActor.configure(apiKey: "   ")
+            XCTFail("Blank keys must be rejected")
+        } catch let error as AppActorError {
+            XCTAssertEqual(error.kind, .validation)
+            XCTAssertNotNil(error.errorDescription)
+        }
         XCTAssertEqual(appactor.paymentLifecycle, .idle)
-        XCTAssertEqual(appactor.configurationError?.kind, .validation)
-        XCTAssertNotNil(appactor.configurationError?.errorDescription)
+        XCTAssertNil(appactor.paymentContext.startupTask)
     }
 
     // MARK: - Item 12: Batch Evaluate, 5m TTL Cache, Deduped Exposures, Holdouts & Offering Override
@@ -415,8 +424,13 @@ final class Block3DXAndExperimentsTests: XCTestCase {
         XCTAssertEqual(mockClient.postExperimentExposureCalls.count, 0, "refreshExperimentsForBootstrap() must NOT emit exposures on background/bootstrap prefetch")
 
         // Explicit user-facing offerings() call applies override AND logs exposure once
+        let reported = expectation(description: "explicit offering exposure")
+        mockClient.postExperimentExposureHandler = { _, _ in
+            reported.fulfill()
+            return true
+        }
         let presented = try await appactor.offerings()
-        try await Task.sleep(nanoseconds: 40_000_000)
+        await fulfillment(of: [reported], timeout: 3)
         XCTAssertEqual(presented.current?.id, "uuid_off_exp")
         XCTAssertEqual(mockClient.postExperimentExposureCalls.count, 1, "offerings() must report exposure once for explicit offering override")
 
@@ -612,7 +626,7 @@ final class Block3DXAndExperimentsTests: XCTestCase {
             try await Task.sleep(nanoseconds: 10_000_000_000)
             return .success(AppActorExperimentsEvaluateResponseDTO(assignments: [:]), requestId: nil, signatureVerified: true)
         }
-        await appactor.configureAndStart(config, testClient: seedClient)
+        try await appactor.configureAndStart(config, testClient: seedClient)
 
         let start = Date()
         let warmed = try await appactor.experiment("warm_exp")
@@ -645,7 +659,7 @@ final class Block3DXAndExperimentsTests: XCTestCase {
         XCTAssertEqual(initialExp.variantKey, "on")
         XCTAssertEqual(mockClient.evaluateExperimentsCalls.count, 1)
 
-        _ = try await appactor.logOut()
+        try await appactor.logOut()
         XCTAssertTrue(appactor.paymentCachedExperiments.isEmpty, "logOut() must clear in-memory cached experiments")
 
         mockClient.evaluateExperimentsHandler = { _, _, _ in

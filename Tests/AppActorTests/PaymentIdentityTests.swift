@@ -178,9 +178,7 @@ final class PaymentIdentityTests: XCTestCase {
     func testLogoutResetsToAnonymousLocally() async throws {
         storage.setAppUserId("logged_in_user")
 
-        let result = try await appactor.logOut()
-
-        XCTAssertTrue(result)
+        try await appactor.logOut()
 
         // Should have generated a new anonymous ID
         let newId = storage.currentAppUserId
@@ -189,10 +187,9 @@ final class PaymentIdentityTests: XCTestCase {
         XCTAssertNotEqual(newId, "logged_in_user")
     }
 
-    func testLogoutReturnsTrueWithoutServerCall() async throws {
+    func testLogoutChangesIdentityWithoutServerCall() async throws {
         storage.setAppUserId("user_to_logout")
-        let result = try await appactor.logOut()
-        XCTAssertTrue(result)
+        try await appactor.logOut()
         let newId = storage.currentAppUserId
         XCTAssertNotNil(newId)
         XCTAssertTrue(newId!.hasPrefix("appactor-anon-"))
@@ -201,7 +198,7 @@ final class PaymentIdentityTests: XCTestCase {
     func testLogoutGeneratesNewAnonId() async throws {
         // Must be identified (non-anonymous) to logout — matches RC/Adapty behavior
         storage.setAppUserId("real-user-123")
-        let _ = try await appactor.logOut()
+        try await appactor.logOut()
 
         XCTAssertTrue(storage.currentAppUserId?.hasPrefix("appactor-anon-") == true,
                       "logOut() should generate a new anonymous app_user_id")
@@ -212,7 +209,7 @@ final class PaymentIdentityTests: XCTestCase {
         XCTAssertTrue(appactor.isAnonymous)
 
         do {
-            let _ = try await appactor.logOut()
+            try await appactor.logOut()
             XCTFail("logOut() should throw for anonymous user")
         } catch {
             // Expected — anonymous user cannot logout
@@ -220,10 +217,10 @@ final class PaymentIdentityTests: XCTestCase {
     }
 
     func testLogoutClearsCurrentUser() async throws {
-        storage.setAppUserId("user")
-        XCTAssertNotNil(appactor.customerInfo.appUserId)
+        _ = try await appactor.logIn(newAppUserId: "user")
+        XCTAssertEqual(appactor.customerInfo.appUserId, "user")
 
-        let _ = try await appactor.logOut()
+        try await appactor.logOut()
 
         XCTAssertTrue(appactor.isAnonymous)
         XCTAssertEqual(appactor.customerInfo, .empty)
@@ -231,8 +228,7 @@ final class PaymentIdentityTests: XCTestCase {
 
     func testLogoutDoesNotDependOnIdentify() async throws {
         storage.setAppUserId("user")
-        let result = try await appactor.logOut()
-        XCTAssertTrue(result)
+        try await appactor.logOut()
         XCTAssertTrue(appactor.isAnonymous)
     }
 
@@ -246,7 +242,7 @@ final class PaymentIdentityTests: XCTestCase {
             sdkVersion: "1.0.0-test"
         )
 
-        let _ = try await appactor.logOut()
+        try await appactor.logOut()
 
     }
 
@@ -679,7 +675,7 @@ final class PaymentIdentityTests: XCTestCase {
         XCTAssertEqual(storage.currentAppUserId, "real-user-123")
 
         // Logout generates a new anonymous ID (preserves SDK state)
-        let _ = try await appactor.logOut()
+        try await appactor.logOut()
         XCTAssertNotNil(storage.currentAppUserId, "logOut() should generate new anonymous ID")
 
         // Reset clears everything

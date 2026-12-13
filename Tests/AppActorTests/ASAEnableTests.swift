@@ -96,24 +96,13 @@ final class ASAEnableTests: XCTestCase {
         let config = AppActorPaymentConfiguration(apiKey: "pk_test_asa_opts")
         appactor.configureForTesting(config: config, client: mockClient, storage: storage)
 
-        let beforeCount = await appactor.pendingASAPurchaseEventCount
-        XCTAssertEqual(beforeCount, 0)
-
-        let options = AppActorASAOptions(
-            autoTrackPurchases: false,
-            trackInSandbox: true,
-            debugMode: true
-        )
+        let options = AppActorASAOptions(debugMode: true)
         try appactor.enableAppleSearchAdsTracking(options: options)
 
         XCTAssertNotNil(appactor.asaManager)
-        let afterCount = await appactor.pendingASAPurchaseEventCount
-        XCTAssertEqual(afterCount, 0)
 
         let diag = await appactor.asaDiagnostics()
         XCTAssertEqual(diag?.pendingPurchaseEventCount, 0)
-        XCTAssertEqual(diag?.autoTrackPurchases, false)
-        XCTAssertEqual(diag?.trackInSandbox, true)
         XCTAssertEqual(diag?.debugMode, true)
     }
 
@@ -149,7 +138,7 @@ final class ASAEnableTests: XCTestCase {
             client: mockClient,
             storage: storage,
             tokenProvider: MockASATokenProvider(),
-            options: AppActorASAOptions(autoTrackPurchases: true, debugMode: false),
+            options: AppActorASAOptions(debugMode: false),
             sdkVersion: "1.0.0-test"
         )
         appactor.asaManager = manager

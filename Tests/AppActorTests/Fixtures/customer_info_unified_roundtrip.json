@@ -19,9 +19,9 @@
       "willRenew" : true
     }
   },
-  "firstSeen" : "2023-11-01T00:00:00Z",
+  "firstSeen" : 720489600,
   "isComputedOffline" : false,
-  "lastSeen" : "2023-11-14T00:00:00Z",
+  "lastSeen" : 721612800,
   "managementUrl" : "https:\/\/apps.apple.com\/account\/subscriptions",
   "nonSubscriptions" : {
     "com.app.gems_100" : [
@@ -30,22 +30,22 @@
         "isRefund" : false,
         "isSandbox" : false,
         "productIdentifier" : "com.app.gems_100",
-        "purchaseDate" : "2023-11-14T00:00:00Z",
+        "purchaseDate" : 721612800,
         "store" : "app_store"
       }
     ]
   },
-  "requestDate" : "2023-11-14T00:00:00Z",
+  "requestDate" : 721612800,
   "snapshotDate" : 721692800,
   "subscriptions" : {
     "com.app.annual" : {
       "autoRenew" : true,
-      "expiresDate" : "2099-11-14T00:00:00Z",
+      "expiresDate" : 3119990400,
       "isActive" : true,
       "isSandbox" : false,
       "periodType" : "annual",
       "productIdentifier" : "com.app.annual",
-      "purchaseDate" : "2023-11-14T00:00:00Z",
+      "purchaseDate" : 721612800,
       "status" : "active",
       "store" : "app_store",
       "subscriptionKey" : "com.app.annual"

@@ -65,8 +65,8 @@ extension AppActor {
     /// Returns the most recently cached offerings without making a network call: the last
     /// ``offerings()`` result, or those `configure()` loaded before any call.
     /// Returns `nil` if offerings have not been fetched yet.
-    public var cachedOfferings: AppActorOfferings? {
-        paymentOfferings
+    public nonisolated var cachedOfferings: AppActorOfferings? {
+        AppActorPaymentContext._offerings
     }
 
     /// Sets a bundled JSON file as fallback offerings for first-launch offline scenarios.
@@ -129,7 +129,7 @@ extension AppActor {
     }
 
     var paymentOfferings: AppActorOfferings? {
-        get { paymentContext.offerings }
-        set { paymentContext.offerings = newValue }
+        get { cachedOfferings }
+        set { AppActorPaymentContext._offerings = newValue }
     }
 }

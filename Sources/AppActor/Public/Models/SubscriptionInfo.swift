@@ -4,7 +4,7 @@ import Foundation
 ///
 /// Replaces the old nested `AppActorCustomerInfo.Subscription`. Contains
 /// the full server-authoritative subscription state for a single subscription key.
-/// Date fields are stored as String? (server format) with computed `Date?` helpers.
+/// Dates accept both ISO-8601 strings from legacy caches and native Codable dates.
 public struct AppActorSubscriptionInfo: Sendable, Codable, Equatable {
 
     /// Opaque subscription key used by the backend map. Can be compound on Android.
@@ -13,18 +13,18 @@ public struct AppActorSubscriptionInfo: Sendable, Codable, Equatable {
     public let basePlanId: String?
     public let offerId: String?
     public let isActive: Bool
-    public let expiresDate: String?
-    public let purchaseDate: String?
-    public let startsAt: String?
+    public let expiresDate: Date?
+    public let purchaseDate: Date?
+    public let startsAt: Date?
     public let periodType: AppActorPeriodType?
     public let store: AppActorStore?
     public let status: String?
     public let autoRenew: Bool?
     public let isSandbox: Bool?
-    public let gracePeriodExpiresAt: String?
-    public let unsubscribeDetectedAt: String?
+    public let gracePeriodExpiresAt: Date?
+    public let unsubscribeDetectedAt: Date?
     public let cancellationReason: AppActorCancellationReason?
-    public let renewedAt: String?
+    public let renewedAt: Date?
     public let originalTransactionId: String?
     public let latestTransactionId: String?
     public let activePromotionalOfferType: String?
@@ -32,23 +32,23 @@ public struct AppActorSubscriptionInfo: Sendable, Codable, Equatable {
 
     // MARK: - Computed Date Helpers
 
-    /// Parsed `expiresDate` as `Date`, or `nil` if missing/unparseable.
-    public var expires: Date? { expiresDate.flatMap { AppActorCustomerDateParser.date(from: $0) } }
+    /// Compatibility alias for `expiresDate`.
+    public var expires: Date? { expiresDate }
 
-    /// Parsed `purchaseDate` as `Date`, or `nil` if missing/unparseable.
-    public var purchased: Date? { purchaseDate.flatMap { AppActorCustomerDateParser.date(from: $0) } }
+    /// Compatibility alias for `purchaseDate`.
+    public var purchased: Date? { purchaseDate }
 
-    /// Parsed `startsAt` as `Date`, or `nil` if missing/unparseable.
-    public var starts: Date? { startsAt.flatMap { AppActorCustomerDateParser.date(from: $0) } }
+    /// Compatibility alias for `startsAt`.
+    public var starts: Date? { startsAt }
 
-    /// Parsed `gracePeriodExpiresAt` as `Date`, or `nil` if missing/unparseable.
-    public var gracePeriodExpires: Date? { gracePeriodExpiresAt.flatMap { AppActorCustomerDateParser.date(from: $0) } }
+    /// Compatibility alias for `gracePeriodExpiresAt`.
+    public var gracePeriodExpires: Date? { gracePeriodExpiresAt }
 
-    /// Parsed `unsubscribeDetectedAt` as `Date`, or `nil` if missing/unparseable.
-    public var unsubscribeDetected: Date? { unsubscribeDetectedAt.flatMap { AppActorCustomerDateParser.date(from: $0) } }
+    /// Compatibility alias for `unsubscribeDetectedAt`.
+    public var unsubscribeDetected: Date? { unsubscribeDetectedAt }
 
-    /// Parsed `renewedAt` as `Date`, or `nil` if missing/unparseable.
-    public var renewed: Date? { renewedAt.flatMap { AppActorCustomerDateParser.date(from: $0) } }
+    /// Compatibility alias for `renewedAt`.
+    public var renewed: Date? { renewedAt }
 
     // MARK: - Computed Convenience
 
@@ -69,18 +69,18 @@ public struct AppActorSubscriptionInfo: Sendable, Codable, Equatable {
         basePlanId: String? = nil,
         offerId: String? = nil,
         isActive: Bool,
-        expiresDate: String? = nil,
-        purchaseDate: String? = nil,
-        startsAt: String? = nil,
+        expiresDate: Date? = nil,
+        purchaseDate: Date? = nil,
+        startsAt: Date? = nil,
         periodType: AppActorPeriodType? = nil,
         store: AppActorStore? = nil,
         status: String? = nil,
         autoRenew: Bool? = nil,
         isSandbox: Bool? = nil,
-        gracePeriodExpiresAt: String? = nil,
-        unsubscribeDetectedAt: String? = nil,
+        gracePeriodExpiresAt: Date? = nil,
+        unsubscribeDetectedAt: Date? = nil,
         cancellationReason: AppActorCancellationReason? = nil,
-        renewedAt: String? = nil,
+        renewedAt: Date? = nil,
         originalTransactionId: String? = nil,
         latestTransactionId: String? = nil,
         activePromotionalOfferType: String? = nil,
@@ -146,18 +146,18 @@ public struct AppActorSubscriptionInfo: Sendable, Codable, Equatable {
             basePlanId: try container.decodeIfPresent(String.self, forKey: .basePlanId),
             offerId: try container.decodeIfPresent(String.self, forKey: .offerId),
             isActive: try container.decodeIfPresent(Bool.self, forKey: .isActive) ?? false,
-            expiresDate: try container.decodeIfPresent(String.self, forKey: .expiresDate),
-            purchaseDate: try container.decodeIfPresent(String.self, forKey: .purchaseDate),
-            startsAt: try container.decodeIfPresent(String.self, forKey: .startsAt),
+            expiresDate: container.customerDate(forKey: .expiresDate),
+            purchaseDate: container.customerDate(forKey: .purchaseDate),
+            startsAt: container.customerDate(forKey: .startsAt),
             periodType: try container.decodeIfPresent(AppActorPeriodType.self, forKey: .periodType),
             store: try container.decodeIfPresent(AppActorStore.self, forKey: .store),
             status: try container.decodeIfPresent(String.self, forKey: .status),
             autoRenew: try container.decodeIfPresent(Bool.self, forKey: .autoRenew),
             isSandbox: try container.decodeIfPresent(Bool.self, forKey: .isSandbox),
-            gracePeriodExpiresAt: try container.decodeIfPresent(String.self, forKey: .gracePeriodExpiresAt),
-            unsubscribeDetectedAt: try container.decodeIfPresent(String.self, forKey: .unsubscribeDetectedAt),
+            gracePeriodExpiresAt: container.customerDate(forKey: .gracePeriodExpiresAt),
+            unsubscribeDetectedAt: container.customerDate(forKey: .unsubscribeDetectedAt),
             cancellationReason: try container.decodeIfPresent(AppActorCancellationReason.self, forKey: .cancellationReason),
-            renewedAt: try container.decodeIfPresent(String.self, forKey: .renewedAt),
+            renewedAt: container.customerDate(forKey: .renewedAt),
             originalTransactionId: try container.decodeIfPresent(String.self, forKey: .originalTransactionId),
             latestTransactionId: try container.decodeIfPresent(String.self, forKey: .latestTransactionId),
             activePromotionalOfferType: try container.decodeIfPresent(String.self, forKey: .activePromotionalOfferType),

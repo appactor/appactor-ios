@@ -31,8 +31,6 @@ final class DiagnosticsViewModel: ObservableObject {
         let attributionCompleted: Bool
         let pendingPurchaseEventCount: Int
         let debugMode: Bool
-        let autoTrackPurchases: Bool
-        let trackInSandbox: Bool
         let timestamp: Date
 
         var formattedTime: String { Self.fmt.string(from: timestamp) }
@@ -63,8 +61,6 @@ final class DiagnosticsViewModel: ObservableObject {
                     attributionCompleted: diag.attributionCompleted,
                     pendingPurchaseEventCount: diag.pendingPurchaseEventCount,
                     debugMode: diag.debugMode,
-                    autoTrackPurchases: diag.autoTrackPurchases,
-                    trackInSandbox: diag.trackInSandbox,
                     timestamp: Date()
                 )
                 appState.logStore.log("🔄 ASA state snapshot taken")
@@ -74,8 +70,6 @@ final class DiagnosticsViewModel: ObservableObject {
                     attributionCompleted: false,
                     pendingPurchaseEventCount: 0,
                     debugMode: false,
-                    autoTrackPurchases: false,
-                    trackInSandbox: false,
                     timestamp: Date()
                 )
                 appState.logStore.log("ASA not configured")

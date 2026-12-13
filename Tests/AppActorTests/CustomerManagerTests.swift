@@ -97,7 +97,7 @@ private func makeCustomerInfo(
         subscriptions: subscriptions,
         snapshotDate: Date(),
         appUserId: appUserId,
-        requestDate: "2025-01-01T00:00:00Z"
+        requestDate: AppActorCustomerDateParser.date(from: "2025-01-01T00:00:00Z")
     )
 }
 
@@ -108,7 +108,7 @@ private func makePremiumInfo(appUserId: String = "user_123") -> AppActorCustomer
             "premium": AppActorEntitlementInfo(id: "premium", isActive: true, productID: "com.app.monthly")
         ],
         subscriptions: [
-            "com.app.monthly": AppActorSubscriptionInfo(productIdentifier: "com.app.monthly", isActive: true, expiresDate: "2099-12-31T23:59:59Z")
+            "com.app.monthly": AppActorSubscriptionInfo(productIdentifier: "com.app.monthly", isActive: true, expiresDate: AppActorCustomerDateParser.date(from: "2099-12-31T23:59:59Z"))
         ]
     )
 }
@@ -434,7 +434,7 @@ final class CustomerManagerTests: XCTestCase {
         let info = AppActorCustomerInfo(dto: dto, appUserId: "dto_user", requestDate: "2025-06-01T12:00:00Z")
 
         XCTAssertEqual(info.appUserId, "dto_user")
-        XCTAssertEqual(info.requestDate, "2025-06-01T12:00:00Z")
+        XCTAssertEqual(info.requestDate, AppActorCustomerDateParser.date(from: "2025-06-01T12:00:00Z"))
         XCTAssertEqual(info.entitlements.count, 1)
         XCTAssertEqual(info.entitlements["pro"]?.id, "pro")
         XCTAssertTrue(info.entitlements["pro"]?.isActive == true)
@@ -563,8 +563,8 @@ final class CustomerManagerTests: XCTestCase {
         XCTAssertEqual(info.tokenBalance?.renewable, 500)
         XCTAssertEqual(info.tokenBalance?.nonRenewable, 200)
         XCTAssertEqual(info.tokenBalance?.total, 700)
-        XCTAssertEqual(info.firstSeen, "2026-01-15T00:00:00.000Z")
-        XCTAssertEqual(info.lastSeen, "2026-03-06T12:00:00.000Z")
+        XCTAssertEqual(info.firstSeen, AppActorCustomerDateParser.date(from: "2026-01-15T00:00:00.000Z"))
+        XCTAssertEqual(info.lastSeen, AppActorCustomerDateParser.date(from: "2026-03-06T12:00:00.000Z"))
     }
 
     // MARK: - ETagManager Save and Load
@@ -733,12 +733,12 @@ final class CustomerManagerTests: XCTestCase {
             subscriptions: [
                 "com.app.monthly": AppActorSubscriptionInfo(
                     productIdentifier: "com.app.monthly", isActive: true,
-                    expiresDate: "2099-12-31T23:59:59Z",
+                    expiresDate: AppActorCustomerDateParser.date(from: "2099-12-31T23:59:59Z"),
                     store: .appStore
                 )
             ],
             appUserId: appUserId,
-            requestDate: "2025-06-15T12:00:00Z"
+            requestDate: AppActorCustomerDateParser.date(from: "2025-06-15T12:00:00Z")
         )
 
         client.getCustomerHandler = { userId, eTag in
@@ -761,7 +761,7 @@ final class CustomerManagerTests: XCTestCase {
         XCTAssertFalse(info1.activeEntitlements.isEmpty)
         XCTAssertEqual(info1.subscriptions.count, 1)
         XCTAssertEqual(info1.subscriptions["com.app.monthly"]?.store, .appStore)
-        XCTAssertEqual(info1.requestDate, "2025-06-15T12:00:00Z")
+        XCTAssertEqual(info1.requestDate, AppActorCustomerDateParser.date(from: "2025-06-15T12:00:00Z"))
 
         // Verify cache saved with eTag + cachedAt
         let cached1 = await etagManager.cached(AppActorCustomerInfo.self, for: .customer(appUserId: appUserId))
@@ -954,9 +954,9 @@ final class CustomerManagerTests: XCTestCase {
     func testCustomerInfoDateAccessors() {
         let info = AppActorCustomerInfo(
             appUserId: "user_dates",
-            requestDate: "2025-06-15T12:00:00Z",
-            firstSeen: "2025-01-01T00:00:00.000Z",
-            lastSeen: "2025-06-15T12:00:00Z"
+            requestDate: AppActorCustomerDateParser.date(from: "2025-06-15T12:00:00Z"),
+            firstSeen: AppActorCustomerDateParser.date(from: "2025-01-01T00:00:00.000Z"),
+            lastSeen: AppActorCustomerDateParser.date(from: "2025-06-15T12:00:00Z")
         )
         XCTAssertNotNil(info.firstSeenDate)
         XCTAssertNotNil(info.lastSeenDate)
@@ -999,29 +999,23 @@ final class CustomerManagerTests: XCTestCase {
     }
 
     func testSubscriptionAllDateAccessors() {
-        // AppActorSubscriptionInfo stores dates as String? with computed Date? helpers
         let sub = AppActorSubscriptionInfo(
             productIdentifier: "com.app.monthly",
             isActive: true,
-            gracePeriodExpiresAt: "2025-07-01T00:00:00Z",
-            unsubscribeDetectedAt: "2025-06-25T08:30:00Z",
-            renewedAt: "2025-06-15T10:00:00.123Z"
+            gracePeriodExpiresAt: AppActorCustomerDateParser.date(from: "2025-07-01T00:00:00Z"),
+            unsubscribeDetectedAt: AppActorCustomerDateParser.date(from: "2025-06-25T08:30:00Z"),
+            renewedAt: AppActorCustomerDateParser.date(from: "2025-06-15T10:00:00.123Z")
         )
         XCTAssertNotNil(sub.gracePeriodExpires)
         XCTAssertNotNil(sub.unsubscribeDetected)
         XCTAssertNotNil(sub.renewed)
     }
 
-    func testDateAccessorsNilOnInvalidString() {
-        // For subscription's string-based dates, invalid strings return nil
-        let sub = AppActorSubscriptionInfo(
-            productIdentifier: "bad",
-            isActive: false,
-            gracePeriodExpiresAt: "not-a-date",
-            unsubscribeDetectedAt: "garbage"
-        )
-        XCTAssertNil(sub.gracePeriodExpires)
-        XCTAssertNil(sub.unsubscribeDetected)
+    func testDateAccessorsNilOnInvalidString() throws {
+        let json = #"{"gracePeriodExpiresAt":"not-a-date","unsubscribeDetectedAt":"garbage"}"#
+        let sub = try JSONDecoder().decode(AppActorSubscriptionInfo.self, from: Data(json.utf8))
+        XCTAssertNil(sub.gracePeriodExpiresAt)
+        XCTAssertNil(sub.unsubscribeDetectedAt)
     }
 
     // MARK: - Phase 2: NonSubscription Model
@@ -1092,7 +1086,7 @@ final class CustomerManagerTests: XCTestCase {
                 "com.app.item": [
                     AppActorNonSubscription(
                         productIdentifier: "com.app.item",
-                        purchaseDate: "2025-01-01T00:00:00Z",
+                        purchaseDate: AppActorCustomerDateParser.date(from: "2025-01-01T00:00:00Z"),
                         store: .appStore,
                         isSandbox: false
                     )
@@ -1163,7 +1157,7 @@ final class CustomerManagerTests: XCTestCase {
 
         // cancellationReason is AppActorCancellationReason? — "BILLING_ERROR" has no matching raw value → nil
         XCTAssertNil(sub.cancellationReason)
-        XCTAssertEqual(sub.renewedAt, "2025-06-15T10:00:00Z")
+        XCTAssertEqual(sub.renewedAt, AppActorCustomerDateParser.date(from: "2025-06-15T10:00:00Z"))
         XCTAssertNotNil(sub.renewed)
         XCTAssertEqual(sub.originalTransactionId, "1000000123456789")
         XCTAssertEqual(sub.latestTransactionId, "1000000987654321")

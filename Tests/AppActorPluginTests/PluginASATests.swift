@@ -131,8 +131,8 @@ final class PluginASATests: XCTestCase {
         XCTAssertEqual(success["attribution_completed"] as? Bool, true)
         XCTAssertEqual(success["pending_purchase_event_count"] as? Int, 0)
         XCTAssertEqual(success["debug_mode"] as? Bool, true)
-        XCTAssertEqual(success["auto_track_purchases"] as? Bool, false)
-        XCTAssertEqual(success["track_in_sandbox"] as? Bool, true)
+        XCTAssertEqual(success["auto_track_purchases"] as? Bool, true)
+        XCTAssertEqual(success["track_in_sandbox"] as? Bool, false)
     }
 
     func testGetASADiagnosticsReturnsNullWhenNotConfigured() async throws {
@@ -161,8 +161,6 @@ final class PluginASATests: XCTestCase {
 
         appActor.asaManager = makeASAManager(
             options: AppActorASAOptions(
-                autoTrackPurchases: false,
-                trackInSandbox: true,
                 debugMode: true
             ),
             attributionCompleted: true
@@ -175,8 +173,8 @@ final class PluginASATests: XCTestCase {
         XCTAssertEqual(success["attribution_completed"] as? Bool, true)
         XCTAssertEqual(success["pending_purchase_event_count"] as? Int, 0)
         XCTAssertEqual(success["debug_mode"] as? Bool, true)
-        XCTAssertEqual(success["auto_track_purchases"] as? Bool, false)
-        XCTAssertEqual(success["track_in_sandbox"] as? Bool, true)
+        XCTAssertEqual(success["auto_track_purchases"] as? Bool, true)
+        XCTAssertEqual(success["track_in_sandbox"] as? Bool, false)
     }
 
     func testGetPendingASAPurchaseEventCountReturnsZero() async throws {

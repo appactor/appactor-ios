@@ -23,21 +23,25 @@ AppActor handles in-app purchases, subscriptions, and entitlements so you can fo
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/appactor/appactor-ios.git", from: "0.3.1")
+    .package(url: "https://github.com/appactor/appactor-ios.git", from: "0.3.2")
 ]
 ```
 
 ### CocoaPods
 
 ```ruby
-pod 'AppActor', :git => 'https://github.com/appactor/appactor-ios.git', :tag => '0.3.1'
+pod 'AppActor', :git => 'https://github.com/appactor/appactor-ios.git', :tag => '0.3.2'
 ```
+
+## Migrating to 0.3.2
+
+Call `try await AppActor.configure(...)` to handle invalid local configuration. Network and StoreKit startup run in the background. Read `AppActor.shared.cachedOfferings` synchronously from any actor. A successful `logOut()` returns Void. Customer, subscription and non-subscription timestamps are now optional `Date` values.
 
 ## Quick Start
 
 ```swift
 // Configure once (non-blocking: returns once local identity & disk cache are ready)
-await AppActor.configure(apiKey: "pk_YOUR_API_KEY")
+try await AppActor.configure(apiKey: "pk_YOUR_API_KEY")
 
 // Fetch offerings (automatically applies offering-targeted A/B experiments)
 let offerings = try await AppActor.shared.offerings()

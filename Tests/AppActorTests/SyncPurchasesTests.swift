@@ -1,6 +1,6 @@
 import XCTest
 import StoreKit
-@testable import AppActor
+@_spi(AppActorPlugin) @testable import AppActor
 
 @MainActor
 final class SyncPurchasesTests: XCTestCase {
@@ -199,9 +199,9 @@ final class SyncPurchasesTests: XCTestCase {
             subscriptions: [:],
             nonSubscriptions: [:],
             appUserId: expectedUserId,
-            requestDate: "2026-04-15T10:00:00Z",
-            firstSeen: "2026-04-14T10:00:00Z",
-            lastSeen: "2026-04-15T10:00:00Z"
+            requestDate: AppActorCustomerDateParser.date(from: "2026-04-15T10:00:00Z"),
+            firstSeen: AppActorCustomerDateParser.date(from: "2026-04-14T10:00:00Z"),
+            lastSeen: AppActorCustomerDateParser.date(from: "2026-04-15T10:00:00Z")
         )
         await customerManager.seedCache(info: cachedInfo, eTag: "etag_cached", appUserId: expectedUserId)
 
@@ -242,9 +242,9 @@ final class SyncPurchasesTests: XCTestCase {
             subscriptions: [:],
             nonSubscriptions: [:],
             appUserId: expectedUserId,
-            requestDate: "2026-04-15T10:00:00Z",
-            firstSeen: "2026-04-14T10:00:00Z",
-            lastSeen: "2026-04-15T10:00:00Z"
+            requestDate: AppActorCustomerDateParser.date(from: "2026-04-15T10:00:00Z"),
+            firstSeen: AppActorCustomerDateParser.date(from: "2026-04-14T10:00:00Z"),
+            lastSeen: AppActorCustomerDateParser.date(from: "2026-04-15T10:00:00Z")
         )
         await customerManager.seedCache(info: cachedInfo, eTag: "etag_cached", appUserId: expectedUserId)
 

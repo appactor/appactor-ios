@@ -83,8 +83,8 @@ final class CustomerInfoUnificationTests: XCTestCase {
         let subscription = AppActorSubscriptionInfo(
             productIdentifier: "com.app.annual",
             isActive: true,
-            expiresDate: "2099-11-14T00:00:00Z",
-            purchaseDate: "2023-11-14T00:00:00Z",
+            expiresDate: AppActorCustomerDateParser.date(from: "2099-11-14T00:00:00Z"),
+            purchaseDate: AppActorCustomerDateParser.date(from: "2023-11-14T00:00:00Z"),
             periodType: .annual,
             store: .appStore,
             status: "active",
@@ -94,7 +94,7 @@ final class CustomerInfoUnificationTests: XCTestCase {
 
         let nonSubscription = AppActorNonSubscription(
             productIdentifier: "com.app.gems_100",
-            purchaseDate: "2023-11-14T00:00:00Z",
+            purchaseDate: AppActorCustomerDateParser.date(from: "2023-11-14T00:00:00Z"),
             store: .appStore,
             isSandbox: false,
             isConsumable: true,
@@ -108,9 +108,9 @@ final class CustomerInfoUnificationTests: XCTestCase {
             consumableBalances: nil,
             snapshotDate: snapshotDate,
             appUserId: "user_roundtrip_001",
-            requestDate: "2023-11-14T00:00:00Z",
-            firstSeen: "2023-11-01T00:00:00Z",
-            lastSeen: "2023-11-14T00:00:00Z",
+            requestDate: AppActorCustomerDateParser.date(from: "2023-11-14T00:00:00Z"),
+            firstSeen: AppActorCustomerDateParser.date(from: "2023-11-01T00:00:00Z"),
+            lastSeen: AppActorCustomerDateParser.date(from: "2023-11-14T00:00:00Z"),
             managementUrl: "https://apps.apple.com/account/subscriptions"
         )
 
@@ -155,9 +155,9 @@ final class CustomerInfoUnificationTests: XCTestCase {
 
         // Payment-mode fields preserved
         XCTAssertEqual(decoded.appUserId, "user_roundtrip_001")
-        XCTAssertEqual(decoded.requestDate, "2023-11-14T00:00:00Z")
-        XCTAssertEqual(decoded.firstSeen, "2023-11-01T00:00:00Z")
-        XCTAssertEqual(decoded.lastSeen, "2023-11-14T00:00:00Z")
+        XCTAssertEqual(decoded.requestDate, AppActorCustomerDateParser.date(from: "2023-11-14T00:00:00Z"))
+        XCTAssertEqual(decoded.firstSeen, AppActorCustomerDateParser.date(from: "2023-11-01T00:00:00Z"))
+        XCTAssertEqual(decoded.lastSeen, AppActorCustomerDateParser.date(from: "2023-11-14T00:00:00Z"))
         XCTAssertEqual(decoded.managementUrl, "https://apps.apple.com/account/subscriptions")
 
         // No consumable balances in payment mode
@@ -330,8 +330,8 @@ final class CustomerInfoUnificationTests: XCTestCase {
         let original = AppActorSubscriptionInfo(
             productIdentifier: "com.app.annual",
             isActive: true,
-            expiresDate: "2024-11-14T00:00:00Z",
-            purchaseDate: "2023-11-14T00:00:00Z",
+            expiresDate: AppActorCustomerDateParser.date(from: "2024-11-14T00:00:00Z"),
+            purchaseDate: AppActorCustomerDateParser.date(from: "2023-11-14T00:00:00Z"),
             periodType: .annual,
             store: .appStore,
             status: "active",
@@ -352,8 +352,8 @@ final class CustomerInfoUnificationTests: XCTestCase {
 
         XCTAssertEqual(decoded.productIdentifier, "com.app.annual")
         XCTAssertTrue(decoded.isActive)
-        XCTAssertEqual(decoded.expiresDate, "2024-11-14T00:00:00Z")
-        XCTAssertEqual(decoded.purchaseDate, "2023-11-14T00:00:00Z")
+        XCTAssertEqual(decoded.expiresDate, AppActorCustomerDateParser.date(from: "2024-11-14T00:00:00Z"))
+        XCTAssertEqual(decoded.purchaseDate, AppActorCustomerDateParser.date(from: "2023-11-14T00:00:00Z"))
         XCTAssertEqual(decoded.periodType, .annual)
         XCTAssertEqual(decoded.store, .appStore)
         XCTAssertEqual(decoded.status, "active")
@@ -375,7 +375,7 @@ final class CustomerInfoUnificationTests: XCTestCase {
     func testNonSubscriptionCodableRoundtrip() throws {
         let original = AppActorNonSubscription(
             productIdentifier: "com.app.gems_500",
-            purchaseDate: "2023-11-14T00:00:00Z",
+            purchaseDate: AppActorCustomerDateParser.date(from: "2023-11-14T00:00:00Z"),
             store: .appStore,
             isSandbox: false,
             isConsumable: true,
@@ -386,7 +386,7 @@ final class CustomerInfoUnificationTests: XCTestCase {
         let decoded = try decoder.decode(AppActorNonSubscription.self, from: data)
 
         XCTAssertEqual(decoded.productIdentifier, "com.app.gems_500")
-        XCTAssertEqual(decoded.purchaseDate, "2023-11-14T00:00:00Z")
+        XCTAssertEqual(decoded.purchaseDate, AppActorCustomerDateParser.date(from: "2023-11-14T00:00:00Z"))
         XCTAssertEqual(decoded.store, .appStore)
         XCTAssertEqual(decoded.isSandbox, false)
         XCTAssertEqual(decoded.isConsumable, true)

@@ -1,5 +1,5 @@
 import Foundation
-@_spi(AppActorPluginSupport) import AppActor
+import AppActor
 
 struct ConfigureRequest: AppActorPluginRequest {
     static let method = "configure"
@@ -14,13 +14,7 @@ struct ConfigureRequest: AppActorPluginRequest {
 
     @MainActor
     func execute() async throws -> AppActorPluginResult {
-        let config = AppActorPaymentConfiguration(apiKey: apiKey, appUserId: appUserId)
-        if let validationError = config.validationError {
-            throw AppActorPluginError(from: validationError)
-        }
-
-        let options = resolvedOptions()
-        await AppActor.configure(apiKey: apiKey, appUserId: appUserId, options: options)
+        try await AppActor.configure(apiKey: apiKey, appUserId: appUserId, options: resolvedOptions())
         return .successVoid
     }
 

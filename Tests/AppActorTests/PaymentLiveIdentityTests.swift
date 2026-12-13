@@ -182,8 +182,8 @@ final class PaymentLiveIdentityTests: XCTestCase {
 
         // Step 2: Logout
         LiveTestLog.log("Step 2 - Logging out...")
-        let result = try await appactor.logOut()
-        LiveTestLog.log("Step 2 - Logout completed locally: \(result)")
+        try await appactor.logOut()
+        LiveTestLog.log("Step 2 - Logout completed locally")
 
         let postLogoutId = appactor.appUserId
         LiveTestLog.log("Step 2 - Post-logout currentAppUserId: \(postLogoutId ?? "nil")")

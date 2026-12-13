@@ -46,7 +46,7 @@ final class BootstrapLifecycleTests: XCTestCase {
 
     /// Verifies that calling configure() while already configured returns false and does NOT crash.
     /// The assertionFailure was removed — the guard now silently logs a warning.
-    func testDoubleConfigureReturnsFalseWithoutCrash() {
+    func testDoubleConfigureReturnsFalseWithoutCrash() throws {
         // Arrange: put the SDK into .configured state via the instance method (no startup)
         let config = AppActorPaymentConfiguration(
             apiKey: "pk_test_boot06",
@@ -56,7 +56,7 @@ final class BootstrapLifecycleTests: XCTestCase {
         XCTAssertEqual(appactor.paymentLifecycle, .configured)
 
         // Act: call configureInternal() again — should return false without assertionFailure crash
-        let result = appactor.configureInternal(config)
+        let result = try appactor.configureInternal(config)
 
         // Assert: guard rejected the call; lifecycle unchanged
         XCTAssertFalse(result, "configureInternal() must return false when already configured")
@@ -66,7 +66,7 @@ final class BootstrapLifecycleTests: XCTestCase {
 
     /// Verifies that calling configure() during reset() (.resetting state) returns false
     /// without crashing. The assertionFailure was removed.
-    func testConfigureDuringResetReturnsFalseWithoutCrash() {
+    func testConfigureDuringResetReturnsFalseWithoutCrash() throws {
         // Arrange: manually set lifecycle to .resetting
         appactor.paymentLifecycle = .resetting
 
@@ -76,7 +76,7 @@ final class BootstrapLifecycleTests: XCTestCase {
         )
 
         // Act: call configureInternal() during .resetting — must return false
-        let result = appactor.configureInternal(config)
+        let result = try appactor.configureInternal(config)
 
         // Assert: guard rejected the call; lifecycle unchanged
         XCTAssertFalse(result, "configureInternal() must return false during reset()")
@@ -201,17 +201,17 @@ final class BootstrapLifecycleTests: XCTestCase {
         let second = AppActorPaymentConfiguration(apiKey: "pk_test_e8a_second", baseURL: baseURL)
 
         // configureAndStart is non-blocking; startupTask runs in background.
-        await self.appactor.configureAndStart(first, testClient: firstClient)
+        try await self.appactor.configureAndStart(first, testClient: firstClient)
         let firstBgTask = try XCTUnwrap(appactor.paymentContext.startupTask)
         await fulfillment(of: [customerFetchStarted], timeout: 5)
 
         // Cancel the background startup and trigger a second configure before revert settles.
         firstBgTask.cancel()
-        let secondStartup = Task { await self.appactor.configureAndStart(second, testClient: self.mockClient) }
+        let secondStartup = Task { try await self.appactor.configureAndStart(second, testClient: self.mockClient) }
 
         let settled = expectation(description: "second configure() and its background startup settle")
         Task { @MainActor in
-            await secondStartup.value
+            do { try await secondStartup.value } catch { XCTFail("Unexpected configuration error: \(error)") }
             await self.appactor.paymentContext.startupTask?.value
             settled.fulfill()
         }
@@ -299,10 +299,9 @@ final class BootstrapLifecycleTests: XCTestCase {
         storage.setAppUserId("authenticated-user-001")
 
         // Act: call logOut() — drainAll() runs on the empty processor, then caches are cleared
-        let logoutSucceeded = try await appactor.logOut()
+        try await appactor.logOut()
 
         // Assert: logout succeeded and a new anonymous identity was generated
-        XCTAssertTrue(logoutSucceeded, "Local logout should still return true")
         let newUserId = storage.currentAppUserId
         XCTAssertNotNil(newUserId, "A new anonymous user ID must be generated after logout")
         XCTAssertTrue(newUserId?.hasPrefix("appactor-anon-") ?? false,
