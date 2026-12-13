@@ -96,15 +96,33 @@ try await AppActor.shared.setAttributes([
 `$attConsentStatus` when available. `$ipCountry` is server/proxy-derived; the iOS
 SDK does not perform IP geolocation.
 
-AppActor does not collect IDFV by default. If you intentionally need device ID
-collection, call `collectDeviceIdentifiers()`, which includes the same profile
-context and may also send `$idfv` on supported iOS devices. The host app is
-responsible for the matching App Store privacy disclosure when it opts in.
+Call `try await AppActor.shared.collectDeviceIdentifiers()` to opt in to device IDs.
+It can send `$idfv` and, if the app has loaded AdSupport and ATT is already
+authorized, a nonzero `$idfa`. The SDK never asks for tracking permission or
+links AdSupport itself. Call again after a consent change. The app controls
+consent and privacy disclosures. `$idfa` and `$fcmToken` are reserved keys.
 
 Integration identifiers (`AppActor.shared.setIntegrationIdentifier(...)`) and
 attribution updates (`AppActor.shared.updateAttribution(...)`) stay on their
 dedicated integration/attribution endpoints; they are not written through
 `setAttributes(_:)`.
+
+### Campaign links and integration IDs
+
+Pass a trusted incoming link to `try await AppActor.shared.collectAttributionFromUrl(url)` after consent.
+The helper reads only the query. It saves `ttclid`, `gclid`, `gbraid` and
+`wbraid` as integration IDs. The first available ID in that order, then
+`fbclid`, becomes `click_id`. The raw `fbclid` is kept in attribution
+metadata separately from `fbc`.
+
+`utm_source`, `utm_medium`, `utm_campaign`, `utm_term`, `utm_content` and
+`utm_id` map to source, medium, campaign, keyword, creative and campaign ID.
+The first valid value wins. Empty values, control characters and oversized
+values are skipped. Limits in UTF-16 units are 8192 per link, 64 for source,
+120 for campaign ID and 255 for other values. No full URL or IP is sent.
+
+`AppActorIntegrationIdentifier` supports 42 keys, including separate
+`onesignal_id` and `onesignal_external_id` values. The string API remains available.
 
 ## Payment Restore & Retry Policy
 

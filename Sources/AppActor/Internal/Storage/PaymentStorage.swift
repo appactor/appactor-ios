@@ -19,8 +19,8 @@ enum AppActorPaymentStorageKey {
     static let pendingPurchaseContexts = "appactor_pending_purchase_contexts_v1"
     static let foldedAnonymousAppUser = "appactor_folded_anonymous_app_user_v1"
     static let reportedExperimentExposures = "appactor_reported_experiment_exposures_v1"
-    /// Per-user fingerprint of the last successfully delivered automatic device-attribute
-    /// bucket. Lets cold start skip the redundant attribute PATCH when nothing changed.
+    /// Keep the explicit collection fingerprint separate from the automatic profile context.
+    static let deviceIdentifiersFingerprintPrefix = "appactor_device_ids_fp_v1_"
     static let automaticProfileContextFingerprintPrefix = "appactor_profile_context_fp_v1_"
 
     /// Set once the one-time purge of unverified salt-route cache entries has run.
@@ -165,7 +165,7 @@ extension AppActorPaymentStorage {
         // Defensive: also drop the current user's device-attribute fingerprint.
         // (reset()/logOut() clear it directly on the real identity-transition paths.)
         if let userId = currentAppUserId {
-            remove(forKey: AppActorPaymentStorageKey.automaticProfileContextFingerprintPrefix + userId)
+            setAutomaticProfileContextFingerprint(nil, appUserId: userId)
         }
         remove(forKey: AppActorPaymentStorageKey.appUserId)
         remove(forKey: AppActorPaymentStorageKey.appAccountToken)
@@ -207,6 +207,9 @@ extension AppActorPaymentStorage {
     /// Records the fingerprint of the automatic device-attribute bucket most recently
     /// confirmed delivered for `appUserId`.
     func setAutomaticProfileContextFingerprint(_ fingerprint: String?, appUserId: String) {
+        if fingerprint == nil {
+            remove(forKey: AppActorPaymentStorageKey.deviceIdentifiersFingerprintPrefix + appUserId)
+        }
         set(fingerprint, forKey: AppActorPaymentStorageKey.automaticProfileContextFingerprintPrefix + appUserId)
     }
 

@@ -95,10 +95,13 @@ final class AppActorCustomerAttributesManager: @unchecked Sendable {
 
     func enqueueAttribution(
         appUserId: String,
-        attribution: AppActorAttribution
+        attribution: AppActorAttribution,
+        identifiers: [String: String] = [:]
     ) throws {
         try mutateState { state in
             var bucket = state.buckets[appUserId] ?? PendingBucket()
+            bucket.queue(integrationIdentifiers: identifiers)
+            try enforceCaps(bucket)
             bucket.attribution = attribution
             bucket.updatedAt = Date()
             state.buckets[appUserId] = bucket
@@ -157,6 +160,16 @@ final class AppActorCustomerAttributesManager: @unchecked Sendable {
 
         while let bucket = pendingBucket(appUserId: appUserId), !bucket.isEmpty {
             do {
+                // A retry may run after the user revoked tracking authorization.
+                if let idfa = bucket.attributes[AppActorAttributeKey.idfa],
+                   await AppActor.attConsentStatus != "authorized" {
+                    var stale = [AppActorAttributeKey.idfa: idfa]
+                    if bucket.attributes[AppActorAttributeKey.attConsentStatus] == .string("authorized") {
+                        stale[AppActorAttributeKey.attConsentStatus] = .string("authorized")
+                    }
+                    removeFlushedAttributes(appUserId: appUserId, attributes: stale)
+                    continue
+                }
                 if !bucket.attributes.isEmpty {
                     try await deliverIsolatingRejections(bucket.attributes) { attributes in
                         _ = try await client.patchAttributes(

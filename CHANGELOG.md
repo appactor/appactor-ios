@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Added 33 integration identifier keys while preserving the original nine wire values.
+- Added `collectAttributionFromUrl` for campaign parameters and TikTok, Google and Meta click IDs.
+- Added ATT-gated IDFA collection, reserved `$idfa` and `$fcmToken`, and included device IDs in explicit collection change detection. Queued IDFA is dropped if authorization is revoked.
+
 ## 0.3.2
 
 - Breaking changes for Swift callers. Use `try await AppActor.configure(...)` to catch local validation errors. Network and StoreKit startup still run in the background. `logOut()` now returns Void.

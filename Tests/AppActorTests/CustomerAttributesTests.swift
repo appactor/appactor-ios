@@ -261,6 +261,71 @@ final class CustomerAttributesTests: XCTestCase {
         XCTAssertEqual(client.patchAttributesCalls.count, countAfterDelivery)
     }
 
+    func testIDFARequiresExplicitCollectionExistingAuthorizationAndNonzeroUUID() throws {
+        for status in [nil, "denied", "not_determined", "restricted", "unknown"] {
+            XCTAssertNil(AppActor.authorizedIDFA(optedIn: true, consent: status) {
+                XCTFail("Read IDFA before authorization")
+                return nil
+            })
+        }
+        XCTAssertNil(AppActor.authorizedIDFA(optedIn: false, consent: "authorized") {
+            XCTFail("Automatic collection must not read IDFA")
+            return nil
+        })
+        XCTAssertNil(AppActor.authorizedIDFA(optedIn: true, consent: "authorized") { nil })
+        XCTAssertNil(AppActor.authorizedIDFA(optedIn: true, consent: "authorized") {
+            UUID(uuidString: "00000000-0000-0000-0000-000000000000")
+        })
+        let uuid = UUID()
+        XCTAssertEqual(AppActor.authorizedIDFA(optedIn: true, consent: "authorized") { uuid }, uuid.uuidString)
+        for key in ["$idfa", "$fcmToken"] {
+            XCTAssertNoThrow(try AppActorAttributeKey.validateReserved(key))
+            XCTAssertThrowsError(try AppActorAttributeKey.validateCustom(key))
+        }
+    }
+
+    func testConsentAndIDFAChangeFingerprintAndExplicitCollectionIsDeduplicated() async throws {
+        let first = AppActor.profileContextFingerprint(["$attConsentStatus": "authorized", "$idfa": "a"])
+        XCTAssertNotEqual(first, AppActor.profileContextFingerprint(["$attConsentStatus": "denied", "$idfa": "a"]))
+        XCTAssertNotEqual(first, AppActor.profileContextFingerprint(["$attConsentStatus": "authorized", "$idfa": "b"]))
+        try await appactor.collectDeviceIdentifiers()
+        let count = client.patchAttributesCalls.count
+        try await appactor.collectDeviceIdentifiers()
+        try await appactor.collectAutomaticProfileContext()
+        XCTAssertEqual(client.patchAttributesCalls.count, count)
+    }
+
+    func testRetryStripsStaleAdvertisingIDWithoutAuthorization() async throws {
+        guard AppActor.attConsentStatus != "authorized" else { throw XCTSkip("Device has tracking permission") }
+        let user = appactor.customerAttributesManager.ensureAppUserId()
+        try appactor.customerAttributesManager.enqueueAttributes(
+            appUserId: user, attributes: ["$idfa": "old", "$attConsentStatus": "authorized", "tier": "free"]
+        )
+        try await appactor.customerAttributesManager.flush(appUserId: user)
+        XCTAssertEqual(client.patchAttributesCalls.last?.request.attributes, ["tier": "free"])
+    }
+
+    func testDeepLinkWritesOnlyAllowedIDsAndAttribution() async throws {
+        try await appactor.collectAttributionFromUrl("app://open?ttclid=&gclid=%0A&fbclid=%ZZ&gbraid=" +
+            String(repeating: "x", count: 256) + "#?gclid=x")
+        XCTAssertTrue(client.patchAttributionCalls.isEmpty)
+        XCTAssertTrue(client.patchIntegrationIdentifiersCalls.isEmpty)
+        try await appactor.collectAttributionFromUrl("app://open?ttclid=t&gclid=g&gclid=later&gbraid=b&wbraid=w&fbclid=f" +
+            "&utm_source=shop&utm_medium=cpc&utm_campaign=Big+Sale&utm_term=caf%C3%A9&utm_content=ad&utm_id=42&ip=ignored")
+        let request = try XCTUnwrap(client.patchAttributionCalls.last?.request.attribution)
+        XCTAssertEqual(request.provider, "deep_link")
+        XCTAssertEqual(request.source, "shop")
+        XCTAssertEqual(request.medium, "cpc")
+        XCTAssertEqual(request.campaign, "Big Sale")
+        XCTAssertEqual(request.keyword, "café")
+        XCTAssertEqual(request.creative, "ad")
+        XCTAssertEqual(request.campaignId, "42")
+        XCTAssertEqual(request.clickId, "t")
+        XCTAssertEqual(request.metadata, ["fbclid": "f"])
+        XCTAssertEqual(client.patchIntegrationIdentifiersCalls.last?.request.integrationIdentifiers,
+                       ["ttclid": "t", "gclid": "g", "gbraid": "b", "wbraid": "w"])
+    }
+
     func testCollectDeviceIdentifiersUsesProfileCurrentSystemRoute() async throws {
         try await appactor.collectDeviceIdentifiers()
 
