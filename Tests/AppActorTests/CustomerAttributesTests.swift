@@ -295,6 +295,88 @@ final class CustomerAttributesTests: XCTestCase {
         XCTAssertEqual(client.patchAttributesCalls.count, count)
     }
 
+    func testDynamicTrackingStatusReadsUnsignedGetterAndFailsClosed() {
+        XCTAssertNil(TrackingAuthorization.status(of: nil))
+        XCTAssertNil(TrackingAuthorization.status(of: NSObject.self))
+        XCTAssertEqual(TrackingAuthorization.status(of: AuthorizedTrackingStub.self), "authorized")
+        XCTAssertEqual(TrackingAuthorization.status(of: DeniedTrackingStub.self), "denied")
+    }
+
+    func testRetryAfterRevocationDeletesPreviouslySentIDsAndKeepsOtherKeys() async throws {
+        let value = UUID().uuidString
+        let authorized = AppActorCustomerAttributesManager(storage: storage, client: client, trackingStatus: { "authorized" })
+        try authorized.enqueueAttributes(appUserId: "u", attributes: ["$idfa": .string(value)])
+        try authorized.enqueueIntegrationIdentifier(appUserId: "u", key: "idfa", value: value)
+        try await authorized.flush(appUserId: "u")
+        XCTAssertEqual(client.patchIntegrationIdentifiersCalls.last?.request.integrationIdentifiers, ["idfa": value])
+        XCTAssertEqual(client.patchAttributesCalls.last?.request.attributes["$idfa"], .string(value))
+        XCTAssertFalse(storage.string(forKey: AppActorPaymentStorageKey.customerAttributesQueue)?.contains(value) == true)
+
+        client.patchIntegrationIdentifiersHandler = { _, _ in throw AppActorError.networkError(URLError(.notConnectedToInternet)) }
+        try authorized.enqueueIntegrationIdentifier(appUserId: "u", key: "idfa", value: value)
+        try await authorized.flush(appUserId: "u")
+        client.patchIntegrationIdentifiersHandler = nil
+        let revoked = AppActorCustomerAttributesManager(storage: storage, client: client, trackingStatus: { "denied" })
+        try revoked.enqueueIntegrationIdentifier(appUserId: "u", key: "gclid", value: "keep")
+        try await revoked.flush(appUserId: "u")
+        XCTAssertEqual(client.patchIntegrationIdentifiersCalls.last?.request.integrationIdentifiers, ["gclid": "keep"])
+        XCTAssertEqual(client.deleteAttributeCalls.map(\.key), ["$idfa"])
+        XCTAssertEqual(client.deleteIntegrationIdentifierCalls.map(\.key), ["idfa"])
+        XCTAssertNil(revoked.pendingBucket(appUserId: "u"))
+        try await revoked.flush(appUserId: "u")
+        XCTAssertEqual(client.deleteIntegrationIdentifierCalls.count, 1)
+    }
+
+    func testOfflineRevocationPurgesIDsBeforeUnrelatedNetworkFailure() async throws {
+        let manager = AppActorCustomerAttributesManager(storage: storage, client: client, trackingStatus: { "restricted" })
+        let id = UUID().uuidString
+        try manager.enqueueAttributes(appUserId: "u", attributes: ["tier": "free", "$idfa": .string(id)])
+        try manager.enqueueIntegrationIdentifier(appUserId: "u", key: "idfa", value: id)
+        client.patchAttributesHandler = { _, _ in throw AppActorError.networkError(URLError(.notConnectedToInternet)) }
+        try await manager.flush(appUserId: "u")
+        let queued = try XCTUnwrap(manager.pendingBucket(appUserId: "u"))
+        XCTAssertEqual(queued.attributes, ["tier": "free"])
+        XCTAssertTrue(queued.integrationIdentifiers.isEmpty)
+        XCTAssertFalse(try XCTUnwrap(storage.string(forKey: AppActorPaymentStorageKey.customerAttributesQueue)).contains(id))
+    }
+
+    func testManualIDFAAndAliasesRejectZeroAndMissingConsent() async throws {
+        let zero = "00000000-0000-0000-0000-000000000000"
+        try await appactor.setIntegrationIdentifier(.idfa, value: zero)
+        XCTAssertTrue(client.patchIntegrationIdentifiersCalls.isEmpty)
+        for status in ["denied", "authorized", "unknown"] {
+            let manager = AppActorCustomerAttributesManager(storage: storage, client: client, trackingStatus: { status })
+            for key in ["idfa", "IDFA", "ios_ifa", "ifa", "iosIfa"] {
+                let value = status == "authorized" ? zero : UUID().uuidString
+                try manager.enqueueIntegrationIdentifier(appUserId: "u", key: key, value: value)
+            }
+            try await manager.flush(appUserId: "u")
+            XCTAssertTrue(client.patchIntegrationIdentifiersCalls.isEmpty)
+            XCTAssertNil(manager.pendingBucket(appUserId: "u"))
+        }
+    }
+
+    func testAttributionSeparatorsAreScalarsAndFieldsStayWithinLimits() throws {
+        XCTAssertNil(AttributionURL("app://open#\u{0301}?gclid=x"))
+        XCTAssertNil(AttributionURL("app://open?utm_term=%E2%80%8B&utm_medium=%EF%BB%BF"))
+        let link = try XCTUnwrap(AttributionURL("app://open?\u{0301}&gclid=g#\u{0301}&ttclid=t"))
+        XCTAssertEqual(link.identifiers, ["gclid": "g"])
+        XCTAssertEqual(AttributionURL("app://o?wbraid=w&gbraid=b&gclid=g")?.attribution.clickId, "g")
+        let meta = try XCTUnwrap(AttributionURL("app://o?fbclid=f&utm_campaign=yaz_kampanyası+🔥"))
+        XCTAssertEqual(meta.attribution.clickId, "f")
+        XCTAssertEqual(meta.attribution.campaign, "yaz_kampanyası 🔥")
+        XCTAssertEqual(meta.attribution.metadata, ["fbclid": "f"])
+        XCTAssertTrue(meta.identifiers.isEmpty)
+        for (key, limit) in [("utm_source", 64), ("utm_id", 120), ("gclid", 255)] {
+            let url = "app://o?\(key)=" + String(repeating: "x", count: limit)
+            XCTAssertNotNil(AttributionURL(url))
+            XCTAssertNil(AttributionURL(url + "x"))
+        }
+        let url = "app://o?gclid=g#".padding(toLength: 8192, withPad: "x", startingAt: 0)
+        XCTAssertNotNil(AttributionURL(url))
+        XCTAssertNil(AttributionURL(url + "x"))
+    }
+
     func testRetryStripsStaleAdvertisingIDWithoutAuthorization() async throws {
         guard AppActor.attConsentStatus != "authorized" else { throw XCTSkip("Device has tracking permission") }
         let user = appactor.customerAttributesManager.ensureAppUserId()
@@ -315,6 +397,10 @@ final class CustomerAttributesTests: XCTestCase {
         let request = try XCTUnwrap(client.patchAttributionCalls.last?.request.attribution)
         XCTAssertEqual(request.provider, "deep_link")
         XCTAssertEqual(request.source, "shop")
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(request)) as? [String: Any])
+        XCTAssertEqual(json["network"] as? String, "shop")
+        XCTAssertEqual(json["provider_name"] as? String, "shop")
+        XCTAssertEqual(json["provider"] as? String, "deep_link")
         XCTAssertEqual(request.medium, "cpc")
         XCTAssertEqual(request.campaign, "Big Sale")
         XCTAssertEqual(request.keyword, "café")
@@ -1200,4 +1286,12 @@ extension CustomerAttributesTests {
             "Unsigned 400 from a proxy/captive portal must remain queued for retry"
         )
     }
+}
+
+private final class AuthorizedTrackingStub: NSObject {
+    @objc class var trackingAuthorizationStatus: UInt { 3 }
+}
+
+private final class DeniedTrackingStub: NSObject {
+    @objc class var trackingAuthorizationStatus: UInt { 2 }
 }

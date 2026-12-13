@@ -1,9 +1,6 @@
 import Foundation
 import StoreKit
 import CryptoKit
-#if canImport(AppTrackingTransparency)
-import AppTrackingTransparency
-#endif
 #if canImport(UIKit)
 import UIKit
 #endif
@@ -202,6 +199,9 @@ extension AppActor {
             throw AppActorError.validationError("Integration identifier value must be at most 1024 bytes")
         }
 
+        if TrackingAuthorization.isIDFA(key) {
+            guard Self.attConsentStatus == "authorized", TrackingAuthorization.validIDFA(value) else { return }
+        }
         let appUserId = try attributesAppUserId()
         try customerAttributesManager.enqueueIntegrationIdentifier(
             appUserId: appUserId,
@@ -437,7 +437,7 @@ extension AppActor {
 
     static func authorizedIDFA(optedIn: Bool, consent: String?, read: () -> UUID?) -> String? {
         guard optedIn, consent == "authorized", let uuid = read(),
-              uuid.uuidString != "00000000-0000-0000-0000-000000000000" else { return nil }
+              TrackingAuthorization.validIDFA(uuid.uuidString) else { return nil }
         return uuid.uuidString
     }
 
@@ -456,24 +456,7 @@ extension AppActor {
         #endif
     }
 
-    static var attConsentStatus: String? {
-        #if canImport(AppTrackingTransparency) && !os(watchOS)
-        switch ATTrackingManager.trackingAuthorizationStatus {
-        case .notDetermined:
-            return "not_determined"
-        case .restricted:
-            return "restricted"
-        case .denied:
-            return "denied"
-        case .authorized:
-            return "authorized"
-        @unknown default:
-            return "unknown"
-        }
-        #else
-        return nil
-        #endif
-    }
+    static var attConsentStatus: String? { TrackingAuthorization.status }
 
     private static func normalizedCountryCode(_ raw: String?) -> String? {
         guard let raw else { return nil }

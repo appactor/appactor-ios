@@ -97,10 +97,14 @@ try await AppActor.shared.setAttributes([
 SDK does not perform IP geolocation.
 
 Call `try await AppActor.shared.collectDeviceIdentifiers()` to opt in to device IDs.
-It can send `$idfv` and, if the app has loaded AdSupport and ATT is already
-authorized, a nonzero `$idfa`. The SDK never asks for tracking permission or
-links AdSupport itself. Call again after a consent change. The app controls
-consent and privacy disclosures. `$idfa` and `$fcmToken` are reserved keys.
+It can send `$idfv`. For automatic IDFA collection the host must load
+AppTrackingTransparency and AdSupport and already have ATT authorization.
+The SDK links neither framework and never requests permission. Manual
+`idfa` writes also require existing ATT authorization and a nonzero UUID.
+Call again after a consent change. With denied or restricted status, the
+next flush for that user queues deletions for IDFA fields previously sent
+by this SDK. The host app controls consent and privacy disclosures.
+`$idfa` and `$fcmToken` are reserved keys.
 
 Integration identifiers (`AppActor.shared.setIntegrationIdentifier(...)`) and
 attribution updates (`AppActor.shared.updateAttribution(...)`) stay on their
@@ -117,9 +121,12 @@ metadata separately from `fbc`.
 
 `utm_source`, `utm_medium`, `utm_campaign`, `utm_term`, `utm_content` and
 `utm_id` map to source, medium, campaign, keyword, creative and campaign ID.
-The first valid value wins. Empty values, control characters and oversized
-values are skipped. Limits in UTF-16 units are 8192 per link, 64 for source,
-120 for campaign ID and 255 for other values. No full URL or IP is sent.
+The provider is `deep_link`. The first valid `utm_source` sets `source`,
+`network` and `provider_name`, with `deep_link` as the fallback. The first
+valid value wins per key. Empty values, control characters, zero-width spaces,
+byte order marks and oversized values are skipped. Limits in UTF-16 units
+are 8192 per link, 64 for source, 120 for campaign ID and 255 for other
+values. No full URL or IP is sent.
 
 `AppActorIntegrationIdentifier` supports 42 keys, including separate
 `onesignal_id` and `onesignal_external_id` values. The string API remains available.

@@ -217,7 +217,11 @@ final class PluginCustomerAttributesTests: XCTestCase {
                 method: "set_integration_identifier", withJson: #"{"type":"\#(key)","value":"id"}"#
             )
             XCTAssertEqual(try parseEnvelope(result)["success"] as? Bool, true)
-            XCTAssertEqual(client.integrationIdentifierCalls.last?.1.integrationIdentifiers, [key: "id"])
+            if key == "idfa" {
+                XCTAssertNil(client.integrationIdentifierCalls.last?.1.integrationIdentifiers[key])
+            } else {
+                XCTAssertEqual(client.integrationIdentifierCalls.last?.1.integrationIdentifiers, [key: "id"])
+            }
         }
     }
 

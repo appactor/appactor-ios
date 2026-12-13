@@ -9,7 +9,7 @@ struct AttributionURL {
     init?(_ url: String) {
         guard url.utf16.count <= 8192,
               url.range(of: #"^[A-Za-z][A-Za-z0-9+.-]*:"#, options: .regularExpression) != nil,
-              let query = url.prefix(while: { $0 != "#" }).split(separator: "?", maxSplits: 1).dropFirst().first
+              let query = url.unicodeScalars.prefix(while: { $0 != "#" }).split(separator: "?", maxSplits: 1).dropFirst().first
         else { return nil }
         var fields: [String: String] = [:]
         for pair in query.split(separator: "&") {
@@ -18,8 +18,10 @@ struct AttributionURL {
             let key = String(parts[0])
             let click = Self.clicks.contains(key)
             guard fields[key] == nil, click || Self.utms.contains(key),
-                  let decoded = parts[1].replacingOccurrences(of: "+", with: " ").removingPercentEncoding,
-                  !decoded.unicodeScalars.contains(where: { $0.value < 32 || (127...159).contains($0.value) || $0.value == 0xfffd })
+                  let decoded = String(parts[1]).replacingOccurrences(of: "+", with: " ").removingPercentEncoding,
+                  !decoded.unicodeScalars.contains(where: {
+                      $0.value < 32 || (127...159).contains($0.value) || [0x200b, 0xfeff, 0xfffd].contains($0.value)
+                  })
             else { continue }
             let value = decoded.trimmingCharacters(in: .whitespacesAndNewlines)
             let limit = key == "utm_source" ? 64 : (key == "utm_id" ? 120 : 255)
@@ -29,12 +31,14 @@ struct AttributionURL {
         }
         guard !fields.isEmpty else { return nil }
         identifiers = fields.filter { Self.clicks.contains($0.key) && $0.key != "fbclid" }
+        let source = fields["utm_source"] ?? "deep_link"
         var result = AppActorAttribution(
-            network: "deep_link", source: fields["utm_source"], medium: fields["utm_medium"],
+            network: source, source: source, medium: fields["utm_medium"],
             campaign: fields["utm_campaign"], keyword: fields["utm_term"], creative: fields["utm_content"],
             clickId: Self.clicks.compactMap { fields[$0] }.first,
             metadata: fields["fbclid"].map { ["fbclid": .string($0)] } ?? [:]
         )
+        result.provider = "deep_link"
         result.campaignId = fields["utm_id"]
         attribution = result
     }
