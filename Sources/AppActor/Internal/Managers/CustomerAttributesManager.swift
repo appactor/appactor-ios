@@ -7,6 +7,7 @@ final class AppActorCustomerAttributesManager: @unchecked Sendable {
     fileprivate static let maxIntegrationIdentifiersPerRequest = 25
 
     private let lock = NSLock()
+    private var flushes: [String: Task<Void, Error>] = [:]
     private let trackingStatus: @Sendable () -> String?
     private var storage: any AppActorPaymentStorage
     private var client: (any AppActorPaymentClientProtocol)?
@@ -200,10 +201,27 @@ final class AppActorCustomerAttributesManager: @unchecked Sendable {
     /// later call happens to flush. The server rejects a whole PATCH for one bad key, so a
     /// rejected batch is split in halves until the bad keys are isolated.
     func flush(appUserId: String) async throws {
-        reconcileIDFA(appUserId: appUserId)
-        guard let client = currentClient() else { return }
+        let task = lock.withLock {
+            if let existing = flushes[appUserId] { return existing }
+            let task = Task { try await drain(appUserId: appUserId) }
+            flushes[appUserId] = task
+            return task
+        }
+        try await task.value
+    }
 
-        while let bucket = pendingBucket(appUserId: appUserId), !bucket.isEmpty {
+    private func drain(appUserId: String) async throws {
+        reconcileIDFA(appUserId: appUserId)
+        while true {
+            // Retire under the queue lock so a racing enqueue never joins an empty drain.
+            let next = lock.withLock { () -> (any AppActorPaymentClientProtocol, PendingBucket)? in
+                guard let client, let bucket = loadState(from: storage).buckets[appUserId], !bucket.isEmpty else {
+                    flushes[appUserId] = nil
+                    return nil
+                }
+                return (client, bucket)
+            }
+            guard let (client, bucket) = next else { return }
             do {
                 // Recheck at each send, including retries and split batches.
                 if !bucket.attributes.isEmpty {
@@ -256,7 +274,11 @@ final class AppActorCustomerAttributesManager: @unchecked Sendable {
 
                 for key in bucket.unsetIntegrationIdentifierKeys {
                     try await deliver {
-                        _ = try await client.deleteIntegrationIdentifier(appUserId: appUserId, key: key)
+                        do {
+                            _ = try await client.deleteIntegrationIdentifier(appUserId: appUserId, key: key)
+                        } catch let error as AppActorError where error.httpStatus == 404 {
+                            // Already absent.
+                        }
                     }
                     removeFlushedUnsetIntegrationIdentifier(appUserId: appUserId, key: key)
                 }
@@ -270,7 +292,9 @@ final class AppActorCustomerAttributesManager: @unchecked Sendable {
                     }
                     removeFlushedAttribution(appUserId: appUserId, attribution: attribution, delivered: delivered)
                 }
-            } catch let error as AppActorError where error.isTransient {
+            } catch {
+                lock.withLock { flushes[appUserId] = nil }
+                guard (error as? AppActorError)?.isTransient == true else { throw error }
                 Log.customer.debug("Customer attribute flush deferred: \(error.localizedDescription)")
                 return
             }
@@ -422,10 +446,6 @@ final class AppActorCustomerAttributesManager: @unchecked Sendable {
 
     private func currentStorage() -> any AppActorPaymentStorage {
         lock.withLock { storage }
-    }
-
-    private func currentClient() -> (any AppActorPaymentClientProtocol)? {
-        lock.withLock { client }
     }
 
     private func loadState(from storage: any AppActorPaymentStorage) -> PendingState {

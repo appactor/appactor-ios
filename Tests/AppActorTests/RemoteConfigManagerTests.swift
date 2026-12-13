@@ -482,6 +482,20 @@ final class RemoteConfigManagerTests: XCTestCase {
         XCTAssertEqual(client.getRemoteConfigsCalls[1].appUserId, defaultUserId)
     }
 
+    func testRateLimitServesCachedConfigs() async throws {
+        await etagManager.storeFresh(
+            makeDTOs([("layout", .string("cached"), "string")]),
+            for: .remoteConfigsContext(appUserId: nil, appVersion: "2.1.0", country: "TR"),
+            eTag: "etag_public"
+        )
+        client.getRemoteConfigsHandler = { _, _, _, _ in
+            throw AppActorError.serverError(httpStatus: 429, code: "RATE_LIMIT", message: nil, details: nil, requestId: nil)
+        }
+        let configs = try await manager.getRemoteConfigs(appUserId: defaultUserId, appVersion: "2.1.0", country: "TR")
+        XCTAssertEqual(configs["layout"]?.stringValue, "cached")
+        XCTAssertFalse(client.getRemoteConfigsCalls.isEmpty)
+    }
+
     func testColdStartOfflineServesTheDiskCopyInsteadOfThrowing() async throws {
         // The debt this closes: a process that has just started has no memory
         // of whether the project needs the user context, so it probes. Offline

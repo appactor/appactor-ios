@@ -61,7 +61,10 @@ extension AppActor {
         guard let manager = customerManager else { return [] }
         // The SDK's identity, not the user the manager last fetched for: after a logOut that is
         // still the previous user until the next customer call, and their cache would answer.
-        return await manager.activeEntitlementKeysOffline(appUserId: paymentStorage?.currentAppUserId)
+        guard let userId = paymentStorage?.currentAppUserId else { return [] }
+        let keys = await manager.activeEntitlementKeysOffline(appUserId: userId)
+        guard customerManager === manager, paymentStorage?.currentAppUserId == userId else { return [] }
+        return keys
     }
 
     func offlineCustomerInfoIfIdentityMatches(
@@ -76,7 +79,8 @@ extension AppActor {
             offeringsManager: offeringsManager,
             appUserId: expectedAppUserId
         ) ?? [:]
-        guard !offlineKeys.isEmpty || !offlineNonSubscriptions.isEmpty else {
+        guard paymentStorage?.currentAppUserId == expectedAppUserId,
+              !offlineKeys.isEmpty || !offlineNonSubscriptions.isEmpty else {
             return nil
         }
 

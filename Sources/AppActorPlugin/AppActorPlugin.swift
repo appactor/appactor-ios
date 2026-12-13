@@ -8,7 +8,7 @@ import AppActor
 /// let json = await AppActorPlugin.shared.execute(method: "get_customer_info", withJson: "{}")
 /// // → {"success": {"app_user_id": "...", "entitlements": {...}}}
 /// ```
-@objc public final class AppActorPlugin: NSObject {
+@objc public final class AppActorPlugin: NSObject, Sendable {
 
     @objc public static let shared = AppActorPlugin()
 
@@ -16,8 +16,18 @@ import AppActor
         super.init()
     }
 
-    /// Delegate that receives SDK events as JSON strings.
-    @objc public weak var delegate: AppActorPluginDelegate?
+    private final class DelegateStorage: @unchecked Sendable {
+        let lock = NSLock()
+        weak var value: AppActorPluginDelegate?
+    }
+
+    private let delegateStorage = DelegateStorage()
+
+    /// Weak delegate. Bridges may attach or detach outside the main actor.
+    @objc public var delegate: AppActorPluginDelegate? {
+        get { delegateStorage.lock.withLock { delegateStorage.value } }
+        set { delegateStorage.lock.withLock { delegateStorage.value = newValue } }
+    }
 
     /// Call after setting `delegate` to wire up SDK event streaming.
     @MainActor

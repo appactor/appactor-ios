@@ -27,6 +27,7 @@ enum AppActorPaymentStorageKey {
     static let unverifiedSaltRouteCachePurged = "appactor_unverified_salt_route_cache_purged_v1"
 
     // App Account Token (for StoreKit purchase → Apple transaction binding)
+    static let tokenHistory = "appactor_token_history_v1"
     static let appAccountToken = "appactor_app_account_token"
 
     // ASA (Apple Search Ads) keys
@@ -168,7 +169,7 @@ extension AppActorPaymentStorage {
             setAutomaticProfileContextFingerprint(nil, appUserId: userId)
         }
         remove(forKey: AppActorPaymentStorageKey.appUserId)
-        remove(forKey: AppActorPaymentStorageKey.appAccountToken)
+        clearAppAccountToken()
         remove(forKey: AppActorPaymentStorageKey.pendingPurchaseContexts)
         remove(forKey: AppActorPaymentStorageKey.foldedAnonymousAppUser)
         clearLegacyIdentityState()
@@ -248,8 +249,28 @@ extension AppActorPaymentStorage {
         set(token.uuidString.lowercased(), forKey: AppActorPaymentStorageKey.appAccountToken)
     }
 
+    // Store the owning token first, so an interrupted identity change cannot grant
+    // its history to an unrelated account after relaunch.
+    func previousTokens(for owner: UUID?) -> Set<UUID> {
+        guard let owner, let raw = string(forKey: AppActorPaymentStorageKey.tokenHistory) else { return [] }
+        let fields = raw.split(separator: ",")
+        guard fields.first == Substring(owner.uuidString) else { return [] }
+        return Set(fields.dropFirst().compactMap { UUID(uuidString: String($0)) })
+    }
+
+    func bindLoginToken(to userId: String) {
+        let owner = Self.deterministicAppAccountToken(for: userId)
+        var history = previousTokens(for: appAccountToken)
+        if let previous = appAccountToken { history.insert(previous) }
+        history.remove(owner)
+        set(([owner.uuidString] + history.map(\.uuidString)).joined(separator: ","),
+            forKey: AppActorPaymentStorageKey.tokenHistory)
+        setAppAccountToken(owner)
+    }
+
     /// Clears the stored `appAccountToken`.
     func clearAppAccountToken() {
+        remove(forKey: AppActorPaymentStorageKey.tokenHistory)
         remove(forKey: AppActorPaymentStorageKey.appAccountToken)
     }
 

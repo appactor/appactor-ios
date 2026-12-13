@@ -42,11 +42,11 @@ public struct AppActorBridgeReceiptEvent: Sendable, Equatable {
 
     // MARK: - Private
 
-    private static let iso8601Formatter: ISO8601DateFormatter = {
+    private static var iso8601Formatter: ISO8601DateFormatter {
         let f = ISO8601DateFormatter()
         f.formatOptions = [.withInternetDateTime]
         return f
-    }()
+    }
 
     // MARK: - Init from Internal Type
 

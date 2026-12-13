@@ -64,6 +64,40 @@ final class PaymentIdentityTests: XCTestCase {
 
     // MARK: - Login
 
+    func testOfflineLookupDropsResultsIfUserChangesDuringStoreKitRead() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let cache = AppActorETagManager(diskStore: AppActorCacheDiskStore(directory: directory))
+        let dto = AppActorOfferingsResponseDTO(currentOffering: nil, offerings: [], productEntitlements: ["sku": ["premium"]])
+        await cache.storeFresh(dto, for: .offerings, eTag: nil)
+        let checker = MockStoreKitEntitlementChecker()
+        let identity = try XCTUnwrap(storage)
+        checker.activeProductIdsHandler = {
+            identity.setAppUserId("another_user")
+            return ["sku"]
+        }
+        appactor.customerManager = AppActorCustomerManager(client: mockClient, etagManager: cache, entitlementChecker: checker)
+        let keys = await appactor.activeEntitlementKeysOffline()
+        XCTAssertEqual(storage.currentAppUserId, "another_user")
+        XCTAssertTrue(keys.isEmpty)
+    }
+
+    func testLoginCarriesTokensUntilLogoutOrReset() async throws {
+        let anonymous = try XCTUnwrap(storage.appAccountToken)
+        _ = try await appactor.logIn(newAppUserId: "first")
+        let first = try XCTUnwrap(storage.appAccountToken)
+        XCTAssertEqual(storage.previousTokens(for: first), [anonymous])
+        _ = try await appactor.logIn(newAppUserId: "second")
+        let second = try XCTUnwrap(storage.appAccountToken)
+        XCTAssertEqual(storage.previousTokens(for: second), [first, anonymous])
+        try await appactor.logOut()
+        XCTAssertTrue(storage.previousTokens(for: second).isEmpty)
+        _ = try await appactor.logIn(newAppUserId: "first")
+        XCTAssertFalse(storage.previousTokens(for: first).contains(anonymous))
+        await appactor.reset()
+        XCTAssertTrue(storage.previousTokens(for: first).isEmpty)
+    }
+
     func testLoginOverwritesAppUserId() async throws {
         storage.setAppUserId("old_user")
 

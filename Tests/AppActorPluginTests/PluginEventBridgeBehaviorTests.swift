@@ -19,6 +19,18 @@ private final class RecordingPluginDelegate: NSObject, AppActorPluginDelegate {
 @MainActor
 final class PluginEventBridgeBehaviorTests: XCTestCase {
 
+    func testConcurrentDelegateAccessPreservesWeakOwnership() {
+        let plugin = AppActorPlugin.shared
+        let original = plugin.delegate
+        defer { plugin.delegate = original }
+        DispatchQueue.concurrentPerform(iterations: 50) { _ in
+            let delegate = RecordingPluginDelegate()
+            plugin.delegate = delegate
+            _ = plugin.delegate
+        }
+        XCTAssertNil(plugin.delegate)
+    }
+
     func testStartAndStopListeningDoNotTouchPurchaseIntentStorage() {
         let appActor = AppActor.shared
         let originalCustomerListener = appActor.onCustomerInfoChanged

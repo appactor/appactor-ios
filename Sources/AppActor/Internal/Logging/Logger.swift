@@ -16,7 +16,15 @@ enum AppActorLogger {
 
     /// The current log level. Only records at this level or above are emitted.
     /// Thread-safe for fast reads without `await`.
-    nonisolated(unsafe) static var level: AppActorLogLevel = .default
+    private final class LevelState: @unchecked Sendable {
+        let lock = NSLock()
+        var value: AppActorLogLevel = .default
+    }
+    private static let state = LevelState()
+    static var level: AppActorLogLevel {
+        get { state.lock.withLock { state.value } }
+        set { state.lock.withLock { state.value = newValue } }
+    }
 
     // MARK: - Handler
 

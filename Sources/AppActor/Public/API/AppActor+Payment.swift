@@ -156,7 +156,8 @@ extension AppActor {
         // Initialize customer manager
         self.customerManager = AppActorCustomerManager(
             client: client,
-            etagManager: etagManager
+            etagManager: etagManager,
+            entitlementChecker: AppActorStoreKitEntitlementChecker(storage: storage)
         )
 
         // Initialize remote config manager
@@ -507,9 +508,7 @@ extension AppActor {
             storage.setFoldedAnonymousAppUser((anonymousId: currentId, into: loginResult.appUserId))
         }
 
-        // Rotate appAccountToken for new identity
-        storage.clearAppAccountToken()
-        storage.ensureAppAccountToken()
+        storage.bindLoginToken(to: loginResult.appUserId)
         self.paymentRemoteConfigs = nil
         self.paymentCachedExperiments = [:]
         if let base = paymentContext.baseOfferings {

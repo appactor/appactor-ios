@@ -38,7 +38,8 @@ extension AppActor {
         self.paymentCachedExperiments = [:]
         self.customerManager = customerManager ?? AppActorCustomerManager(
             client: client,
-            etagManager: etagManager
+            etagManager: etagManager,
+            entitlementChecker: AppActorStoreKitEntitlementChecker(storage: storage)
         )
 
         // Payment pipeline for testing

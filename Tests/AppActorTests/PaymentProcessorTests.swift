@@ -714,7 +714,10 @@ final class PaymentProcessorTests: XCTestCase {
         XCTAssertEqual(AppActorPaymentProcessor.backoffDelay(attempt: 0), 0)
         XCTAssertEqual(AppActorPaymentProcessor.backoffDelay(attempt: 1), 0.75)
         XCTAssertEqual(AppActorPaymentProcessor.backoffDelay(attempt: 2), 3)
-        XCTAssertEqual(AppActorPaymentProcessor.backoffDelay(attempt: 3), 3, "Should cap at 3s")
+        XCTAssertEqual(AppActorPaymentProcessor.backoffDelay(attempt: 3), 6)
+        XCTAssertEqual(AppActorPaymentProcessor.backoffDelay(attempt: 4, jitter: -0.25), 9)
+        XCTAssertEqual(AppActorPaymentProcessor.backoffDelay(attempt: 100, jitter: 0.25), 375)
+        XCTAssertEqual(AppActorPaymentProcessor.retryDelay(attempt: 1, serverRetryAfter: 60, jitter: -0.25), 75)
     }
 
     func testRetryDelayRespectsServerRetryAfter() {
@@ -786,6 +789,18 @@ final class PaymentProcessorTests: XCTestCase {
     }
 
     // MARK: - Network Error
+
+    func testLateTransientRetryUsesInjectedTimeAndJitter() async {
+        let now = Date().addingTimeInterval(60)
+        let worker = AppActorPaymentProcessor(store: store, client: client, clock: { now }, jitter: { -0.25 })
+        client.postReceiptHandler = { _ in throw AppActorError.networkError(URLError(.timedOut)) }
+        var item = makeItem()
+        item.attemptCount = 3
+        store.upsert(item)
+        await worker.drainAll()
+        XCTAssertEqual(store.allItems().first?.nextRetryAt, now.addingTimeInterval(9))
+        await worker.stop()
+    }
 
     func testHTTP429RetryRespectsRetryAfterAndPersistsCooldown() async {
         client.postReceiptHandler = { (_: AppActorReceiptPostRequest) in

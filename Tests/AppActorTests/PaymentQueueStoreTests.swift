@@ -25,6 +25,17 @@ final class PaymentQueueStoreTests: XCTestCase {
         super.tearDown()
     }
 
+    func testFreshLedgerPurgeDoesNotRewriteQueue() throws {
+        store.markPosted(key: "new")
+        let file = tempDir.appendingPathComponent("payment_queue.json")
+        let link = tempDir.appendingPathComponent("before")
+        try FileManager.default.linkItem(at: file, to: link)
+        store.purgeExpiredLedgerEntries(olderThan: 3600)
+        let before = try FileManager.default.attributesOfItem(atPath: link.path)
+        let after = try FileManager.default.attributesOfItem(atPath: file.path)
+        XCTAssertEqual(before[.systemFileNumber] as? NSNumber, after[.systemFileNumber] as? NSNumber)
+    }
+
     // MARK: - RCPT-07: Ledger Pruning
 
     /// RCPT-07: Ledger entries older than the retention period must be removed by

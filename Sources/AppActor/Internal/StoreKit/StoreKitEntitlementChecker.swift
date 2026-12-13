@@ -12,7 +12,10 @@ protocol AppActorStoreKitEntitlementCheckerProtocol: Sendable {
 
 /// Default implementation that reads `Transaction.currentEntitlements`.
 struct AppActorStoreKitEntitlementChecker: AppActorStoreKitEntitlementCheckerProtocol {
+    var storage: (any AppActorPaymentStorage)? = nil
+
     func hasActiveEntitlement(expectedAppAccountToken: UUID?) async -> Bool {
+        let previous = storage?.previousTokens(for: expectedAppAccountToken) ?? []
         let now = AppActorClock.calibratedNow()
         for await result in Transaction.currentEntitlements {
             if case .verified(let txn) = result,
@@ -22,6 +25,7 @@ struct AppActorStoreKitEntitlementChecker: AppActorStoreKitEntitlementCheckerPro
                    expirationDate: txn.expirationDate,
                    transactionAppAccountToken: txn.appAccountToken,
                    expectedAppAccountToken: expectedAppAccountToken,
+                   previousTokens: previous,
                    now: now
                ) {
                 return true
@@ -31,6 +35,7 @@ struct AppActorStoreKitEntitlementChecker: AppActorStoreKitEntitlementCheckerPro
     }
 
     func activeProductIds(expectedAppAccountToken: UUID?) async -> Set<String> {
+        let previous = storage?.previousTokens(for: expectedAppAccountToken) ?? []
         let now = AppActorClock.calibratedNow()
         var ids = Set<String>()
         for await result in Transaction.currentEntitlements {
@@ -41,6 +46,7 @@ struct AppActorStoreKitEntitlementChecker: AppActorStoreKitEntitlementCheckerPro
                    expirationDate: txn.expirationDate,
                    transactionAppAccountToken: txn.appAccountToken,
                    expectedAppAccountToken: expectedAppAccountToken,
+                   previousTokens: previous,
                    now: now
                ) {
                 ids.insert(txn.productID)
@@ -57,6 +63,7 @@ struct AppActorStoreKitEntitlementChecker: AppActorStoreKitEntitlementCheckerPro
         expirationDate: Date?,
         transactionAppAccountToken: UUID?,
         expectedAppAccountToken: UUID?,
+        previousTokens: Set<UUID> = [],
         now: Date = AppActorClock.calibratedNow()
     ) -> Bool {
         guard revocationDate == nil, !isUpgraded else {
@@ -65,8 +72,8 @@ struct AppActorStoreKitEntitlementChecker: AppActorStoreKitEntitlementCheckerPro
         if let expirationDate, expirationDate <= now {
             return false
         }
-        if let expectedAppAccountToken {
-            return transactionAppAccountToken == expectedAppAccountToken
+        if let expectedAppAccountToken, let transactionAppAccountToken {
+            return transactionAppAccountToken == expectedAppAccountToken || previousTokens.contains(transactionAppAccountToken)
         }
         return true
     }

@@ -324,17 +324,17 @@ extension KeyedDecodingContainer {
 }
 
 enum AppActorCustomerDateParser {
-    private static let formatter: ISO8601DateFormatter = {
+    private static var formatter: ISO8601DateFormatter {
         let f = ISO8601DateFormatter()
         f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         return f
-    }()
+    }
 
-    private static let fallback: ISO8601DateFormatter = {
+    private static var fallback: ISO8601DateFormatter {
         let f = ISO8601DateFormatter()
         f.formatOptions = [.withInternetDateTime]
         return f
-    }()
+    }
 
     static func date(from string: String) -> Date? {
         formatter.date(from: string) ?? fallback.date(from: string)

@@ -5,6 +5,13 @@ import AppActor
 @MainActor
 final class PluginResultTests: XCTestCase {
 
+    func testConcurrentDateFormatting() {
+        DispatchQueue.concurrentPerform(iterations: 50) { _ in
+            XCTAssertEqual(AppActorPluginCoder.isoDateFormatter.string(from: Date(timeIntervalSince1970: 0)),
+                           "1970-01-01T00:00:00.000Z")
+        }
+    }
+
     func testSuccessVoidEnvelope() {
         let result = AppActorPluginResult.successVoid
         let json = result.jsonString

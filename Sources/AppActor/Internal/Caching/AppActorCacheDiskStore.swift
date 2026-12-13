@@ -2,24 +2,31 @@ import Foundation
 
 /// Actor managing file-based persistence of encrypted cache entries.
 ///
-/// Each resource gets its own AES-GCM encrypted file under `Library/Caches/appactor/http-cache-v2/`.
+/// Each resource gets its own AES-GCM encrypted file under `Library/Application Support/appactor/http-cache-v2/`.
 actor AppActorCacheDiskStore {
 
     private static let cacheExtension = "cache"
     private let directory: URL
     private let encoder: JSONEncoder
     private let decoder: JSONDecoder
-    private var legacyPurged = false
+    #if os(iOS) || os(tvOS) || os(watchOS) || os(visionOS)
+    private static let options: Data.WritingOptions = [.atomic, .completeFileProtectionUntilFirstUserAuthentication]
+    #else
+    private static let options: Data.WritingOptions = .atomic
+    #endif
     private let openCrypto: @Sendable (Data, String) -> AppActorCacheCryptoOpenResult
     private let sealCrypto: @Sendable (Data, String) -> Data?
 
     init(
         directory: URL? = nil,
+        legacyDirectory: URL? = nil,
         crypto: AppActorCacheCryptoEngine? = nil
     ) {
         let dir = directory ?? Self.defaultDirectory
         self.directory = dir
-        self.legacyPurged = (directory != nil)
+        if let source = legacyDirectory ?? (directory == nil ? Self.legacyDirectory : nil), source != dir {
+            Self.migrate(from: source, to: dir)
+        }
         if let crypto {
             self.openCrypto = { data, key in crypto.openResult(data, cacheKey: key) }
             self.sealCrypto = { data, key in crypto.seal(data, cacheKey: key) }
@@ -80,9 +87,9 @@ actor AppActorCacheDiskStore {
             Log.cache.debug("Cache seal failed for \(resource.cacheKey)")
             return
         }
-        ensureDirectory()
+        Self.ensureDirectory(directory)
         do {
-            try sealed.write(to: fileURL(for: resource), options: .atomic)
+            try sealed.write(to: fileURL(for: resource), options: Self.options)
         } catch {
             Log.cache.debug("Cache write failed for \(resource.cacheKey): \(error.localizedDescription)")
         }
@@ -182,20 +189,42 @@ actor AppActorCacheDiskStore {
         directory.appendingPathComponent("\(resource.cacheKey).\(Self.cacheExtension)")
     }
 
-    private func ensureDirectory() {
-        let fm = FileManager.default
-        if !legacyPurged {
-            legacyPurged = true
-            let legacyDirectory = directory.deletingLastPathComponent().appendingPathComponent("http-cache", isDirectory: true)
-            if fm.fileExists(atPath: legacyDirectory.path) {
-                try? fm.removeItem(at: legacyDirectory)
-            }
-        }
-        try? fm.createDirectory(at: directory, withIntermediateDirectories: true)
+    private static func ensureDirectory(_ directory: URL) {
+        var url = directory
+        try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? url.setResourceValues(values)
     }
 
-    private static var defaultDirectory: URL {
-        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first ?? FileManager.default.temporaryDirectory
-        return caches.appendingPathComponent("appactor/http-cache-v2", isDirectory: true)
+    private static func migrate(from source: URL, to destination: URL) {
+        let fm = FileManager.default
+        try? fm.removeItem(at: source.deletingLastPathComponent().appendingPathComponent("http-cache"))
+        guard let files = try? fm.contentsOfDirectory(at: source, includingPropertiesForKeys: nil) else { return }
+        ensureDirectory(destination)
+        for file in files where file.pathExtension == cacheExtension {
+            let target = destination.appendingPathComponent(file.lastPathComponent)
+            do {
+                // Preserve ciphertext and give migrated files the same protection as new writes.
+                if !fm.fileExists(atPath: target.path) {
+                    try Data(contentsOf: file).write(to: target, options: options)
+                }
+                try fm.removeItem(at: file)
+            } catch { continue }
+        }
+        if (try? fm.contentsOfDirectory(atPath: source.path).isEmpty) == true {
+            try? fm.removeItem(at: source)
+        }
+    }
+
+    private static var legacyDirectory: URL? {
+        FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("appactor/http-cache-v2", isDirectory: true)
+    }
+
+    static var defaultDirectory: URL {
+        let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        return support.appendingPathComponent("appactor/http-cache-v2", isDirectory: true)
     }
 }

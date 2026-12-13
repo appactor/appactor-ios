@@ -195,16 +195,16 @@ public struct AppActorError: Error, Sendable, LocalizedError {
     }
 
     /// Whether the request never reached the server or failed transitently at transport/proxy layer:
-    /// the cases managers answer from their disk cache. Unlike ``isTransient``, excludes 429.
+    /// the cases managers answer from their disk cache.
     var isNetworkOrServerError: Bool {
         if kind == .network || kind == .signatureTimestampOutOfRange {
             return true
         }
         guard kind == .server, let status = httpStatus else { return false }
-        if status == 408 || status >= 500 {
+        if status == 408 || status == 429 || status >= 500 {
             return true
         }
-        return (400..<500).contains(status) && status != 429 && !isSignatureVerified
+        return (400..<500).contains(status) && !isSignatureVerified
     }
 
     /// Whether the server rejected the request payload itself (400, 409, 413, 422), so the
