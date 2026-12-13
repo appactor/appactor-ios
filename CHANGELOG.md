@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.3
 
 - Align campaign source fields and reject invisible URL values. Read ATT dynamically, check manual and queued IDFA writes, and queue deletions after revocation. Parse URL separators as Unicode scalars.
 - Added 33 integration identifier keys while preserving the original nine wire values.
