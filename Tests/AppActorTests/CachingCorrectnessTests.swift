@@ -439,7 +439,7 @@ final class CacheIdentityChangeTests: XCTestCase {
         await etagManager.storeFresh(customerInfo, for: .customer(appUserId: "user-to-logout"), eTag: "cust_etag_pre")
 
         // Perform logout
-        _ = try await appactor.logOut()
+        try await appactor.logOut()
 
         // VERIFY: Offerings DISK cache is preserved
         let offDiskEntry = await etagManager.cached(AppActorOfferingsResponseDTO.self, for: .offerings)

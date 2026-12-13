@@ -1449,7 +1449,7 @@ final class PaymentProcessorTests: XCTestCase {
         XCTAssertTrue(info.entitlements["premium"]?.isActive == true)
         XCTAssertEqual(info.subscriptions.count, 1)
         XCTAssertEqual(info.subscriptions["monthly"]?.productIdentifier, "monthly")
-        XCTAssertEqual(info.requestDate, "2026-01-01T00:00:00Z")
+        XCTAssertEqual(info.requestDate, AppActorCustomerDateParser.date(from: "2026-01-01T00:00:00Z"))
     }
 
     func testServerCustomerInfoDecodesLegacyArrayFormat() throws {
@@ -1465,7 +1465,7 @@ final class PaymentProcessorTests: XCTestCase {
         XCTAssertEqual(info.appUserId, "user_3b")
         XCTAssertEqual(info.entitlements.count, 1)
         XCTAssertEqual(info.entitlements["premium"]?.id, "premium")
-        XCTAssertEqual(info.requestDate, "2026-01-01T00:00:00Z")
+        XCTAssertEqual(info.requestDate, AppActorCustomerDateParser.date(from: "2026-01-01T00:00:00Z"))
     }
 
     func testServerCustomerInfoDecodesWithMalformedEntitlements() throws {

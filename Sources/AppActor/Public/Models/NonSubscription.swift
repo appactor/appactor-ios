@@ -8,7 +8,7 @@ public struct AppActorNonSubscription: Sendable, Codable, Equatable {
 
     public let productIdentifier: String
     public let offerId: String?
-    public let purchaseDate: String?
+    public let purchaseDate: Date?
     public let store: AppActorStore?
     public let isSandbox: Bool?
     public let isConsumable: Bool?
@@ -18,15 +18,15 @@ public struct AppActorNonSubscription: Sendable, Codable, Equatable {
 
     // MARK: - Computed Date Helper
 
-    /// Parsed `purchaseDate` as `Date`, or `nil` if missing/unparseable.
-    public var purchased: Date? { purchaseDate.flatMap { AppActorCustomerDateParser.date(from: $0) } }
+    /// Compatibility alias for `purchaseDate`.
+    public var purchased: Date? { purchaseDate }
 
     // MARK: - Initializer
 
     public init(
         productIdentifier: String,
         offerId: String? = nil,
-        purchaseDate: String? = nil,
+        purchaseDate: Date? = nil,
         store: AppActorStore? = nil,
         isSandbox: Bool? = nil,
         isConsumable: Bool? = nil,
@@ -67,7 +67,7 @@ public struct AppActorNonSubscription: Sendable, Codable, Equatable {
         self.init(
             productIdentifier: productIdentifier,
             offerId: try container.decodeIfPresent(String.self, forKey: .offerId),
-            purchaseDate: try container.decodeIfPresent(String.self, forKey: .purchaseDate),
+            purchaseDate: container.customerDate(forKey: .purchaseDate),
             store: try container.decodeIfPresent(AppActorStore.self, forKey: .store),
             isSandbox: try container.decodeIfPresent(Bool.self, forKey: .isSandbox),
             isConsumable: try container.decodeIfPresent(Bool.self, forKey: .isConsumable),

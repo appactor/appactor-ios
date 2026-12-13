@@ -42,14 +42,14 @@ public struct AppActorCustomerInfo: Sendable, Codable, Equatable {
     /// The server request ID for this snapshot. `nil` in local mode.
     public let requestId: String?
 
-    /// The server request date string. `nil` in local mode.
-    public let requestDate: String?
+    /// The server request date. `nil` in local mode.
+    public let requestDate: Date?
 
     /// When the user was first seen by the server. `nil` in local mode.
-    public let firstSeen: String?
+    public let firstSeen: Date?
 
     /// When the user was last seen by the server. `nil` in local mode.
-    public let lastSeen: String?
+    public let lastSeen: Date?
 
     /// The management URL for subscription management. `nil` in local mode.
     public let managementUrl: String?
@@ -88,14 +88,14 @@ public struct AppActorCustomerInfo: Sendable, Codable, Equatable {
         entitlements[key]?.isActive == true
     }
 
-    /// Parsed `requestDate` as `Date`, or `nil` if missing/unparseable.
-    public var requestDateParsed: Date? { requestDate.flatMap { AppActorCustomerDateParser.date(from: $0) } }
+    /// Compatibility alias for `requestDate`.
+    public var requestDateParsed: Date? { requestDate }
 
-    /// Parsed `firstSeen` as `Date`, or `nil` if missing/unparseable.
-    public var firstSeenDate: Date? { firstSeen.flatMap { AppActorCustomerDateParser.date(from: $0) } }
+    /// Compatibility alias for `firstSeen`.
+    public var firstSeenDate: Date? { firstSeen }
 
-    /// Parsed `lastSeen` as `Date`, or `nil` if missing/unparseable.
-    public var lastSeenDate: Date? { lastSeen.flatMap { AppActorCustomerDateParser.date(from: $0) } }
+    /// Compatibility alias for `lastSeen`.
+    public var lastSeenDate: Date? { lastSeen }
 
     /// Returns a copy with the given verification result.
     func withVerification(_ result: AppActorVerificationResult) -> AppActorCustomerInfo {
@@ -141,9 +141,9 @@ public struct AppActorCustomerInfo: Sendable, Codable, Equatable {
         snapshotDate: Date = Date(),
         appUserId: String? = nil,
         requestId: String? = nil,
-        requestDate: String? = nil,
-        firstSeen: String? = nil,
-        lastSeen: String? = nil,
+        requestDate: Date? = nil,
+        firstSeen: Date? = nil,
+        lastSeen: Date? = nil,
         managementUrl: String? = nil,
         isComputedOffline: Bool = false,
         verification: AppActorVerificationResult = .notRequested,
@@ -221,12 +221,12 @@ public struct AppActorCustomerInfo: Sendable, Codable, Equatable {
 
         self.consumableBalances = try? container.decodeIfPresent([String: Int].self, forKey: .consumableBalances)
         self.tokenBalance = try? container.decodeIfPresent(AppActorTokenBalance.self, forKey: .tokenBalance)
-        self.snapshotDate = (try? container.decodeIfPresent(Date.self, forKey: .snapshotDate)) ?? Date()
+        self.snapshotDate = container.customerDate(forKey: .snapshotDate) ?? Date()
         self.appUserId = try? container.decodeIfPresent(String.self, forKey: .appUserId)
         self.requestId = try? container.decodeIfPresent(String.self, forKey: .requestId)
-        self.requestDate = try? container.decodeIfPresent(String.self, forKey: .requestDate)
-        self.firstSeen = try? container.decodeIfPresent(String.self, forKey: .firstSeen)
-        self.lastSeen = try? container.decodeIfPresent(String.self, forKey: .lastSeen)
+        self.requestDate = container.customerDate(forKey: .requestDate)
+        self.firstSeen = container.customerDate(forKey: .firstSeen)
+        self.lastSeen = container.customerDate(forKey: .lastSeen)
         self.managementUrl = try? container.decodeIfPresent(String.self, forKey: .managementUrl)
         self.isComputedOffline = false  // Transient in-memory state — always false when decoded
         self.verification = (try? container.decodeIfPresent(AppActorVerificationResult.self, forKey: .verification)) ?? .notRequested
@@ -312,7 +312,17 @@ private struct AppActorAnyCodableSkip: Decodable {
 
 // MARK: - Date Parser
 
-/// Shared ISO8601 date parser for customer date strings.
+extension KeyedDecodingContainer {
+    /// Older caches stored ISO-8601 strings. Also honor the decoder's Date strategy.
+    func customerDate(forKey key: Key) -> Date? {
+        if let string = try? decode(String.self, forKey: key),
+           let date = AppActorCustomerDateParser.date(from: string) {
+            return date
+        }
+        return try? decode(Date.self, forKey: key)
+    }
+}
+
 enum AppActorCustomerDateParser {
     private static let formatter: ISO8601DateFormatter = {
         let f = ISO8601DateFormatter()

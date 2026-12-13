@@ -682,12 +682,12 @@ final class PipelineEdgeCaseTests: XCTestCase {
     // MARK: - Fix #23: configure + reset race
 
     @MainActor
-    func testConfigureAndResetRaceDoesNotCrash() async {
+    func testConfigureAndResetRaceDoesNotCrash() async throws {
         let appactor = AppActor.shared
 
         // Start configure in a task
         let configTask = Task { @MainActor in
-            await AppActor.configure(apiKey: "pk_test_123", options: .init())
+            try await appactor.configureAndStart(.init(apiKey: "pk_test_123"), testClient: MockPaymentClient())
         }
 
         // Immediately reset
@@ -695,7 +695,7 @@ final class PipelineEdgeCaseTests: XCTestCase {
         await appactor.reset()
 
         // Wait for configure to finish (may have been cancelled by reset)
-        await configTask.value
+        try await configTask.value
 
         // Verify consistent final state
         XCTAssertEqual(appactor.paymentLifecycle, .idle, "After reset, lifecycle should be idle")

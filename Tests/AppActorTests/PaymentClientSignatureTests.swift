@@ -333,8 +333,8 @@ final class PaymentClientSignatureTests: XCTestCase {
         XCTAssertEqual(info.entitlements["pro"]?.willRenew, false, "auto-renew was turned off")
         XCTAssertEqual(info.entitlements["pro"]?.periodType, .trial)
         XCTAssertEqual(info.entitlements["pro"]?.isSandbox, true)
-        XCTAssertEqual(info.firstSeen, "2026-01-01T00:00:00.000Z")
-        XCTAssertEqual(info.lastSeen, "2026-09-26T00:00:00.000Z")
+        XCTAssertEqual(info.firstSeen, AppActorCustomerDateParser.date(from: "2026-01-01T00:00:00.000Z"))
+        XCTAssertEqual(info.lastSeen, AppActorCustomerDateParser.date(from: "2026-09-26T00:00:00.000Z"))
     }
 
     // MARK: - '+' in query values (I-S2-4)

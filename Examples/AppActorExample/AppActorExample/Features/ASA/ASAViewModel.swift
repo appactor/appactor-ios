@@ -15,8 +15,6 @@ final class ASAViewModel: ObservableObject {
         let attributionCompleted: Bool
         let pendingPurchaseEventCount: Int
         let debugMode: Bool
-        let autoTrackPurchases: Bool
-        let trackInSandbox: Bool
         let timestamp: Date
 
         var formattedTime: String {
@@ -43,8 +41,6 @@ final class ASAViewModel: ObservableObject {
                     attributionCompleted: diag.attributionCompleted,
                     pendingPurchaseEventCount: diag.pendingPurchaseEventCount,
                     debugMode: diag.debugMode,
-                    autoTrackPurchases: diag.autoTrackPurchases,
-                    trackInSandbox: diag.trackInSandbox,
                     timestamp: Date()
                 )
                 appState?.logStore.log("[ASA] State snapshot refreshed")
@@ -54,8 +50,6 @@ final class ASAViewModel: ObservableObject {
                     attributionCompleted: false,
                     pendingPurchaseEventCount: 0,
                     debugMode: false,
-                    autoTrackPurchases: false,
-                    trackInSandbox: false,
                     timestamp: Date()
                 )
                 appState?.logStore.log("[ASA] Not configured")

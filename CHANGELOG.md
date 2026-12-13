@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.2
+
+- Breaking changes for Swift callers. Use `try await AppActor.configure(...)` to catch local validation errors. Network and StoreKit startup still run in the background. `logOut()` now returns Void.
+- Read `cachedOfferings` synchronously from any actor and use one package purchase method with optional quantity and placement.
+- Customer, subscription and non-subscription timestamps now use `Date?`. Existing ISO-8601 caches and plugin JSON remain supported.
+- Removed obsolete ASA purchase options and the pending count accessor. Receipt queue recovery is now plugin SPI. Wrappers retain the legacy ASA fields and logout acknowledgement.
+
 ## 0.3.1
 
 - Added: persisted HMAC-signed `X-AppActor-Experiment-Sticky` token support across `POST /v1/experiments/evaluate`, `POST /v1/experiments/exposures`, and anonymous-to-identified `POST /v1/payment/login` handoffs.

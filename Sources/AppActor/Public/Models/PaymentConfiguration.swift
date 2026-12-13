@@ -159,26 +159,10 @@ public struct AppActorPaymentConfiguration: Sendable {
 /// Configuration for Apple Search Ads attribution tracking.
 public struct AppActorASAOptions: Sendable {
 
-    /// Retained for API and cross-platform plugin compatibility; no-op.
-    /// Purchase attribution is handled server-side via verified StoreKit transactions
-    /// in the main receipt pipeline. Default `true`.
-    public var autoTrackPurchases: Bool
-
-    /// Retained for API and cross-platform plugin compatibility; no-op.
-    /// Purchase attribution is handled server-side via verified StoreKit transactions
-    /// in the main receipt pipeline. Default `false`.
-    public var trackInSandbox: Bool
-
     /// Enable verbose ASA-specific debug logging. Default `false`.
     public var debugMode: Bool
 
-    public init(
-        autoTrackPurchases: Bool = true,
-        trackInSandbox: Bool = false,
-        debugMode: Bool = false
-    ) {
-        self.autoTrackPurchases = autoTrackPurchases
-        self.trackInSandbox = trackInSandbox
+    public init(debugMode: Bool = false) {
         self.debugMode = debugMode
     }
 }

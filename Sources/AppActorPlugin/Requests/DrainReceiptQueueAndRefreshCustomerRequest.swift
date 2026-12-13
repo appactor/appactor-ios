@@ -1,5 +1,5 @@
 import Foundation
-import AppActor
+@_spi(AppActorPlugin) import AppActor
 
 struct DrainReceiptQueueAndRefreshCustomerRequest: AppActorPluginRequest {
     static let method = "drain_receipt_queue_and_refresh_customer"

@@ -194,7 +194,7 @@ final class RestorePurchasesTests: XCTestCase {
         )
         let expected = AppActorCustomerInfo(
             appUserId: "callback_user",
-            requestDate: "2026-03-15T00:00:00Z"
+            requestDate: AppActorCustomerDateParser.date(from: "2026-03-15T00:00:00Z")
         )
         mockClient.getCustomerHandler = { _, _ in
             .fresh(expected, eTag: "etag_callback", requestId: "req_callback", signatureVerified: false)
@@ -222,11 +222,11 @@ final class RestorePurchasesTests: XCTestCase {
         )
         let stale = AppActorCustomerInfo(
             appUserId: "restore_user",
-            requestDate: "stale"
+            requestDate: Date(timeIntervalSince1970: 1)
         )
         let fresh = AppActorCustomerInfo(
             appUserId: "restore_user",
-            requestDate: "fresh"
+            requestDate: Date(timeIntervalSince1970: 2)
         )
         mockClient.getCustomerHandler = { appUserId, eTag in
             XCTAssertEqual(appUserId, "restore_user")
@@ -275,7 +275,7 @@ final class RestorePurchasesTests: XCTestCase {
     func testRestorePurchasesUpdatesPublishedCustomerInfo() async throws {
         let expected = AppActorCustomerInfo(
             appUserId: "restore_published",
-            requestDate: "2026-04-01T00:00:00Z"
+            requestDate: AppActorCustomerDateParser.date(from: "2026-04-01T00:00:00Z")
         )
         mockClient.getCustomerHandler = { _, _ in
             .fresh(expected, eTag: "etag_pub", requestId: "req_pub", signatureVerified: false)
@@ -331,7 +331,7 @@ final class RestorePurchasesTests: XCTestCase {
 
         let bulkInfo = AppActorCustomerInfo(
             appUserId: "no_overflow_user",
-            requestDate: "bulk_date"
+            requestDate: Date(timeIntervalSince1970: 3)
         )
         let bulkResult = AppActorRestoreResult(
             customerInfo: bulkInfo,

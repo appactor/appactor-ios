@@ -40,6 +40,8 @@ ARGS=(
   -scheme AppActor-Package
   -destination "platform=iOS Simulator,name=$DEVICE"
   -skipPackagePluginValidation
+  # The hostless simulator XCTest runner cannot access the system Keychain.
+  'OTHER_SWIFT_FLAGS=$(inherited) -DAPPACTOR_SIMULATOR_TESTS'
 )
 
 if [ -n "$FILTER" ]; then

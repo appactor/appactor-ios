@@ -4,7 +4,7 @@ import XCTest
 // MARK: - Helpers
 
 private func makeDefaultOptions(debugMode: Bool = false) -> AppActorASAOptions {
-    AppActorASAOptions(autoTrackPurchases: true, debugMode: debugMode)
+    AppActorASAOptions(debugMode: debugMode)
 }
 
 private func make400Error() -> AppActorError {
@@ -707,7 +707,7 @@ final class ASADiagnosticsTests: XCTestCase {
             client: MockPaymentClient(),
             storage: storage,
             tokenProvider: MockASATokenProvider(),
-            options: AppActorASAOptions(autoTrackPurchases: true, trackInSandbox: true, debugMode: true),
+            options: AppActorASAOptions(debugMode: true),
             sdkVersion: "1.0.0"
         )
 
@@ -716,8 +716,6 @@ final class ASADiagnosticsTests: XCTestCase {
         XCTAssertTrue(diag.attributionCompleted)
         XCTAssertEqual(diag.pendingPurchaseEventCount, 0)
         XCTAssertTrue(diag.debugMode)
-        XCTAssertTrue(diag.autoTrackPurchases)
-        XCTAssertTrue(diag.trackInSandbox)
     }
 
     func testDiagnosticsEmptyState() async {
@@ -725,7 +723,7 @@ final class ASADiagnosticsTests: XCTestCase {
             client: MockPaymentClient(),
             storage: InMemoryPaymentStorage(),
             tokenProvider: MockASATokenProvider(),
-            options: AppActorASAOptions(autoTrackPurchases: false, trackInSandbox: false, debugMode: false),
+            options: AppActorASAOptions(debugMode: false),
             sdkVersion: "1.0.0"
         )
 
@@ -734,8 +732,6 @@ final class ASADiagnosticsTests: XCTestCase {
         XCTAssertFalse(diag.attributionCompleted)
         XCTAssertEqual(diag.pendingPurchaseEventCount, 0)
         XCTAssertFalse(diag.debugMode)
-        XCTAssertFalse(diag.autoTrackPurchases)
-        XCTAssertFalse(diag.trackInSandbox)
     }
 
     func testKeychainFirstInstallAccessorsReturnBooleans() {

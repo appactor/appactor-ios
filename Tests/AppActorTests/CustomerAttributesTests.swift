@@ -578,7 +578,7 @@ final class CustomerAttributesTests: XCTestCase {
     func testLogOutRefreshesAutomaticProfileContextForNewAnonymousIdentity() async throws {
         storage.setAppUserId("identified_user")
 
-        _ = try await appactor.logOut()
+        try await appactor.logOut()
 
         let newAppUserId = try XCTUnwrap(storage.currentAppUserId)
         XCTAssertTrue(newAppUserId.hasPrefix("appactor-anon-"))

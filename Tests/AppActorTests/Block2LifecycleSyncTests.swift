@@ -210,7 +210,7 @@ final class Block2LifecycleSyncTests: XCTestCase {
             apiKey: "pk_test_lifecycle",
             baseURL: URL(string: "https://api.test.appactor.com")!
         )
-        XCTAssertTrue(appactor.configureInternal(config, testClient: mockClient))
+        XCTAssertTrue(try appactor.configureInternal(config, testClient: mockClient))
         #if canImport(AppKit) && !targetEnvironment(macCatalyst)
         XCTAssertEqual(appactor.lifecycleObservers.count, 2, "macOS should register didResignActive + didBecomeActive observers")
         #endif

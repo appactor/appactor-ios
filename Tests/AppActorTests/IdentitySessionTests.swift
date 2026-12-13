@@ -305,7 +305,7 @@ final class IdentitySessionTests: XCTestCase {
 
         let fetch = Task { try await appactor.getRemoteConfigs() }
         await fulfillment(of: [fetchStarted], timeout: 2)
-        _ = try await appactor.logOut()
+        try await appactor.logOut()
         await fulfillment(of: [fetchCancelled], timeout: 2)
         await releaseLaterFetches.signal()
         let configs = try await fetch.value
@@ -431,7 +431,7 @@ final class IdentitySessionTests: XCTestCase {
             appUserId: "user_a"
         )
         await manager.seedCache(info: premium, eTag: nil, appUserId: "user_a")
-        _ = try await appactor.logOut()
+        try await appactor.logOut()
         // A restore or quiet sync started as user_a lands after the logout: it writes their
         // cache back, fresh, and binds the manager to user_a again.
         await manager.seedCache(info: premium, eTag: nil, appUserId: "user_a")
@@ -450,7 +450,7 @@ final class IdentitySessionTests: XCTestCase {
         let fetch = Task { try await appactor.getCustomerInfo() }
         await fulfillment(of: [started], timeout: 2)
 
-        _ = try await appactor.logOut()
+        try await appactor.logOut()
 
         do {
             _ = try await fetch.value

@@ -22,10 +22,4 @@ public struct AppActorASADiagnostics: Sendable {
 
     /// Whether ASA debug mode is enabled.
     public let debugMode: Bool
-
-    /// Whether auto-tracking of purchases is enabled.
-    public let autoTrackPurchases: Bool
-
-    /// Whether sandbox/StoreKit Testing transactions are tracked.
-    public let trackInSandbox: Bool
 }

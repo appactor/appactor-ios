@@ -413,12 +413,12 @@ final class BootstrapTests: XCTestCase {
 
         // Post the foreground notification — cache was just seeded by bootstrap, so it's fresh
         NotificationCenter.default.post(
-            name: UIApplication.willEnterForegroundNotification,
+            name: UIApplication.didBecomeActiveNotification,
             object: nil
         )
 
-        // Wait for the foreground Task to execute
-        try await Task.sleep(nanoseconds: 300_000_000) // 300ms
+        let foreground = try XCTUnwrap(appactor.foregroundTask)
+        await foreground.value
 
         // Customer cache is fresh → no additional getCustomer call
         XCTAssertEqual(
@@ -454,12 +454,12 @@ final class BootstrapTests: XCTestCase {
 
         // Post the foreground notification — cache is now stale
         NotificationCenter.default.post(
-            name: UIApplication.willEnterForegroundNotification,
+            name: UIApplication.didBecomeActiveNotification,
             object: nil
         )
 
-        // Wait for the foreground Task to execute
-        try await Task.sleep(nanoseconds: 300_000_000) // 300ms
+        let foreground = try XCTUnwrap(appactor.foregroundTask)
+        await foreground.value
 
         // Customer cache is stale → getCustomer should be called
         XCTAssertGreaterThan(

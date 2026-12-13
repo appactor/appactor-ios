@@ -2,7 +2,7 @@ import XCTest
 import Combine
 import StoreKit
 import StoreKitTest
-@testable import AppActor
+@_spi(AppActorPlugin) @testable import AppActor
 
 @MainActor
 final class StoreKitSessionIntegrationTests: XCTestCase {

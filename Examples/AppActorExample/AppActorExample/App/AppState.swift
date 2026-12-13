@@ -38,14 +38,21 @@ final class AppState: ObservableObject {
         logStore.log("▶ configure() starting — apiKey: \(String(apiKey.prefix(12)))…")
 
         Task {
-            await AppActor.configure(apiKey: apiKey)
+            do {
+                try await AppActor.configure(apiKey: apiKey)
+            } catch {
+                didConfigure = false
+                isConfiguring = false
+                showError(error)
+                return
+            }
             try? AppActor.shared.enableAppleSearchAdsTracking(
                 options: AppActorASAOptions(debugMode: true)
             )
 
             isConfiguring = false
             isConfigured = true
-            logStore.log("✅ configure() complete — local identity ready, bootstrap finished")
+            logStore.log("✅ configure() complete — local identity ready, bootstrap started")
             refreshState()
             wireCallbacks()
         }

@@ -16,7 +16,7 @@ extension AppActor {
     /// The attribution task runs in the background and does **not** block this call.
     ///
     /// ```swift
-    /// await AppActor.configure(apiKey: "pk_YOUR_PUBLIC_API_KEY")
+    /// try await AppActor.configure(apiKey: "pk_YOUR_PUBLIC_API_KEY")
     /// try AppActor.shared.enableAppleSearchAdsTracking()
     /// ```
     ///
@@ -62,16 +62,6 @@ extension AppActor {
     public func asaDiagnostics() async -> AppActorASADiagnostics? {
         guard let manager = asaManager else { return nil }
         return await manager.diagnostics()
-    }
-
-    /// Number of pending ASA purchase events waiting to be flushed.
-    ///
-    /// Retained for public API compatibility. Always returns `0` because purchase
-    /// attribution is derived server-side from verified StoreKit transactions.
-    public var pendingASAPurchaseEventCount: Int {
-        get async {
-            0
-        }
     }
 
     // MARK: - Keychain State

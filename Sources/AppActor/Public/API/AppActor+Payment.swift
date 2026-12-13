@@ -23,13 +23,12 @@ extension AppActor {
     /// can be read, this call waits until the device is unlocked so a new anonymous ID is not
     /// minted prematurely.
     ///
-    /// - Returns: Immediately once local identity and disk-cache warm complete. Check
-    ///   ``configurationError`` if configuration validation failed.
+    /// - Throws: An `AppActorError` for invalid local configuration. Startup runs in the background.
     public static func configure(
         apiKey: String,
         appUserId: String? = nil,
         options: AppActorOptions = .init()
-    ) async {
+    ) async throws {
         let config = AppActorPaymentConfiguration(
             apiKey: apiKey,
             baseURL: AppActorPaymentConfiguration.defaultBaseURL,
@@ -37,6 +36,10 @@ extension AppActor {
             appUserId: appUserId,
             options: options
         )
+        // Invalid calls must fail even before the first unlock, without touching the cache.
+        if let validationError = config.validationError {
+            throw validationError
+        }
         let storage = AppActorUserDefaultsPaymentStorage()
         if storage.currentAppUserId == nil {
             await AppActorProtectedData.waitUntilAvailable()
@@ -48,13 +51,7 @@ extension AppActor {
             await AppActorCacheDiskStore().clearUnverifiedSaltRouteEntries()
             storage.setUnverifiedSaltRouteCachePurged()
         }
-        await shared.configureAndStart(config)
-    }
-
-    /// Last validation error raised by ``configure(apiKey:appUserId:options:)``, if invalid
-    /// configuration left the SDK unconfigured. Cleared on successful configure or ``reset()``.
-    public var configurationError: AppActorError? {
-        paymentContext.configurationError
+        try await shared.configureAndStart(config)
     }
 
     /// Configures local SDK state and spawns the background startup sequence without blocking
@@ -66,7 +63,7 @@ extension AppActor {
     func configureAndStart(
         _ config: AppActorPaymentConfiguration,
         testClient: (any AppActorPaymentClientProtocol)? = nil
-    ) async {
+    ) async throws {
         let resets = paymentContext.resetCount
         while paymentLifecycle == .configured,
               paymentContext.isRevertingStartup || (paymentContext.startupTask?.isCancelled ?? false) {
@@ -77,7 +74,7 @@ extension AppActor {
             Log.sdk.warn("configure() waited out a startup that reset() ended — ignored. Call configure() again.")
             return
         }
-        guard configureInternal(config, testClient: testClient) else { return }
+        guard try configureInternal(config, testClient: testClient) else { return }
 
         let session = sessionGeneration
         if let processor = paymentProcessor, let storage = paymentStorage {
@@ -101,15 +98,10 @@ extension AppActor {
 
     /// Returns `true` if configuration succeeded, `false` if guards rejected it.
     @discardableResult
-    func configureInternal(_ config: AppActorPaymentConfiguration, testClient: (any AppActorPaymentClientProtocol)? = nil) -> Bool {
+    func configureInternal(_ config: AppActorPaymentConfiguration, testClient: (any AppActorPaymentClientProtocol)? = nil) throws -> Bool {
         if let validationError = config.validationError {
-            let description = validationError.errorDescription ?? validationError.message ?? "Invalid AppActor configuration."
-            paymentContext.configurationError = validationError
-            Log.sdk.error("configure() validation failed: \(description)")
-            NSLog("[AppActor] Invalid configuration (SDK remains unconfigured): %@", description)
-            return false
+            throw validationError
         }
-        paymentContext.configurationError = nil
 
         // Guard: state machine — only transition from .idle → .configured
         switch paymentLifecycle {
@@ -557,10 +549,7 @@ extension AppActor {
     /// anonymous user. The SDK best-effort syncs automatic profile context for the
     /// new local identity, while `customerInfo` is cleared immediately and will
     /// repopulate on the next explicit customer refresh or receipt-driven update.
-    ///
-    /// - Returns: `true` on success.
-    @discardableResult
-    public func logOut() async throws -> Bool {
+    public func logOut() async throws {
         guard paymentLifecycle == .configured else {
             throw AppActorError.notConfigured
         }
@@ -641,8 +630,6 @@ extension AppActor {
         if let newAppUserId = storage.currentAppUserId {
             scheduleAutomaticProfileContextSyncAfterIdentityTransition(appUserId: newAppUserId)
         }
-
-        return true
     }
 
     // MARK: - Reset
@@ -655,7 +642,7 @@ extension AppActor {
     /// - Last `request_id`
     /// - In-memory user, offerings, and managers
     ///
-    /// After calling this, you must call ``AppActor.configure(apiKey:baseURL:headerMode:options:)``
+    /// After calling this, you must call ``AppActor.configure(apiKey:appUserId:options:)``
     /// again before using any payment API.
     ///
     /// This is a **stronger** reset than ``logOut()``, which only switches to an anonymous
@@ -699,7 +686,6 @@ extension AppActor {
         foregroundTask = nil
         paymentContext.startupTask = nil
         paymentContext.isRevertingStartup = false
-        paymentContext.configurationError = nil
         stalenessTimerTask = nil
         offeringsPrefetchTask = nil
         profileContextSyncTask = nil

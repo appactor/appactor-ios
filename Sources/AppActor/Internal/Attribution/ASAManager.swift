@@ -262,9 +262,7 @@ actor AppActorASAManager {
         AppActorASADiagnostics(
             attributionCompleted: storage.asaAttributionCompleted,
             pendingPurchaseEventCount: 0,
-            debugMode: options.debugMode,
-            autoTrackPurchases: options.autoTrackPurchases,
-            trackInSandbox: options.trackInSandbox
+            debugMode: options.debugMode
         )
     }
 
