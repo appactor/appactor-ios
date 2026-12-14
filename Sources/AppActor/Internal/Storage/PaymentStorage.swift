@@ -27,6 +27,7 @@ enum AppActorPaymentStorageKey {
     static let unverifiedSaltRouteCachePurged = "appactor_unverified_salt_route_cache_purged_v1"
 
     // App Account Token (for StoreKit purchase → Apple transaction binding)
+    static let tokenHistory = "appactor_token_history_v1"
     static let appAccountToken = "appactor_app_account_token"
 
     // ASA (Apple Search Ads) keys
@@ -168,7 +169,7 @@ extension AppActorPaymentStorage {
             setAutomaticProfileContextFingerprint(nil, appUserId: userId)
         }
         remove(forKey: AppActorPaymentStorageKey.appUserId)
-        remove(forKey: AppActorPaymentStorageKey.appAccountToken)
+        clearAppAccountToken()
         remove(forKey: AppActorPaymentStorageKey.pendingPurchaseContexts)
         remove(forKey: AppActorPaymentStorageKey.foldedAnonymousAppUser)
         clearLegacyIdentityState()
@@ -248,8 +249,37 @@ extension AppActorPaymentStorage {
         set(token.uuidString.lowercased(), forKey: AppActorPaymentStorageKey.appAccountToken)
     }
 
+    // Store the owning token first, so an interrupted identity change cannot grant
+    // its history to an unrelated account after relaunch.
+    func previousTokens(for owner: UUID?) -> Set<UUID> {
+        // Earlier builds could include unrelated identified accounts in this list.
+        // Only the anonymous alias actually folded into this owner may grant access.
+        guard let owner, let fold = foldedAnonymousAppUser,
+              fold.anonymousId.hasPrefix(Self.anonymousAppUserIdPrefix),
+              Self.deterministicAppAccountToken(for: fold.into) == owner,
+              let raw = string(forKey: AppActorPaymentStorageKey.tokenHistory) else { return [] }
+        let fields = raw.split(separator: ",")
+        let anonymous = Self.deterministicAppAccountToken(for: fold.anonymousId)
+        guard fields.first == Substring(owner.uuidString),
+              fields.dropFirst().contains(Substring(anonymous.uuidString)) else { return [] }
+        return [anonymous]
+    }
+
+    func bindLoginToken(from previousId: String, to userId: String) {
+        let owner = Self.deterministicAppAccountToken(for: userId)
+        // Use the identity in the login request, even if another login completed meanwhile.
+        let previous = Self.deterministicAppAccountToken(for: previousId)
+        var history = previousTokens(for: previous)
+        history.insert(previous)
+        history.remove(owner)
+        set(([owner.uuidString] + history.map(\.uuidString)).joined(separator: ","),
+            forKey: AppActorPaymentStorageKey.tokenHistory)
+        setAppAccountToken(owner)
+    }
+
     /// Clears the stored `appAccountToken`.
     func clearAppAccountToken() {
+        remove(forKey: AppActorPaymentStorageKey.tokenHistory)
         remove(forKey: AppActorPaymentStorageKey.appAccountToken)
     }
 

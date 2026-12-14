@@ -526,7 +526,7 @@ actor AppActorRemoteConfigManager {
         .remoteConfigsContext(appUserId: context.appUserId, appVersion: context.appVersion, country: context.country)
     }
 
-    private func storeFreshIfCurrent<T: Encodable>(
+    private func storeFreshIfCurrent<T: Encodable & Sendable>(
         _ value: T,
         for resource: AppActorCacheResource,
         eTag: String?,
@@ -544,7 +544,7 @@ actor AppActorRemoteConfigManager {
         }
     }
 
-    private func handleNotModifiedIfCurrent<T: Decodable>(
+    private func handleNotModifiedIfCurrent<T: Decodable & Sendable>(
         _ type: T.Type,
         for resource: AppActorCacheResource,
         rotatedETag: String?,

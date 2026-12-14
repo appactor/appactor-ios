@@ -19,9 +19,9 @@ enum AppActorPluginCoder {
         return d
     }()
 
-    static let isoDateFormatter: ISO8601DateFormatter = {
+    static var isoDateFormatter: ISO8601DateFormatter {
         let f = ISO8601DateFormatter()
         f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         return f
-    }()
+    }
 }

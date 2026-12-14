@@ -142,7 +142,14 @@ actor AppActorPaymentProcessor {
     /// Kept generous so identity establishment and receipt retries can still resolve inline when possible.
     static let purchaseAwaitTimeout: TimeInterval = 35
 
-    init(store: AppActorPaymentQueueStoreProtocol, client: AppActorPaymentClientProtocol) {
+    private let clock: @Sendable () -> Date
+    private let jitter: @Sendable () -> Double
+
+    init(store: AppActorPaymentQueueStoreProtocol, client: AppActorPaymentClientProtocol,
+         clock: @escaping @Sendable () -> Date = { Date() },
+         jitter: @escaping @Sendable () -> Double = { Double.random(in: -0.25...0.25) }) {
+        self.clock = clock
+        self.jitter = jitter
         self.store = store
         self.client = client
     }
@@ -320,7 +327,7 @@ actor AppActorPaymentProcessor {
             if let cooldown = rateLimitCooldownUntil, cooldown > earliest {
                 earliest = cooldown
             }
-            if earliest <= Date() {
+            if earliest <= clock() {
                 streamContinuation?.yield()
             } else {
                 scheduleRetry(at: earliest)
@@ -331,7 +338,8 @@ actor AppActorPaymentProcessor {
     /// Schedules a retry timer that yields to the stream when the deadline arrives.
     private func scheduleRetry(at deadline: Date) {
         retryTask?.cancel()
-        let delay = max(deadline.timeIntervalSinceNow, 0.5)
+        // Re-evaluate long server deadlines periodically without overflowing nanoseconds.
+        let delay = min(86_400, max(deadline.timeIntervalSince(clock()), 0.5))
         retryTask = Task { [weak self] in
             do {
                 try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
@@ -435,7 +443,7 @@ actor AppActorPaymentProcessor {
 
         // Hydrate persisted cooldown on first drain (survives app restart)
         if rateLimitCooldownUntil == nil, let persisted = store.getRateLimitCooldown() {
-            if persisted > Date() {
+            if persisted > clock() {
                 rateLimitCooldownUntil = persisted
                 Log.receipts.debug("Restored rate-limit cooldown until \(persisted)")
             } else {
@@ -449,7 +457,7 @@ actor AppActorPaymentProcessor {
 
         while hasWork && !Task.isCancelled {
             hasWork = false
-            let now = Date()
+            let now = clock()
 
             // Step 1: Handle items that need finishing (from previous POST results or crash recovery)
             // Also remove stale items that are already in the posted ledger (crash recovery edge case)
@@ -536,7 +544,7 @@ actor AppActorPaymentProcessor {
             )
         } catch {
             if let appError = error as? AppActorError, appError.isRetryableReceiptClientError {
-                let delay = Self.retryDelay(attempt: item.attemptCount + 1, serverRetryAfter: appError.retryAfterSeconds)
+                let delay = nextDelay(attempt: item.attemptCount + 1, serverRetryAfter: appError.retryAfterSeconds)
                 Log.receipts.warn("[key=\(item.key)] Deferred client error treated as retryable: \(error.localizedDescription)")
                 scheduleRetry(item: item, backoff: delay, errorDescription: error.localizedDescription, errorCode: appError.code)
             } else if let appError = error as? AppActorError, appError.isPermanentClientError {
@@ -581,9 +589,9 @@ actor AppActorPaymentProcessor {
                 scheduleRetry(item: item, backoff: delay, errorDescription: error.localizedDescription, errorCode: appError.code)
             } else if let appError = error as? AppActorError, appError.isTransient {
                 let effectiveErrorCode = appError.code ?? (appError.httpStatus == 429 ? "RATE_LIMIT_EXCEEDED" : nil)
-                let delay = Self.retryDelay(attempt: item.attemptCount + 1, serverRetryAfter: appError.retryAfterSeconds)
+                let delay = nextDelay(attempt: item.attemptCount + 1, serverRetryAfter: appError.retryAfterSeconds)
                 if Self.isRateLimitCode(effectiveErrorCode) {
-                    let cooldownDate = Date().addingTimeInterval(delay)
+                    let cooldownDate = clock().addingTimeInterval(delay)
                     rateLimitCooldownUntil = cooldownDate
                     store.setRateLimitCooldown(cooldownDate)
                     Log.receipts.debug("[key=\(item.key)] Rate-limit cooldown set until \(cooldownDate)")
@@ -608,7 +616,7 @@ actor AppActorPaymentProcessor {
         case "ok":
             if item.isConsumable == true {
                 guard response.finishTransaction == true, response.customer != nil else {
-                    let delay = Self.retryDelay(
+                    let delay = nextDelay(
                         attempt: item.attemptCount + 1,
                         serverRetryAfter: response.retryAfterSeconds
                     )
@@ -674,12 +682,12 @@ actor AppActorPaymentProcessor {
 
         default:
             let errorCode = response.error?.code
-            let backoff = Self.retryDelay(
+            let backoff = nextDelay(
                 attempt: item.attemptCount + 1,
                 serverRetryAfter: response.retryAfterSeconds
             )
             if Self.isRateLimitCode(errorCode) {
-                let cooldownDate = Date().addingTimeInterval(backoff)
+                let cooldownDate = clock().addingTimeInterval(backoff)
                 rateLimitCooldownUntil = cooldownDate
                 store.setRateLimitCooldown(cooldownDate)
                 Log.receipts.debug("[key=\(item.key)] Rate-limit cooldown set until \(cooldownDate)")
@@ -702,7 +710,7 @@ actor AppActorPaymentProcessor {
         updated.attemptCount += 1
         updated.claimedAt = nil
         updated.phase = .needsPost
-        updated.nextRetryAt = Date().addingTimeInterval(backoff)
+        updated.nextRetryAt = clock().addingTimeInterval(backoff)
         updated.lastError = errorDescription
         store.update(updated)
 
@@ -899,13 +907,13 @@ actor AppActorPaymentProcessor {
         AppActorPaymentQueueItem.inferredSourceIntent(from: sources)
     }
 
-    /// Backoff schedule: 3 retries (0s, 0.75s, 3s). Dead-lettered after 3 failed attempts.
-    /// All retries complete in ~4s, well within `purchaseAwaitTimeout` (35s).
-    static func backoffDelay(attempt: Int) -> TimeInterval {
+    /// Preserve checkout latency, then spread retries across devices.
+    static func backoffDelay(attempt: Int, jitter: Double = 0) -> TimeInterval {
         switch attempt {
         case 0:  return 0       // Immediate
         case 1:  return 0.75    // 750ms
-        default: return 3       // 3 seconds
+        case 2:  return 3
+        default: return min(300, 3 * pow(2, Double(attempt) - 2)) * (1 + jitter)
         }
     }
 
@@ -921,13 +929,17 @@ actor AppActorPaymentProcessor {
     /// Computes retry delay, respecting server `retryAfterSeconds` if provided.
     /// Background queue retries should honor the server throttle contract even if
     /// the delay exceeds the interactive purchase await timeout.
-    static func retryDelay(attempt: Int, serverRetryAfter: Double?) -> TimeInterval {
-        let backoff = backoffDelay(attempt: attempt)
+    private func nextDelay(attempt: Int, serverRetryAfter: Double?) -> TimeInterval {
+        Self.retryDelay(attempt: attempt, serverRetryAfter: serverRetryAfter, jitter: jitter())
+    }
+
+    static func retryDelay(attempt: Int, serverRetryAfter: Double?, jitter: Double = 0) -> TimeInterval {
+        let backoff = backoffDelay(attempt: attempt, jitter: jitter)
         guard let serverDelay = serverRetryAfter,
-              serverDelay > 0 else {
+              serverDelay.isFinite, serverDelay > 0 else {
             return backoff
         }
-        return max(backoff, serverDelay)
+        return max(backoff, min(Date.distantFuture.timeIntervalSince1970, serverDelay * (1 + abs(jitter))))
     }
 
     /// Scans `Transaction.unfinished` to re-obtain a `Transaction` by ID.

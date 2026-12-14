@@ -156,7 +156,8 @@ extension AppActor {
         // Initialize customer manager
         self.customerManager = AppActorCustomerManager(
             client: client,
-            etagManager: etagManager
+            etagManager: etagManager,
+            entitlementChecker: AppActorStoreKitEntitlementChecker(storage: storage)
         )
 
         // Initialize remote config manager
@@ -507,9 +508,13 @@ extension AppActor {
             storage.setFoldedAnonymousAppUser((anonymousId: currentId, into: loginResult.appUserId))
         }
 
-        // Rotate appAccountToken for new identity
-        storage.clearAppAccountToken()
-        storage.ensureAppAccountToken()
+        // A switch between identified accounts is not a server-side merge.
+        if isCurrentIdAnonymous || currentId == loginResult.appUserId {
+            storage.bindLoginToken(from: currentId, to: loginResult.appUserId)
+        } else {
+            storage.clearAppAccountToken()
+            storage.ensureAppAccountToken()
+        }
         self.paymentRemoteConfigs = nil
         self.paymentCachedExperiments = [:]
         if let base = paymentContext.baseOfferings {
@@ -673,6 +678,7 @@ extension AppActor {
         stalenessTimerTask?.cancel()
         offeringsPrefetchTask?.cancel()
         profileContextSyncTask?.cancel()
+        customerAttributesManager.cancelInFlight()
         await asaManager?.invalidate()
         await customerManager?.cancelInFlight()
         await offeringsManager?.cancelInFlight()

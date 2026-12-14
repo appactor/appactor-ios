@@ -269,7 +269,7 @@ final class SafetyAuditFixtureTests: XCTestCase {
         XCTAssertEqual(decoded.entitlements["premium"]?.isActive, true)
         XCTAssertEqual(decoded.entitlements["premium"]?.id, "premium")
         XCTAssertEqual(decoded.subscriptions.count, 1)
-        XCTAssertEqual(decoded.subscriptions["com.app.annual"]?.isActive, true)
+        XCTAssertEqual(decoded.subscriptions["com.app.annual"]?.isActive(at: try XCTUnwrap(decoded.requestDate)), true)
         XCTAssertEqual(decoded.nonSubscriptions.count, 1)
         XCTAssertEqual(decoded.requestDate, AppActorCustomerDateParser.date(from: "2024-01-15T10:30:00Z"))
         XCTAssertEqual(decoded.firstSeen, AppActorCustomerDateParser.date(from: "2023-11-14T00:00:00Z"))

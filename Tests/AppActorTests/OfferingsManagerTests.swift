@@ -110,6 +110,18 @@ final class OfferingsManagerTests: XCTestCase {
 
     // MARK: - Empty Offerings
 
+    func testRateLimitServesBundledOfferings() async throws {
+        client.getOfferingsHandler = { _ in
+            throw AppActorError.serverError(httpStatus: 429, code: "RATE_LIMIT", message: nil, details: nil, requestId: nil)
+        }
+        let manager = AppActorOfferingsManager(
+            client: client, productFetcher: fetcher, etagManager: etagManager,
+            fallbackDTO: AppActorOfferingsResponseDTO(currentOffering: nil, offerings: [])
+        )
+        let result = try await manager.getOfferings()
+        XCTAssertTrue(result.all.isEmpty)
+    }
+
     func testEmptyOfferingsReturnsEmptyResult() async throws {
         client.getOfferingsHandler = { _ in
             .fresh(

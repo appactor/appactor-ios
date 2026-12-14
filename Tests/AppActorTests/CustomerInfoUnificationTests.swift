@@ -351,7 +351,7 @@ final class CustomerInfoUnificationTests: XCTestCase {
         let decoded = try decoder.decode(AppActorSubscriptionInfo.self, from: data)
 
         XCTAssertEqual(decoded.productIdentifier, "com.app.annual")
-        XCTAssertTrue(decoded.isActive)
+        XCTAssertTrue(decoded.isActive(at: try XCTUnwrap(decoded.purchaseDate)))
         XCTAssertEqual(decoded.expiresDate, AppActorCustomerDateParser.date(from: "2024-11-14T00:00:00Z"))
         XCTAssertEqual(decoded.purchaseDate, AppActorCustomerDateParser.date(from: "2023-11-14T00:00:00Z"))
         XCTAssertEqual(decoded.periodType, .annual)

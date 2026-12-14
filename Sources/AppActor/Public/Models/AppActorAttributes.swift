@@ -67,11 +67,11 @@ public enum AppActorAttributeValue: Sendable, Equatable, Codable {
         }
     }
 
-    private static let isoFormatter: ISO8601DateFormatter = {
+    private static var isoFormatter: ISO8601DateFormatter {
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         return formatter
-    }()
+    }
 }
 
 private struct AppActorAttributeTypedEnvelope: Codable {

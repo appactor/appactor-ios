@@ -12,7 +12,20 @@ public struct AppActorSubscriptionInfo: Sendable, Codable, Equatable {
     public let productIdentifier: String
     public let basePlanId: String?
     public let offerId: String?
-    public let isActive: Bool
+    private let storedIsActive: Bool
+    public var isActive: Bool { isActive(at: AppActorClock.calibratedNow()) }
+
+    func isActive(at date: Date) -> Bool {
+        guard storedIsActive else { return false }
+        if let state = AppActorSubscriptionStatus(serverStatus: status), state != .unknown, !state.isEntitled {
+            return false
+        }
+        if isInGracePeriod {
+            guard let gracePeriodExpiresAt else { return true }
+            return max(expiresDate ?? .distantPast, gracePeriodExpiresAt) > date
+        }
+        return expiresDate.map { $0 > date } ?? true
+    }
     public let expiresDate: Date?
     public let purchaseDate: Date?
     public let startsAt: Date?
@@ -56,7 +69,7 @@ public struct AppActorSubscriptionInfo: Sendable, Codable, Equatable {
     public var willRenew: Bool { autoRenew ?? false }
 
     /// Whether this subscription is currently in a grace period.
-    public var isInGracePeriod: Bool { status == "grace" }
+    public var isInGracePeriod: Bool { AppActorSubscriptionStatus(serverStatus: status) == .gracePeriod }
 
     /// Whether this subscription is a free trial.
     public var isTrial: Bool { periodType == .trial }
@@ -90,7 +103,7 @@ public struct AppActorSubscriptionInfo: Sendable, Codable, Equatable {
         self.productIdentifier = productIdentifier
         self.basePlanId = basePlanId
         self.offerId = offerId
-        self.isActive = isActive
+        self.storedIsActive = isActive
         self.expiresDate = expiresDate
         self.purchaseDate = purchaseDate
         self.startsAt = startsAt
@@ -171,7 +184,7 @@ public struct AppActorSubscriptionInfo: Sendable, Codable, Equatable {
         try container.encode(productIdentifier, forKey: .productIdentifier)
         try container.encodeIfPresent(basePlanId, forKey: .basePlanId)
         try container.encodeIfPresent(offerId, forKey: .offerId)
-        try container.encode(isActive, forKey: .isActive)
+        try container.encode(storedIsActive, forKey: .isActive)
         try container.encodeIfPresent(expiresDate, forKey: .expiresDate)
         try container.encodeIfPresent(purchaseDate, forKey: .purchaseDate)
         try container.encodeIfPresent(startsAt, forKey: .startsAt)

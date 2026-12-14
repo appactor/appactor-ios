@@ -43,6 +43,23 @@ final class ExperimentManagerTests: XCTestCase {
         )
     }
 
+    func testRateLimitServesCachedAssignment() async throws {
+        let dto = evaluateResponseDTO(variantKey: "original")
+        client.evaluateExperimentsHandler = { _, _, _ in
+            .success(dto, requestId: "seed", signatureVerified: true)
+        }
+        _ = try await manager.getAssignment(experimentKey: "paywall_copy", appUserId: "user_A", appVersion: nil, country: nil)
+        currentDate = currentDate.addingTimeInterval(3600)
+        client.evaluateExperimentsHandler = { _, _, _ in
+            throw AppActorError.serverError(httpStatus: 429, code: "RATE_LIMIT", message: nil, details: nil, requestId: nil)
+        }
+        let result = try await manager.getAssignment(
+            experimentKey: "paywall_copy", appUserId: "user_A", appVersion: nil, country: nil
+        )
+        XCTAssertEqual(result?.variantKey, "original")
+        XCTAssertEqual(client.evaluateExperimentsCalls.count, 2)
+    }
+
     func testAppVersionChangeBypassesFreshAssignmentCache() async throws {
         client.evaluateExperimentsHandler = { [weak self] _, appVersion, _ in
             guard let self else { throw AppActorError.notConfigured }

@@ -311,6 +311,7 @@ final class AppActorAtomicJSONQueueStore: AppActorPaymentQueueStoreProtocol, @un
         guard !isFileUnreadable else { return }
         let cutoff = Date().timeIntervalSince1970 - retention
 
+        let originalCount = ledger.count
         // Remove entries older than retention
         ledger = ledger.filter { $0.value > cutoff }
 
@@ -320,6 +321,7 @@ final class AppActorAtomicJSONQueueStore: AppActorPaymentQueueStoreProtocol, @un
             ledger = Dictionary(uniqueKeysWithValues: sorted.prefix(Self.maxLedgerEntries).map { ($0.key, $0.value) })
         }
 
+        guard ledger.count != originalCount else { return }
         postedLedger = ledger
         let map = loadFromDisk()
         writeToDisk(map)

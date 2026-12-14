@@ -64,6 +64,76 @@ final class PaymentIdentityTests: XCTestCase {
 
     // MARK: - Login
 
+    func testOfflineLookupDropsResultsIfUserChangesDuringStoreKitRead() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let cache = AppActorETagManager(diskStore: AppActorCacheDiskStore(directory: directory))
+        let dto = AppActorOfferingsResponseDTO(currentOffering: nil, offerings: [], productEntitlements: ["sku": ["premium"]])
+        await cache.storeFresh(dto, for: .offerings, eTag: nil)
+        let checker = MockStoreKitEntitlementChecker()
+        let identity = try XCTUnwrap(storage)
+        checker.activeProductIdsHandler = {
+            identity.setAppUserId("another_user")
+            return ["sku"]
+        }
+        appactor.customerManager = AppActorCustomerManager(client: mockClient, etagManager: cache, entitlementChecker: checker)
+        let keys = await appactor.activeEntitlementKeysOffline()
+        XCTAssertEqual(storage.currentAppUserId, "another_user")
+        XCTAssertTrue(keys.isEmpty)
+    }
+
+    func testLoginOnlyCarriesTokensForAnonymousFoldAndSameUser() async throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let storage = AppActorUserDefaultsPaymentStorage(defaults: defaults)
+        appactor.configureForTesting(config: try XCTUnwrap(appactor.paymentConfig), client: mockClient, storage: storage)
+        let anonymous = try XCTUnwrap(storage.appAccountToken)
+        _ = try await appactor.logIn(newAppUserId: "first")
+        let first = try XCTUnwrap(storage.appAccountToken)
+        XCTAssertEqual(storage.previousTokens(for: first), [anonymous])
+        _ = try await appactor.logIn(newAppUserId: "first")
+        XCTAssertEqual(storage.previousTokens(for: first), [anonymous])
+        _ = try await appactor.logIn(newAppUserId: "second")
+        let second = try XCTUnwrap(storage.appAccountToken)
+        XCTAssertTrue(storage.previousTokens(for: second).isEmpty)
+        let reopened = AppActorUserDefaultsPaymentStorage(defaults: try XCTUnwrap(UserDefaults(suiteName: suite)))
+        XCTAssertEqual(reopened.appAccountToken, second)
+        XCTAssertTrue(reopened.previousTokens(for: second).isEmpty)
+        XCTAssertFalse(AppActorStoreKitEntitlementChecker.isTransactionEligible(
+            revocationDate: nil, isUpgraded: false, expirationDate: nil,
+            transactionAppAccountToken: first, expectedAppAccountToken: second,
+            previousTokens: reopened.previousTokens(for: second)))
+        try await appactor.logOut()
+        XCTAssertTrue(storage.previousTokens(for: second).isEmpty)
+        _ = try await appactor.logIn(newAppUserId: "first")
+        XCTAssertFalse(storage.previousTokens(for: first).contains(anonymous))
+        await appactor.reset()
+        XCTAssertTrue(storage.previousTokens(for: first).isEmpty)
+    }
+
+    func testResetCancelsSharedAttributeFlushBeforeAwaitingForeground() async throws {
+        let manager = appactor.customerAttributesManager
+        let started = expectation(description: "sending")
+        let cancelled = expectation(description: "cancelled")
+        mockClient.patchAttributesHandler = { _, _ in
+            started.fulfill()
+            do {
+                try await Task.sleep(nanoseconds: 3_000_000_000)
+                XCTFail("Reset waited for the request to time out")
+            } catch is CancellationError {
+                cancelled.fulfill()
+                throw CancellationError()
+            }
+            return AppActorMutationResult(requestId: "late")
+        }
+        try manager.enqueueAttributes(appUserId: "u", attributes: ["key": .string("value")])
+        appactor.foregroundTask = Task { try? await manager.flush(appUserId: "u") }
+        await fulfillment(of: [started], timeout: 2)
+        await appactor.reset()
+        await fulfillment(of: [cancelled], timeout: 1)
+    }
+
     func testLoginOverwritesAppUserId() async throws {
         storage.setAppUserId("old_user")
 
