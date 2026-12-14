@@ -50,7 +50,7 @@ extension AppActor {
     /// returned, and the read runs again for whoever is current (or throws after a reset). It
     /// also runs again when a cache clear cancelled it (identity switches and entitlement changes
     /// do that), unless the caller itself was cancelled. Android's `executeGuardedRead`.
-    func guardedRead<Value>(
+    func guardedRead<Value: Sendable>(
         _ read: (_ appUserId: String?) async throws -> (Value, requestId: String?),
         publish: (Value) -> Void = { _ in }
     ) async throws -> Value {
