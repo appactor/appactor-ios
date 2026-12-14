@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.6
+
+- Simplify `PrivacyInfo.xcprivacy` to match actual default SDK behavior (declaring `NSPrivacyCollectedDataTypePurchaseHistory` with `Linked: false`, `Tracking: false`, `Purpose: AppFunctionality`, plus `UserDefaults` `CA92.1`), removing over-declared opt-in categories (`Name`, `EmailAddress`, `PhoneNumber`, `AdvertisingData`, `DeviceID`, `UserID`, `OtherDataTypes`).
+
 ## 0.3.5
 
 - Reconcile ATT revocation on warm foreground return by syncing `$attConsentStatus` and clearing `$idfa` / IDFA integration identifiers without statically linking `AppTrackingTransparency` or `AdSupport`.
