@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.4
+
+- Replace flat 3.0s background receipt retry loop with capped jittered exponential backoff and add dirty-flag guards to `PaymentQueueStore` ledger purges.
+- Allow offline StoreKit 2 entitlement checks for Family Sharing, Offer Codes, and migrated purchases (`appAccountToken == nil`), preserve anonymous tokens folded into the active user across `logIn()`, and isolate identified account switches so prior users' tokens never leak offline.
+- Compute `SubscriptionInfo.isActive` dynamically against expiration/revocation/grace state and accept `"grace_period"` alongside `"grace"` in `isInGracePeriod`.
+- Move offline HTTP cache from `Library/Caches` to `Library/Application Support/appactor/http-cache-v2` with backup exclusion, file protection, and one-time legacy migration.
+- Fall back to valid disk/bundled cache on HTTP `429` in Offerings, Remote Config, and Experiments, add generation-scoped cancellation and single-flight coalescing to `CustomerAttributesManager.flush()`, handle `404` on `deleteIntegrationIdentifier`, and make `Logger.level` and ISO-8601 formatters thread-safe.
+
 ## 0.3.3
 
 - Align campaign source fields and reject invisible URL values. Read ATT dynamically, check manual and queued IDFA writes, and queue deletions after revocation. Parse URL separators as Unicode scalars.
