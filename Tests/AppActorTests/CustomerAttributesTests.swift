@@ -47,6 +47,138 @@ final class CustomerAttributesTests: XCTestCase {
         throw AppActorError.validationError("Timed out waiting for patch attributes call for \(appUserId)")
     }
 
+    func testForegroundRevocationReconcilesDrainedIDsAndManualAuthorization() async throws {
+        let user = storage.ensureAppUserId()
+        let original = appactor.customerAttributesManager
+        defer { appactor.paymentContext.customerAttributesManager = original }
+        for status in ["denied", "restricted"] {
+            let manager = AppActorCustomerAttributesManager(storage: storage, client: client, trackingStatus: { "authorized" })
+            appactor.paymentContext.customerAttributesManager = manager
+            let id = UUID().uuidString
+            try await appactor.setIntegrationIdentifier(.idfa, value: id)
+            XCTAssertEqual(client.patchAttributesCalls.last?.request.attributes, ["$attConsentStatus": "authorized"])
+            XCTAssertEqual(client.patchIntegrationIdentifiersCalls.last?.request.integrationIdentifiers, ["idfa": id])
+            try manager.enqueueAttributes(appUserId: "previous", attributes: ["$idfa": .string(id)])
+            try await manager.flush(appUserId: "previous")
+            XCTAssertNil(manager.pendingBucket(appUserId: user))
+            XCTAssertEqual(Set(manager.pendingUserIds()), [user, "previous"])
+            let revoked = AppActorCustomerAttributesManager(storage: storage, client: client, trackingStatus: { status })
+            appactor.paymentContext.customerAttributesManager = revoked
+            await appactor.runForegroundMaintenance(force: true)
+            for target in [user, "previous"] {
+                let last = client.patchAttributesCalls.last { $0.appUserId == target }
+                XCTAssertEqual(last?.request.attributes["$attConsentStatus"], .string(status))
+            }
+            XCTAssertEqual(client.deleteIntegrationIdentifierCalls.last?.key, "idfa")
+            XCTAssertEqual(client.deleteAttributeCalls.last?.key, "$idfa")
+            XCTAssertTrue(revoked.pendingUserIds().isEmpty)
+        }
+    }
+
+    func testATTDecisionWhileBootstrapStillRunningRefreshesProfile() async throws {
+        let original = appactor.customerAttributesManager
+        defer { appactor.paymentContext.customerAttributesManager = original }
+        appactor.isBootstrapComplete = false
+        appactor.paymentContext.customerAttributesManager = AppActorCustomerAttributesManager(
+            storage: storage, client: client, trackingStatus: { "not_determined" }
+        )
+        try await appactor.collectAutomaticProfileContext()
+        appactor.paymentContext.customerAttributesManager = AppActorCustomerAttributesManager(
+            storage: storage, client: client, trackingStatus: { "authorized" }
+        )
+        appactor.handleDidBecomeActive()
+        await appactor.profileContextSyncTask?.value
+        XCTAssertEqual(client.patchAttributesCalls.map { $0.request.attributes["$attConsentStatus"] },
+                       [.string("not_determined"), .string("authorized")])
+    }
+
+    func testProfileHardwareAndLocaleLimits() async throws {
+        XCTAssertEqual(AppActor.normalizedLocale("en_US@calendar=gregorian;numbers=arab"), "en_US")
+        XCTAssertEqual(AppActor.normalizedLocale("zh-Hant-TW"), "zh-Hant-TW")
+        XCTAssertLessThanOrEqual(AppActor.normalizedLocale("en-GB-x-" + String(repeating: "x", count: 50)).utf16.count, 32)
+        XCTAssertNotNil(AppActor.systemString("hw.machine"))
+        let build = try XCTUnwrap(AppActor.systemString("kern.osversion"))
+        try await appactor.collectAutomaticProfileContext()
+        let attributes = try XCTUnwrap(client.patchAttributesCalls.last?.request.attributes)
+        XCTAssertEqual(attributes["$osBuild"], .string(build))
+        XCTAssertEqual(attributes["$deviceModel"], .string(try XCTUnwrap(AppActor.deviceModelName)))
+        #if targetEnvironment(simulator)
+        if let model = ProcessInfo.processInfo.environment["SIMULATOR_MODEL_IDENTIFIER"] {
+            XCTAssertEqual(AppActor.deviceModelName, model)
+        }
+        #endif
+    }
+
+    func testConsentIsAtomicAndPartial() async throws {
+        for key in ["$manufacturer", "$osBuild", "$osApiLevel", "$limitAdTracking", "$tcString", "$adUserData", "$adPersonalization"] {
+            try AppActorAttributeKey.validateReserved(key)
+            XCTAssertThrowsError(try AppActorAttributeKey.validateCustom(key))
+        }
+        try await appactor.setAdConsent(adUserData: true, adPersonalization: false, tcString: "CO.test")
+        XCTAssertEqual(client.patchAttributesCalls.last?.request.attributes,
+                       ["$adUserData": true, "$adPersonalization": false, "$tcString": "CO.test"])
+        try await appactor.setAdConsent(adUserData: false)
+        XCTAssertEqual(client.patchAttributesCalls.last?.request.attributes, ["$adUserData": false])
+        for invalid in [" ", String(repeating: "a", count: 1025)] {
+            do {
+                try await appactor.setAdConsent(adUserData: true, tcString: invalid)
+                XCTFail("Invalid consent accepted")
+            } catch {}
+        }
+        XCTAssertEqual(client.patchAttributesCalls.count, 2)
+    }
+
+    func testReceiptWaitsForASAAndPendingIdentifiers() async throws {
+        let user = storage.ensureAppUserId()
+        let queue = InMemoryPaymentQueueStore()
+        let processor = appactor.makePaymentProcessor(store: queue, client: client)
+        let (stream, release) = AsyncStream<Void>.makeStream()
+        appactor.asaTask = Task { for await _ in stream {} }
+        try appactor.customerAttributesManager.enqueueAttributes(appUserId: user, attributes: ["tier": "free"])
+        try appactor.customerAttributesManager.enqueueIntegrationIdentifier(appUserId: user, key: "gclid", value: "click")
+        queue.upsert(AppActorPaymentQueueItem(
+            key: "apple:12345", bundleId: "test", environment: "sandbox", transactionId: "12345", jws: "jws",
+            appUserId: user, productId: "monthly", originalTransactionId: "12345", storefront: "USA",
+            offeringId: nil, packageId: nil, phase: .needsPost, attemptCount: 0, nextRetryAt: Date(),
+            firstSeenAt: Date(), lastSeenAt: Date(), lastError: nil, sources: [.purchase], claimedAt: nil
+        ))
+        let drain = Task { await processor.drainAll() }
+        for _ in 0..<100 where client.patchIntegrationIdentifiersCalls.isEmpty {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertEqual(client.patchAttributesCalls.count, 1)
+        XCTAssertEqual(client.patchIntegrationIdentifiersCalls.count, 1)
+        XCTAssertTrue(client.postReceiptCalls.isEmpty)
+        let (writes, finishWrite) = AsyncStream<Void>.makeStream()
+        client.patchIntegrationIdentifiersHandler = { _, _ in
+            for await _ in writes {}
+            return AppActorMutationResult(requestId: "late")
+        }
+        let lateWrite = Task { try await appactor.setIntegrationIdentifier(.gbraid, value: "late") }
+        for _ in 0..<100 where client.patchIntegrationIdentifiersCalls.count < 2 {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertEqual(client.patchIntegrationIdentifiersCalls.count, 2)
+        release.finish()
+        try await Task.sleep(for: .milliseconds(40))
+        XCTAssertTrue(client.postReceiptCalls.isEmpty)
+        finishWrite.finish()
+        try await lateWrite.value
+        await drain.value
+        XCTAssertEqual(client.postReceiptCalls.count, 1)
+        await processor.stop()
+    }
+
+    func testHungASAHasBoundedWaitWithoutCancellingUpload() async throws {
+        let (stream, release) = AsyncStream<Void>.makeStream()
+        appactor.asaTask = Task { for await _ in stream {} }
+        let start = ContinuousClock.now
+        await appactor.prepareReceipt(appUserId: storage.ensureAppUserId(), timeout: .milliseconds(30))
+        XCTAssertLessThan(start.duration(to: .now), .seconds(1))
+        XCTAssertFalse(try XCTUnwrap(appactor.asaTask).isCancelled)
+        release.finish()
+    }
+
     func testAttributeDTOEncodesJSONCompatibleValues() throws {
         let date = Date(timeIntervalSince1970: 0)
         let request = AppActorSetAttributesRequest(attributes: [
@@ -335,7 +467,7 @@ final class CustomerAttributesTests: XCTestCase {
         client.patchAttributesHandler = { _, _ in throw AppActorError.networkError(URLError(.notConnectedToInternet)) }
         try await manager.flush(appUserId: "u")
         let queued = try XCTUnwrap(manager.pendingBucket(appUserId: "u"))
-        XCTAssertEqual(queued.attributes, ["tier": "free"])
+        XCTAssertEqual(queued.attributes, ["tier": "free", "$attConsentStatus": "restricted"])
         XCTAssertTrue(queued.integrationIdentifiers.isEmpty)
         XCTAssertFalse(try XCTUnwrap(storage.string(forKey: AppActorPaymentStorageKey.customerAttributesQueue)).contains(id))
     }
@@ -366,7 +498,7 @@ final class CustomerAttributesTests: XCTestCase {
         XCTAssertEqual(meta.attribution.clickId, "f")
         XCTAssertEqual(meta.attribution.campaign, "yaz_kampanyası 🔥")
         XCTAssertEqual(meta.attribution.metadata, ["fbclid": "f"])
-        XCTAssertTrue(meta.identifiers.isEmpty)
+        XCTAssertEqual(AttributionURL("app://o?fbclid=f", timestampMs: 123)?.identifiers, ["fbc": "fb.1.123.f"])
         for (key, limit) in [("utm_source", 64), ("utm_id", 120), ("gclid", 255)] {
             let url = "app://o?\(key)=" + String(repeating: "x", count: limit)
             XCTAssertNotNil(AttributionURL(url))
@@ -384,7 +516,11 @@ final class CustomerAttributesTests: XCTestCase {
             appUserId: user, attributes: ["$idfa": "old", "$attConsentStatus": "authorized", "tier": "free"]
         )
         try await appactor.customerAttributesManager.flush(appUserId: user)
-        XCTAssertEqual(client.patchAttributesCalls.last?.request.attributes, ["tier": "free"])
+        var expected: [String: AppActorAttributeValue] = ["tier": "free"]
+        if let status = AppActor.attConsentStatus, ["denied", "restricted"].contains(status) {
+            expected["$attConsentStatus"] = .string(status)
+        }
+        XCTAssertEqual(client.patchAttributesCalls.last?.request.attributes, expected)
     }
 
     func testDeepLinkWritesOnlyAllowedIDsAndAttribution() async throws {
@@ -408,8 +544,9 @@ final class CustomerAttributesTests: XCTestCase {
         XCTAssertEqual(request.campaignId, "42")
         XCTAssertEqual(request.clickId, "t")
         XCTAssertEqual(request.metadata, ["fbclid": "f"])
-        XCTAssertEqual(client.patchIntegrationIdentifiersCalls.last?.request.integrationIdentifiers,
-                       ["ttclid": "t", "gclid": "g", "gbraid": "b", "wbraid": "w"])
+        var ids = try XCTUnwrap(client.patchIntegrationIdentifiersCalls.last?.request.integrationIdentifiers)
+        XCTAssertNotNil(ids.removeValue(forKey: "fbc")?.range(of: #"^fb\.1\.\d{13}\.f$"#, options: .regularExpression))
+        XCTAssertEqual(ids, ["ttclid": "t", "gclid": "g", "gbraid": "b", "wbraid": "w"])
     }
 
     func testCollectDeviceIdentifiersUsesProfileCurrentSystemRoute() async throws {

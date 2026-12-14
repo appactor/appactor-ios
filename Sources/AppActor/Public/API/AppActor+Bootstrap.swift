@@ -37,6 +37,14 @@ extension AppActor {
         // network refresh in bootstrap. The later fresh value overwrites this seed. ──
         await seedCustomerInfoFromCacheOnLaunch()
 
+        guard !Task.isCancelled, isSessionCurrent(session) else {
+            await revertLifecycleIfCancelled(session: session)
+            return
+        }
+        if let user = paymentStorage?.currentAppUserId {
+            scheduleAutomaticProfileContextSync(appUserId: user)
+        }
+
         // ── Phase 1: Watcher setup (must complete before transactions arrive) ──
         if let watcher {
             let t0 = CFAbsoluteTimeGetCurrent()
@@ -99,13 +107,8 @@ extension AppActor {
         }
         #endif
 
-        do {
-            try await collectAutomaticProfileContext()
-        } catch {
-            Log.customer.warn(
-                "Automatic profile context sync failed during bootstrap; continuing with queued retry: \(error.localizedDescription)"
-            )
-        }
+        await profileContextSyncTask?.value
+        guard !Task.isCancelled, isSessionCurrent(session) else { return }
         try? await flushPendingCustomerAttributeWritesForAllUsers()
 
         // Drain any PurchaseIntents that arrived before bootstrap completed
@@ -285,6 +288,8 @@ extension AppActor {
         let transactionWatcher = self.transactionWatcher
         let paymentProcessor = self.paymentProcessor
         let intentWatcher = purchaseIntentWatcher
+        profileContextSyncTask?.cancel()
+        customerAttributesManager.cancelInFlight()
         prefetch?.cancel()
         await offeringsManager?.cancelInFlight() // the prefetch waits on the shared network task
         await prefetch?.value

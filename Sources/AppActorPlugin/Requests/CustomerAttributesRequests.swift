@@ -172,6 +172,21 @@ struct SetPushTokenRequest: AppActorPluginRequest {
     }
 }
 
+struct SetAdConsentRequest: AppActorPluginRequest {
+    static let method = "set_ad_consent"
+    let adUserData: Bool?
+    let adPersonalization: Bool?
+    let tcString: String?
+
+    @MainActor
+    func execute() async throws -> AppActorPluginResult {
+        try await AppActor.shared.setAdConsent(
+            adUserData: adUserData, adPersonalization: adPersonalization, tcString: tcString
+        )
+        return .successVoid
+    }
+}
+
 struct CollectDeviceIdentifiersRequest: AppActorPluginRequest {
     static let method = "collect_device_identifiers"
 

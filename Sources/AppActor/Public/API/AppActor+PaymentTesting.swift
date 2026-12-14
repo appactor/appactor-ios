@@ -44,7 +44,7 @@ extension AppActor {
 
         // Payment pipeline for testing
         let queueStore = paymentQueueStore ?? AppActorAtomicJSONQueueStore()
-        let processor = AppActorPaymentProcessor(store: queueStore, client: client)
+        let processor = makePaymentProcessor(store: queueStore, client: client)
         let storeKitFetcher = silentSyncFetcher ?? AppActorStoreKitSilentSyncFetcher()
         self.paymentQueueStore = queueStore
         self.paymentProcessor = processor

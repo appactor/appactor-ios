@@ -44,8 +44,12 @@ extension AppActor {
         self.asaManager = manager
         Log.attribution.info("📊 ASA tracking enabled (debugMode: \(options.debugMode))")
 
-        // Single fire-and-forget task to perform server-authoritative install attribution
-        asaTask = Task { @MainActor in
+        startAttributionTask(manager)
+    }
+
+    func startAttributionTask(_ manager: AppActorASAManager) {
+        asaTask = Task { @MainActor [weak self] in
+            defer { if self?.asaManager === manager { self?.asaTask = nil } }
             guard !Task.isCancelled else { return }
             let asaStart = CFAbsoluteTimeGetCurrent()
             await manager.performAttributionIfNeeded()

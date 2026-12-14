@@ -24,6 +24,26 @@ extension AppActor {
         try await enqueueAttributes([:], unsetKeys: [key])
     }
 
+    /// Updates only the supplied DMA and IAB TCF signals. Omitted fields are unchanged.
+    public func setAdConsent(
+        adUserData: Bool? = nil,
+        adPersonalization: Bool? = nil,
+        tcString: String? = nil
+    ) async throws {
+        var attributes: [String: AppActorAttributeValue] = [:]
+        if let adUserData { attributes[AppActorAttributeKey.adUserData] = .bool(adUserData) }
+        if let adPersonalization { attributes[AppActorAttributeKey.adPersonalization] = .bool(adPersonalization) }
+        if let tcString {
+            guard !tcString.isEmpty, tcString.rangeOfCharacter(from: .whitespacesAndNewlines) == nil else {
+                throw AppActorError.validationError("TC string must be nonempty and contain no whitespace")
+            }
+            attributes[AppActorAttributeKey.tcString] = .string(tcString)
+        }
+        guard !attributes.isEmpty else { return }
+        try validateAttributes(attributes, allowReserved: true)
+        try await enqueueAttributes(attributes)
+    }
+
     public func setEmail(_ email: String?) async throws {
         if let email {
             try AppActorAttributeKey.validateEmail(email)
@@ -78,6 +98,7 @@ extension AppActor {
         targetAppUserId: String? = nil,
         requireCurrentIdentity: Bool = false
     ) async throws {
+        let session = sessionGeneration
         var attributes: [String: AppActorAttributeValue] = [:]
 
         attributes[AppActorAttributeKey.sdkVersion] = .string(AppActorSDK.version)
@@ -92,7 +113,10 @@ extension AppActor {
                 attributes[AppActorAttributeKey.platformVersion] = .string(platformVersion)
             }
         }
-        attributes[AppActorAttributeKey.locale] = .string(Locale.current.identifier)
+        attributes[AppActorAttributeKey.locale] = .string(Self.normalizedLocale(Locale.current.identifier))
+        if let build = Self.systemString("kern.osversion"), build.utf16.count <= 64 {
+            attributes[AppActorAttributeKey.osBuild] = .string(build)
+        }
         attributes[AppActorAttributeKey.timezone] = .string(TimeZone.current.identifier)
         attributes[AppActorAttributeKey.osVersion] = .string(Self.osVersion)
 
@@ -104,10 +128,10 @@ extension AppActor {
             attributes[AppActorAttributeKey.appVersion] = .string(appVersion)
         }
         if let appBuild = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String,
-           !appBuild.isEmpty {
+           !appBuild.isEmpty, appBuild.utf16.count <= 64 {
             attributes[AppActorAttributeKey.appBuild] = .string(appBuild)
         }
-        if let deviceModel = Self.deviceModelName, !deviceModel.isEmpty {
+        if let deviceModel = Self.deviceModelName, !deviceModel.isEmpty, deviceModel.utf16.count <= 120 {
             attributes[AppActorAttributeKey.deviceModel] = .string(deviceModel)
         }
         if let localeCountry = Self.localeCountryCode {
@@ -116,7 +140,9 @@ extension AppActor {
         if let storefrontCountry = await Self.currentStorefrontCountryCode() {
             attributes[AppActorAttributeKey.storefrontCountry] = .string(storefrontCountry)
         }
-        let consent = Self.attConsentStatus
+        try Task.checkCancellation()
+        guard !requireCurrentIdentity || isSessionCurrent(session) else { return }
+        let consent = customerAttributesManager.trackingStatus()
         if let idfa = Self.authorizedIDFA(optedIn: includeDeviceIdentifiers, consent: consent, read: Self.readIDFA) {
             attributes[AppActorAttributeKey.idfa] = .string(idfa)
         }
@@ -163,6 +189,8 @@ extension AppActor {
         // Persist the fingerprint only once the bucket is actually delivered (queue drained),
         // not merely "flush didn't throw" — `flush` swallows transient errors and leaves the
         // bucket queued, so a transient failure must re-send on the next launch.
+        try Task.checkCancellation()
+        guard session == sessionGeneration, customerAttributesManager.trackingStatus() == consent else { return }
         if customerAttributesManager.pendingBucket(appUserId: effectiveAppUserId)?.isEmpty ?? true {
             paymentStorage?.setAutomaticProfileContextFingerprint(automaticFingerprint, appUserId: effectiveAppUserId)
             if includeDeviceIdentifiers { paymentStorage?.set(fingerprint, forKey: deviceKey) }
@@ -199,15 +227,20 @@ extension AppActor {
             throw AppActorError.validationError("Integration identifier value must be at most 1024 bytes")
         }
 
-        if TrackingAuthorization.isIDFA(key) {
-            guard Self.attConsentStatus == "authorized", TrackingAuthorization.validIDFA(value) else { return }
+        let isIDFA = TrackingAuthorization.isIDFA(key)
+        if isIDFA {
+            guard customerAttributesManager.trackingStatus() == "authorized", TrackingAuthorization.validIDFA(value) else { return }
         }
         let appUserId = try attributesAppUserId()
         try customerAttributesManager.enqueueIntegrationIdentifier(
             appUserId: appUserId,
             key: key,
-            value: value
+            value: value,
+            includeAuthorizedConsent: isIDFA
         )
+        if isIDFA {
+            paymentStorage?.setAutomaticProfileContextFingerprint(nil, appUserId: appUserId)
+        }
         try await flushIfConfigured(appUserId: appUserId)
     }
 
@@ -407,21 +440,36 @@ extension AppActor {
         #endif
     }
 
-    private static var deviceModelName: String? {
-        #if canImport(UIKit) && !os(watchOS)
+    static func normalizedLocale(_ identifier: String) -> String {
+        let base = identifier.prefix { $0 != "@" }
+        if !base.isEmpty, base.utf16.count <= 32 { return String(base) }
+        // Keep complete subtags when dropping long extensions.
+        let prefix = base.prefix(32)
+        if let separator = prefix.lastIndex(where: { $0 == "-" || $0 == "_" }), separator != prefix.startIndex {
+            return String(prefix[..<separator])
+        }
+        return "und"
+    }
+
+    static var deviceModelName: String? {
+        #if targetEnvironment(simulator) && canImport(UIKit) && !os(watchOS)
+        if let model = ProcessInfo.processInfo.environment["SIMULATOR_MODEL_IDENTIFIER"], !model.isEmpty {
+            return model
+        }
         return UIDevice.current.model
+        #elseif canImport(UIKit) && !os(watchOS)
+        return systemString("hw.machine") ?? UIDevice.current.model
         #else
-        var size = 0
-        guard sysctlbyname("hw.model", nil, &size, nil, 0) == 0, size > 0 else {
-            return nil
-        }
-        var model = [CChar](repeating: 0, count: size)
-        guard sysctlbyname("hw.model", &model, &size, nil, 0) == 0 else {
-            return nil
-        }
-        let value = String(cString: model)
-        return value.isEmpty ? nil : value
+        return systemString("hw.model")
         #endif
+    }
+
+    static func systemString(_ name: String) -> String? {
+        var size = 0
+        guard sysctlbyname(name, nil, &size, nil, 0) == 0, size > 1 else { return nil }
+        var bytes = [CChar](repeating: 0, count: size)
+        guard sysctlbyname(name, &bytes, &size, nil, 0) == 0 else { return nil }
+        return String(cString: bytes)
     }
 
     private static var localeCountryCode: String? {

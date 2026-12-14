@@ -122,6 +122,17 @@ public enum AppActorIntegrationIdentifier: String, Sendable, Codable, CaseIterab
     case idfv = "idfv"
     case gpsAdid = "gps_adid"
     case appSetId = "app_set_id"
+    case appMetricaProfileId = "appmetrica_profile_id"
+    case appMetricaDeviceId = "appmetrica_device_id"
+    case cleverTapObjectId = "clevertap_object_id"
+    case cleverTapIdentity = "clevertap_identity"
+    case mParticleMpid = "mpid"
+    case appsFlyerCustomerUserId = "appsflyer_customer_user_id"
+    case brazeId = "braze_id"
+    case brazeAlias = "braze_alias"
+    case customerIoCioId = "cio_id"
+    case fireAdid = "fire_adid"
+    case androidId = "android_id"
 }
 
 extension AppActorAttributeValue: ExpressibleByStringLiteral {
@@ -393,6 +404,13 @@ enum AppActorAttributeKey {
     static let fcmToken = "$fcmToken"
     static let idfv = "$idfv"
     static let bundleId = "$bundleId"
+    static let manufacturer = "$manufacturer"
+    static let osBuild = "$osBuild"
+    static let osApiLevel = "$osApiLevel"
+    static let limitAdTracking = "$limitAdTracking"
+    static let tcString = "$tcString"
+    static let adUserData = "$adUserData"
+    static let adPersonalization = "$adPersonalization"
     static let locale = "$locale"
     static let timezone = "$timezone"
     static let platform = "$platform"
@@ -467,7 +485,8 @@ enum AppActorAttributeKey {
         case email, displayName, phoneNumber, apnsToken, fcmToken, idfv, idfa,
             bundleId, locale, timezone, platform, platformFlavor, platformVersion,
             deviceModel, osVersion, sdkVersion, appVersion, appBuild,
-            storefrontCountry, ipCountry, localeCountry, attConsentStatus:
+            storefrontCountry, ipCountry, localeCountry, attConsentStatus,
+            manufacturer, osBuild, osApiLevel, limitAdTracking, tcString, adUserData, adPersonalization:
             return
         default:
             throw AppActorError.validationError("Unknown reserved attribute key '\(key)'")

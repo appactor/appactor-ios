@@ -4,6 +4,42 @@ import StoreKit
 // MARK: - Payment Purchase Public API
 
 extension AppActor {
+    func makePaymentProcessor(
+        store: AppActorPaymentQueueStoreProtocol, client: AppActorPaymentClientProtocol
+    ) -> AppActorPaymentProcessor {
+        // The watcher can win the race with purchase(). Gate the shared POST path.
+        AppActorPaymentProcessor(store: store, client: client, beforeReceipt: { [weak self, sessionGeneration] user in
+            guard let self, await self.isSessionCurrent(sessionGeneration) else { return }
+            await self.prepareReceipt(appUserId: user)
+        })
+    }
+
+    func prepareReceipt(appUserId: String, timeout: Duration = .milliseconds(2500)) async {
+        let manager = customerAttributesManager
+        let profile = paymentStorage?.currentAppUserId == appUserId ? profileContextSyncTask : nil
+        let asa = asaTask
+        // A task group would wait for an uncooperative network call even after cancellation.
+        // End only this wait on timeout. Shared attribution and flush tasks can still finish.
+        let (completion, signal) = AsyncStream<Void>.makeStream()
+        let work = Task {
+            try? await manager.flush(appUserId: appUserId)
+            await profile?.value
+            await asa?.value
+            // A setter may have started during attribution. Join it under the same deadline.
+            if !Task.isCancelled, manager.pendingBucket(appUserId: appUserId) != nil {
+                try? await manager.flush(appUserId: appUserId)
+            }
+            signal.finish()
+        }
+        let deadline = Task {
+            try? await Task.sleep(for: timeout)
+            signal.finish()
+        }
+        for await _ in completion {}
+        deadline.cancel()
+        work.cancel()
+    }
+
     @inline(__always)
     func attachAppAccountToken(
         to options: Set<Product.PurchaseOption>,

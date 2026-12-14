@@ -9,7 +9,7 @@ final class AppActorCustomerAttributesManager: @unchecked Sendable {
     private let lock = NSLock()
     private var generation: UInt64 = 0
     private var flushes: [String: Task<Void, Error>] = [:]
-    private let trackingStatus: @Sendable () -> String?
+    let trackingStatus: @Sendable () -> String?
     private var storage: any AppActorPaymentStorage
     private var client: (any AppActorPaymentClientProtocol)?
 
@@ -88,10 +88,14 @@ final class AppActorCustomerAttributesManager: @unchecked Sendable {
     func enqueueIntegrationIdentifier(
         appUserId: String,
         key: String,
-        value: String
+        value: String,
+        includeAuthorizedConsent: Bool = false
     ) throws {
         try mutateState { state in
             var bucket = state.buckets[appUserId] ?? PendingBucket()
+            if includeAuthorizedConsent {
+                bucket.queue(attributes: [AppActorAttributeKey.attConsentStatus: .string("authorized")], unsetKeys: [])
+            }
             bucket.queue(integrationIdentifiers: [key: value])
             try enforceCaps(bucket)
             bucket.updatedAt = Date()
@@ -199,8 +203,10 @@ final class AppActorCustomerAttributesManager: @unchecked Sendable {
                 bucket.attributes.removeValue(forKey: consent)
             }
             for key in pendingIDs { bucket.integrationIdentifiers.removeValue(forKey: key) }
-            if status == "denied" || status == "restricted",
-               let sent = state.idfaKeys.removeValue(forKey: appUserId) {
+            if let status, status == "denied" || status == "restricted" {
+                bucket.queue(attributes: [consent: .string(status)], unsetKeys: [])
+                let sent = state.idfaKeys.removeValue(forKey: appUserId) ?? []
+                storage.setAutomaticProfileContextFingerprint(nil, appUserId: appUserId)
                 if sent.contains(idfa) {
                     bucket.queue(attributes: [:], unsetKeys: [idfa])
                 }
@@ -230,8 +236,8 @@ final class AppActorCustomerAttributesManager: @unchecked Sendable {
     }
 
     private func drain(appUserId: String, generation: UInt64) async throws {
-        reconcileIDFA(appUserId: appUserId, generation: generation)
         while true {
+            reconcileIDFA(appUserId: appUserId, generation: generation)
             // Retire under the queue lock so a racing enqueue never joins an empty drain.
             let next = try lock.withLock { () throws -> (any AppActorPaymentClientProtocol, PendingBucket)? in
                 guard generation == self.generation else { throw CancellationError() }
@@ -371,7 +377,8 @@ final class AppActorCustomerAttributesManager: @unchecked Sendable {
 
     func pendingUserIds() -> [String] {
         lock.withLock {
-            Array(loadState(from: storage).buckets.keys).sorted()
+            let state = loadState(from: storage)
+            return Set(state.buckets.keys).union(state.idfaKeys.keys).sorted()
         }
     }
 

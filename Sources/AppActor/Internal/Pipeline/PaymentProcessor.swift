@@ -60,6 +60,7 @@ actor AppActorPaymentProcessor {
 
     private let store: AppActorPaymentQueueStoreProtocol
     private let client: AppActorPaymentClientProtocol
+    private let beforeReceipt: @Sendable (String) async -> Void
 
     /// Wake-up stream continuation. yield() = "check the queue".
     /// bufferingNewest(1) = natural coalescing (10 yields during drain → 1 pending signal).
@@ -146,8 +147,10 @@ actor AppActorPaymentProcessor {
     private let jitter: @Sendable () -> Double
 
     init(store: AppActorPaymentQueueStoreProtocol, client: AppActorPaymentClientProtocol,
+         beforeReceipt: @escaping @Sendable (String) async -> Void = { _ in },
          clock: @escaping @Sendable () -> Date = { Date() },
          jitter: @escaping @Sendable () -> Double = { Double.random(in: -0.25...0.25) }) {
+        self.beforeReceipt = beforeReceipt
         self.clock = clock
         self.jitter = jitter
         self.store = store
@@ -526,6 +529,7 @@ actor AppActorPaymentProcessor {
 
     /// POSTs a single item to the server and handles the response.
     private func processItem(_ item: AppActorPaymentQueueItem) async {
+        await beforeReceipt(item.appUserId)
         let request = Self.makeRequest(from: item)
 
         do {

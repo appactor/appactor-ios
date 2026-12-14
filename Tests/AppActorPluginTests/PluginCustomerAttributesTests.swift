@@ -197,6 +197,15 @@ final class PluginCustomerAttributesTests: XCTestCase {
         XCTAssertTrue(client.attributionCalls.isEmpty)
     }
 
+    func testAdConsentBridge() async throws {
+        let response = await AppActorPlugin.shared.execute(
+            method: "set_ad_consent", withJson: #"{"adUserData":false,"adPersonalization":true,"tcString":"CO.test"}"#
+        )
+        XCTAssertEqual(try parseEnvelope(response)["success"] as? Bool, true)
+        XCTAssertEqual(client.attributeCalls.last?.1.attributes,
+                       ["$adUserData": false, "$adPersonalization": true, "$tcString": "CO.test"])
+    }
+
     func testIntegrationIdentifierWireContract() async throws {
         let expected = [
             "appsflyer_id", "adjust_adid", "branch_id", "firebase_app_instance_id",
@@ -210,6 +219,8 @@ final class PluginCustomerAttributesTests: XCTestCase {
             "gclid", "gbraid", "wbraid", "sc_click_id",
             "sc_cookie1", "ga_client_id", "idfa", "idfv",
             "gps_adid", "app_set_id",
+            "appmetrica_profile_id", "appmetrica_device_id", "clevertap_object_id", "clevertap_identity",
+            "mpid", "appsflyer_customer_user_id", "braze_id", "braze_alias", "cio_id", "fire_adid", "android_id",
         ]
         XCTAssertEqual(AppActorIntegrationIdentifier.allCases.map(\.rawValue), expected)
         for key in expected {

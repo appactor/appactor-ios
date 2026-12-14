@@ -173,7 +173,7 @@ extension AppActor {
 
         // Initialize payment pipeline
         let queueStore = AppActorAtomicJSONQueueStore()
-        let processor = AppActorPaymentProcessor(store: queueStore, client: client)
+        let processor = makePaymentProcessor(store: queueStore, client: client)
         let silentSyncFetcher = AppActorStoreKitSilentSyncFetcher()
         self.paymentQueueStore = queueStore
         self.paymentProcessor = processor
@@ -281,8 +281,15 @@ extension AppActor {
         Log.sdk.debug("App entered background — offerings TTL set to 24h, staleness timer stopped")
     }
 
-    private func handleDidBecomeActive() {
-        guard paymentLifecycle == .configured, isBootstrapComplete else { return }
+    func handleDidBecomeActive() {
+        guard paymentLifecycle == .configured else { return }
+        guard isBootstrapComplete else {
+            // An ATT prompt may close after the first profile read but before startup settles.
+            if !paymentContext.isRevertingStartup, let user = paymentStorage?.currentAppUserId {
+                scheduleAutomaticProfileContextSync(appUserId: user)
+            }
+            return
+        }
         if let manager = offeringsManager {
             Task { await manager.setBackground(false) }
         }
@@ -325,11 +332,13 @@ extension AppActor {
         paymentContext.isForegroundMaintenanceInFlight = true
         defer { paymentContext.isForegroundMaintenanceInFlight = false }
 
-        // Retry deferred ASA work using the current local app user ID.
-        if let asaManager = self.asaManager {
-            await asaManager.performAttributionIfNeeded()
-        }
         guard !Task.isCancelled, paymentLifecycle == .configured else { return }
+        if let user = paymentStorage?.currentAppUserId {
+            scheduleAutomaticProfileContextSync(appUserId: user)
+        }
+        if let asaManager, asaTask == nil {
+            startAttributionTask(asaManager)
+        }
 
         // Throttled unfinished sweep on foreground return so missed/external transactions are surfaced
         if let watcher = self.transactionWatcher {
@@ -352,6 +361,8 @@ extension AppActor {
         await syncSubscriptionStatusesOnLifecycle(force: force)
         guard !Task.isCancelled else { return }
 
+        await profileContextSyncTask?.value
+        guard !Task.isCancelled else { return }
         try? await flushPendingCustomerAttributeWritesForAllUsers()
         guard !Task.isCancelled else { return }
 
@@ -535,7 +546,7 @@ extension AppActor {
         // End identity transition — flush buffered transactions with their captured appUserId
         await endIdentityTransition(of: watcher)
 
-        scheduleAutomaticProfileContextSyncAfterIdentityTransition(appUserId: loginResult.appUserId)
+        scheduleAutomaticProfileContextSync(appUserId: loginResult.appUserId)
 
         Log.identity.debug("Logged in as \(String(loginResult.appUserId.prefix(8)))…")
         Log.identity.info("👤 Login complete")
@@ -633,7 +644,7 @@ extension AppActor {
         await endIdentityTransition(of: watcher)
 
         if let newAppUserId = storage.currentAppUserId {
-            scheduleAutomaticProfileContextSyncAfterIdentityTransition(appUserId: newAppUserId)
+            scheduleAutomaticProfileContextSync(appUserId: newAppUserId)
         }
     }
 
@@ -814,16 +825,18 @@ private extension AppActor {
             Log.customer.warn("Customer attribute flush failed during identity transition; continuing with queued mutations")
         }
     }
+}
 
-    func scheduleAutomaticProfileContextSyncAfterIdentityTransition(appUserId: String) {
+extension AppActor {
+    func scheduleAutomaticProfileContextSync(appUserId: String) {
         profileContextSyncTask?.cancel()
         profileContextSyncTask = Task { [weak self] in
             guard let self else { return }
-            await self.syncAutomaticProfileContextBestEffortAfterIdentityTransition(appUserId: appUserId)
+            await self.syncAutomaticProfileContextBestEffort(appUserId: appUserId)
         }
     }
 
-    func syncAutomaticProfileContextBestEffortAfterIdentityTransition(appUserId: String) async {
+    private func syncAutomaticProfileContextBestEffort(appUserId: String) async {
         guard !Task.isCancelled, paymentStorage?.currentAppUserId == appUserId else { return }
         do {
             try await collectAutomaticProfileContextIfCurrent(appUserId: appUserId)
@@ -831,7 +844,7 @@ private extension AppActor {
             return
         } catch {
             Log.customer.warn(
-                "Automatic profile context sync failed after identity transition; continuing with queued retry: \(error.localizedDescription)"
+                "Automatic profile context sync failed; continuing with queued retry: \(error.localizedDescription)"
             )
         }
     }

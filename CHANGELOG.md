@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.5
+
+- Reconcile ATT revocation on warm foreground return by syncing `$attConsentStatus` and clearing `$idfa` / IDFA integration identifiers without statically linking `AppTrackingTransparency` or `AdSupport`.
+- Atomically record `$attConsentStatus = "authorized"` alongside manual `setIntegrationIdentifier(.idfa, ...)` writes and flush attributes ahead of integration identifiers.
+- Collect hardware model (`hw.machine`) for `$deviceModel`, OS build (`kern.osversion`) for `$osBuild`, and normalize `$locale` (stripping `@...` calendar/collation tags, bounded to 32 chars).
+- Add bounded 2.5s pre-purchase attribute/profile/ASA flush (`prepareReceipt`) so first-purchase attribution and device signals land without blocking offline purchases.
+- Add 11 new `AppActorIntegrationIdentifier` keys (53 total wire keys), `setAdConsent(adUserData:adPersonalization:tcString:)` (+ `AppActorPlugin` `set_ad_consent` bridge), and millisecond `fbclid -> fbc` formatting.
+
 ## 0.3.4
 
 - Replace flat 3.0s background receipt retry loop with capped jittered exponential backoff and add dirty-flag guards to `PaymentQueueStore` ledger purges.

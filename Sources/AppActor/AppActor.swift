@@ -243,6 +243,10 @@ public final class AppActor: ObservableObject {
             }
         }
 
+        if !combinedCandidates.isEmpty || restoreAppTransaction != nil {
+            await prepareReceipt(appUserId: appUserId)
+        }
+
         // Step 2: If no transactions, just refresh customer info
         if combinedCandidates.isEmpty {
             if let restoreAppTransaction {
@@ -523,6 +527,7 @@ public final class AppActor: ObservableObject {
                 sdkOriginated: context.sdkOriginated,
                 sdkVersion: context.sdkVersion
             )
+            await prepareReceipt(appUserId: appUserId)
             let result = try await client.postRestore(request)
             let recordedKeys = unledgeredRevoked
                 .filter { result.recordedTransactionIds.contains($0.transactionId) }
@@ -554,6 +559,7 @@ public final class AppActor: ObservableObject {
                 appUserId: appUserId,
                 appTransaction: await silentAppTransaction
             )
+            await prepareReceipt(appUserId: appUserId)
             let response = try await client.postReceipt(request)
             let info = try await resolveSilentSyncCustomerInfo(
                 from: response,
@@ -569,6 +575,7 @@ public final class AppActor: ObservableObject {
                 appTransaction: appTransaction,
                 appUserId: appUserId
             )
+            await prepareReceipt(appUserId: appUserId)
             let response = try await client.postReceipt(request)
             let info = try await resolveSilentSyncCustomerInfo(
                 from: response,

@@ -6,7 +6,7 @@ struct AttributionURL {
     let identifiers: [String: String]
     let attribution: AppActorAttribution
 
-    init?(_ url: String) {
+    init?(_ url: String, timestampMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)) {
         guard url.utf16.count <= 8192,
               url.range(of: #"^[A-Za-z][A-Za-z0-9+.-]*:"#, options: .regularExpression) != nil,
               let query = url.unicodeScalars.prefix(while: { $0 != "#" }).split(separator: "?", maxSplits: 1).dropFirst().first
@@ -30,7 +30,11 @@ struct AttributionURL {
             fields[key] = value
         }
         guard !fields.isEmpty else { return nil }
-        identifiers = fields.filter { Self.clicks.contains($0.key) && $0.key != "fbclid" }
+        var ids = fields.filter { Self.clicks.contains($0.key) && $0.key != "fbclid" }
+        if let click = fields["fbclid"] {
+            ids["fbc"] = "fb.1.\(timestampMs).\(click)"
+        }
+        identifiers = ids
         let source = fields["utm_source"] ?? "deep_link"
         var result = AppActorAttribution(
             network: source, source: source, medium: fields["utm_medium"],

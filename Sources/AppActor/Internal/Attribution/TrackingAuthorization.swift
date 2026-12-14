@@ -17,7 +17,7 @@ enum TrackingAuthorization {
         case 1: return "restricted"
         case 2: return "denied"
         case 3: return "authorized"
-        default: return "unknown"
+        default: return nil
         }
     }
 
