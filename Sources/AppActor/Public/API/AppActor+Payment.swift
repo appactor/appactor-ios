@@ -508,7 +508,13 @@ extension AppActor {
             storage.setFoldedAnonymousAppUser((anonymousId: currentId, into: loginResult.appUserId))
         }
 
-        storage.bindLoginToken(to: loginResult.appUserId)
+        // A switch between identified accounts is not a server-side merge.
+        if isCurrentIdAnonymous || currentId == loginResult.appUserId {
+            storage.bindLoginToken(from: currentId, to: loginResult.appUserId)
+        } else {
+            storage.clearAppAccountToken()
+            storage.ensureAppAccountToken()
+        }
         self.paymentRemoteConfigs = nil
         self.paymentCachedExperiments = [:]
         if let base = paymentContext.baseOfferings {
@@ -672,6 +678,7 @@ extension AppActor {
         stalenessTimerTask?.cancel()
         offeringsPrefetchTask?.cancel()
         profileContextSyncTask?.cancel()
+        customerAttributesManager.cancelInFlight()
         await asaManager?.invalidate()
         await customerManager?.cancelInFlight()
         await offeringsManager?.cancelInFlight()

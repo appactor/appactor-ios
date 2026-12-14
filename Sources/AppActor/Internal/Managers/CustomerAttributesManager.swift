@@ -7,6 +7,7 @@ final class AppActorCustomerAttributesManager: @unchecked Sendable {
     fileprivate static let maxIntegrationIdentifiersPerRequest = 25
 
     private let lock = NSLock()
+    private var generation: UInt64 = 0
     private var flushes: [String: Task<Void, Error>] = [:]
     private let trackingStatus: @Sendable () -> String?
     private var storage: any AppActorPaymentStorage
@@ -32,16 +33,32 @@ final class AppActorCustomerAttributesManager: @unchecked Sendable {
         }
     }
 
+    func cancelInFlight() {
+        let tasks = lock.withLock { invalidateFlushesLocked() }
+        // Cancellation handlers may call back into the manager.
+        tasks.forEach { $0.cancel() }
+    }
+
+    private func invalidateFlushesLocked() -> [Task<Void, Error>] {
+        generation &+= 1
+        let tasks = Array(flushes.values)
+        flushes.removeAll()
+        return tasks
+    }
+
     func resetToDefaultStorage(clearQueue: Bool) {
         let defaultStorage = AppActorUserDefaultsPaymentStorage()
-        lock.withLock {
+        let tasks = lock.withLock {
+            let tasks = invalidateFlushesLocked()
             if clearQueue {
                 storage.remove(forKey: AppActorPaymentStorageKey.customerAttributesQueue)
                 defaultStorage.remove(forKey: AppActorPaymentStorageKey.customerAttributesQueue)
             }
             storage = defaultStorage
             client = nil
+            return tasks
         }
+        tasks.forEach { $0.cancel() }
     }
 
     var currentAppUserId: String? {
@@ -157,15 +174,16 @@ final class AppActorCustomerAttributesManager: @unchecked Sendable {
     }
 
     /// Remember which destinations may need a delete, never a second copy of the ID.
-    private func rememberIDFA(_ keys: [String], appUserId: String) throws {
+    private func rememberIDFA(_ keys: [String], appUserId: String, generation: UInt64) throws {
         guard !keys.isEmpty else { return }
-        try mutateState { $0.idfaKeys[appUserId, default: []].formUnion(keys) }
+        try mutateState(generation: generation) { $0.idfaKeys[appUserId, default: []].formUnion(keys) }
     }
 
     // Purge before any network call. An unrelated offline write must not keep a
     // revoked ID in storage until connectivity returns.
-    private func reconcileIDFA(appUserId: String) {
+    private func reconcileIDFA(appUserId: String, generation: UInt64) {
         lock.withLock {
+            guard generation == self.generation else { return }
             var state = loadState(from: storage)
             var bucket = state.buckets[appUserId] ?? PendingBucket()
             let pendingIDs = bucket.integrationIdentifiers.keys.filter(TrackingAuthorization.isIDFA)
@@ -201,20 +219,22 @@ final class AppActorCustomerAttributesManager: @unchecked Sendable {
     /// later call happens to flush. The server rejects a whole PATCH for one bad key, so a
     /// rejected batch is split in halves until the bad keys are isolated.
     func flush(appUserId: String) async throws {
-        let task = lock.withLock {
+        let task = try lock.withLock {
+            try Task.checkCancellation()
             if let existing = flushes[appUserId] { return existing }
-            let task = Task { try await drain(appUserId: appUserId) }
+            let task = Task { [generation] in try await drain(appUserId: appUserId, generation: generation) }
             flushes[appUserId] = task
             return task
         }
         try await task.value
     }
 
-    private func drain(appUserId: String) async throws {
-        reconcileIDFA(appUserId: appUserId)
+    private func drain(appUserId: String, generation: UInt64) async throws {
+        reconcileIDFA(appUserId: appUserId, generation: generation)
         while true {
             // Retire under the queue lock so a racing enqueue never joins an empty drain.
-            let next = lock.withLock { () -> (any AppActorPaymentClientProtocol, PendingBucket)? in
+            let next = try lock.withLock { () throws -> (any AppActorPaymentClientProtocol, PendingBucket)? in
+                guard generation == self.generation else { throw CancellationError() }
                 guard let client, let bucket = loadState(from: storage).buckets[appUserId], !bucket.isEmpty else {
                     flushes[appUserId] = nil
                     return nil
@@ -229,7 +249,7 @@ final class AppActorCustomerAttributesManager: @unchecked Sendable {
                         var attributes = attributes
                         if let id = attributes[AppActorAttributeKey.idfa] {
                             if case .string(let value) = id, TrackingAuthorization.validIDFA(value), self.trackingStatus() == "authorized" {
-                                try self.rememberIDFA([AppActorAttributeKey.idfa], appUserId: appUserId)
+                                try self.rememberIDFA([AppActorAttributeKey.idfa], appUserId: appUserId, generation: generation)
                             } else {
                                 attributes.removeValue(forKey: AppActorAttributeKey.idfa)
                             }
@@ -240,7 +260,7 @@ final class AppActorCustomerAttributesManager: @unchecked Sendable {
                             request: AppActorSetAttributesRequest(attributes: attributes)
                         )
                     } remove: { attributes in
-                        self.removeFlushedAttributes(appUserId: appUserId, attributes: attributes)
+                        self.removeFlushedAttributes(appUserId: appUserId, attributes: attributes, generation: generation)
                     }
                 }
 
@@ -252,7 +272,7 @@ final class AppActorCustomerAttributesManager: @unchecked Sendable {
                             // The server has no such user yet, so there is nothing to unset.
                         }
                     }
-                    removeFlushedUnset(appUserId: appUserId, key: key)
+                    removeFlushedUnset(appUserId: appUserId, key: key, generation: generation)
                 }
 
                 for identifiers in integrationIdentifierBatches(bucket.integrationIdentifiers) {
@@ -262,13 +282,13 @@ final class AppActorCustomerAttributesManager: @unchecked Sendable {
                                 (TrackingAuthorization.validIDFA(value) && self.trackingStatus() == "authorized")
                         }
                         guard !identifiers.isEmpty else { return }
-                        try self.rememberIDFA(identifiers.keys.filter(TrackingAuthorization.isIDFA), appUserId: appUserId)
+                        try self.rememberIDFA(identifiers.keys.filter(TrackingAuthorization.isIDFA), appUserId: appUserId, generation: generation)
                         _ = try await client.patchIntegrationIdentifiers(
                             appUserId: appUserId,
                             request: AppActorSetIntegrationIdentifiersRequest(integrationIdentifiers: identifiers)
                         )
                     } remove: { identifiers in
-                        self.removeFlushedIntegrationIdentifiers(appUserId: appUserId, identifiers: identifiers)
+                        self.removeFlushedIntegrationIdentifiers(appUserId: appUserId, identifiers: identifiers, generation: generation)
                     }
                 }
 
@@ -280,7 +300,7 @@ final class AppActorCustomerAttributesManager: @unchecked Sendable {
                             // Already absent.
                         }
                     }
-                    removeFlushedUnsetIntegrationIdentifier(appUserId: appUserId, key: key)
+                    removeFlushedUnsetIntegrationIdentifier(appUserId: appUserId, key: key, generation: generation)
                 }
 
                 if let attribution = bucket.attribution {
@@ -290,10 +310,12 @@ final class AppActorCustomerAttributesManager: @unchecked Sendable {
                             request: AppActorUpdateAttributionRequest(attribution: attribution)
                         )
                     }
-                    removeFlushedAttribution(appUserId: appUserId, attribution: attribution, delivered: delivered)
+                    removeFlushedAttribution(appUserId: appUserId, attribution: attribution, delivered: delivered, generation: generation)
                 }
             } catch {
-                lock.withLock { flushes[appUserId] = nil }
+                lock.withLock {
+                    if generation == self.generation { flushes[appUserId] = nil }
+                }
                 guard (error as? AppActorError)?.isTransient == true else { throw error }
                 Log.customer.debug("Customer attribute flush deferred: \(error.localizedDescription)")
                 return
@@ -305,6 +327,7 @@ final class AppActorCustomerAttributesManager: @unchecked Sendable {
     /// rejected its payload for good; anything else is rethrown.
     @discardableResult
     private func deliver(_ send: () async throws -> Void) async throws -> Bool {
+        try Task.checkCancellation()
         do {
             try await send()
             return true
@@ -322,6 +345,7 @@ final class AppActorCustomerAttributesManager: @unchecked Sendable {
         send: ([String: Value]) async throws -> Void,
         remove: ([String: Value]) -> Void
     ) async throws {
+        try Task.checkCancellation()
         guard values.count > 1 else {
             try await deliver { try await send(values) }
             remove(values)
@@ -353,9 +377,10 @@ final class AppActorCustomerAttributesManager: @unchecked Sendable {
 
     private func removeFlushedAttributes(
         appUserId: String,
-        attributes: [String: AppActorAttributeValue]
+        attributes: [String: AppActorAttributeValue],
+        generation: UInt64
     ) {
-        try? mutateState { state in
+        try? mutateState(generation: generation) { state in
             guard var bucket = state.buckets[appUserId] else { return }
             for (key, value) in attributes where bucket.attributes[key] == value {
                 bucket.attributes.removeValue(forKey: key)
@@ -364,8 +389,8 @@ final class AppActorCustomerAttributesManager: @unchecked Sendable {
         }
     }
 
-    private func removeFlushedUnset(appUserId: String, key: String) {
-        try? mutateState { state in
+    private func removeFlushedUnset(appUserId: String, key: String, generation: UInt64) {
+        try? mutateState(generation: generation) { state in
             guard var bucket = state.buckets[appUserId] else { return }
             bucket.unsetAttributeKeys.removeAll { $0 == key }
             state.update(bucket, for: appUserId)
@@ -374,9 +399,10 @@ final class AppActorCustomerAttributesManager: @unchecked Sendable {
 
     private func removeFlushedIntegrationIdentifiers(
         appUserId: String,
-        identifiers: [String: String]
+        identifiers: [String: String],
+        generation: UInt64
     ) {
-        try? mutateState { state in
+        try? mutateState(generation: generation) { state in
             guard var bucket = state.buckets[appUserId] else { return }
             for (key, value) in identifiers where bucket.integrationIdentifiers[key] == value {
                 bucket.integrationIdentifiers.removeValue(forKey: key)
@@ -385,8 +411,8 @@ final class AppActorCustomerAttributesManager: @unchecked Sendable {
         }
     }
 
-    private func removeFlushedUnsetIntegrationIdentifier(appUserId: String, key: String) {
-        try? mutateState { state in
+    private func removeFlushedUnsetIntegrationIdentifier(appUserId: String, key: String, generation: UInt64) {
+        try? mutateState(generation: generation) { state in
             guard var bucket = state.buckets[appUserId] else { return }
             bucket.unsetIntegrationIdentifierKeys.removeAll { $0 == key }
             state.update(bucket, for: appUserId)
@@ -419,9 +445,10 @@ final class AppActorCustomerAttributesManager: @unchecked Sendable {
     private func removeFlushedAttribution(
         appUserId: String,
         attribution: AppActorAttribution,
-        delivered: Bool
+        delivered: Bool,
+        generation: UInt64
     ) {
-        try? mutateState { state in
+        try? mutateState(generation: generation) { state in
             if var bucket = state.buckets[appUserId] {
                 if bucket.attribution == attribution {
                     bucket.attribution = nil
@@ -436,8 +463,9 @@ final class AppActorCustomerAttributesManager: @unchecked Sendable {
         }
     }
 
-    private func mutateState(_ mutate: (inout PendingState) throws -> Void) throws {
+    private func mutateState(generation: UInt64? = nil, _ mutate: (inout PendingState) throws -> Void) throws {
         try lock.withLock {
+            if let generation, generation != self.generation { throw CancellationError() }
             var state = loadState(from: storage)
             try mutate(&state)
             saveState(state, to: storage)

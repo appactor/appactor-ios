@@ -252,16 +252,25 @@ extension AppActorPaymentStorage {
     // Store the owning token first, so an interrupted identity change cannot grant
     // its history to an unrelated account after relaunch.
     func previousTokens(for owner: UUID?) -> Set<UUID> {
-        guard let owner, let raw = string(forKey: AppActorPaymentStorageKey.tokenHistory) else { return [] }
+        // Earlier builds could include unrelated identified accounts in this list.
+        // Only the anonymous alias actually folded into this owner may grant access.
+        guard let owner, let fold = foldedAnonymousAppUser,
+              fold.anonymousId.hasPrefix(Self.anonymousAppUserIdPrefix),
+              Self.deterministicAppAccountToken(for: fold.into) == owner,
+              let raw = string(forKey: AppActorPaymentStorageKey.tokenHistory) else { return [] }
         let fields = raw.split(separator: ",")
-        guard fields.first == Substring(owner.uuidString) else { return [] }
-        return Set(fields.dropFirst().compactMap { UUID(uuidString: String($0)) })
+        let anonymous = Self.deterministicAppAccountToken(for: fold.anonymousId)
+        guard fields.first == Substring(owner.uuidString),
+              fields.dropFirst().contains(Substring(anonymous.uuidString)) else { return [] }
+        return [anonymous]
     }
 
-    func bindLoginToken(to userId: String) {
+    func bindLoginToken(from previousId: String, to userId: String) {
         let owner = Self.deterministicAppAccountToken(for: userId)
-        var history = previousTokens(for: appAccountToken)
-        if let previous = appAccountToken { history.insert(previous) }
+        // Use the identity in the login request, even if another login completed meanwhile.
+        let previous = Self.deterministicAppAccountToken(for: previousId)
+        var history = previousTokens(for: previous)
+        history.insert(previous)
         history.remove(owner)
         set(([owner.uuidString] + history.map(\.uuidString)).joined(separator: ","),
             forKey: AppActorPaymentStorageKey.tokenHistory)

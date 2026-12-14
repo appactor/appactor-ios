@@ -4,10 +4,11 @@ import XCTest
 final class ResilienceTests: XCTestCase {
     func testLoginHistoryIsOwnerScopedAndClearedWithIdentity() {
         let storage = InMemoryPaymentStorage()
-        storage.setAppUserId("anon")
+        let anonymous = storage.generateAnonymousAppUserId()
         let first = storage.ensureAppAccountToken()
         storage.setAppUserId("user")
-        storage.bindLoginToken(to: "user")
+        storage.setFoldedAnonymousAppUser((anonymousId: anonymous, into: "user"))
+        storage.bindLoginToken(from: anonymous, to: "user")
         let owner = storage.appAccountToken
         func eligible(_ token: UUID?) -> Bool {
             AppActorStoreKitEntitlementChecker.isTransactionEligible(
@@ -22,6 +23,20 @@ final class ResilienceTests: XCTestCase {
         XCTAssertTrue(storage.previousTokens(for: UUID()).isEmpty)
         storage.clearAppAccountToken()
         XCTAssertFalse(eligible(first))
+    }
+
+    func testLegacyHistoryCannotAuthorizeAnotherIdentifiedAccount() {
+        let storage = InMemoryPaymentStorage()
+        let anonymous = storage.generateAnonymousAppUserId()
+        let alias = storage.ensureAppAccountToken()
+        storage.setFoldedAnonymousAppUser((anonymousId: anonymous, into: "first"))
+        let first = InMemoryPaymentStorage.deterministicAppAccountToken(for: "first")
+        let second = InMemoryPaymentStorage.deterministicAppAccountToken(for: "second")
+        storage.set([second, first, alias].map(\.uuidString).joined(separator: ","),
+                    forKey: AppActorPaymentStorageKey.tokenHistory)
+        XCTAssertTrue(storage.previousTokens(for: second).isEmpty)
+        storage.setFoldedAnonymousAppUser((anonymousId: anonymous, into: "second"))
+        XCTAssertEqual(storage.previousTokens(for: second), [alias])
     }
 
     func testSubscriptionExpiresOfflineAndPreservesWireGrant() throws {
@@ -69,6 +84,50 @@ final class ResilienceTests: XCTestCase {
         async let second: Void = manager.flush(appUserId: "u")
         _ = try await (first, second)
         XCTAssertEqual(client.deleteIntegrationIdentifierCalls.count, 1)
+        XCTAssertNil(manager.pendingBucket(appUserId: "u"))
+    }
+
+    func testLateCompletionCannotRemoveSameValueInNewSession() async throws {
+        let client = MockPaymentClient()
+        let manager = AppActorCustomerAttributesManager(storage: InMemoryPaymentStorage(), client: client)
+        let started = expectation(description: "old request in flight")
+        let (stream, gate) = AsyncStream<Void>.makeStream()
+        // Simulate an HTTP transport that still returns success after cancellation.
+        let response = Task { for await _ in stream { break } }
+        client.patchAttributesHandler = { _, _ in
+            started.fulfill()
+            await response.value
+            return AppActorMutationResult(requestId: "old")
+        }
+        try manager.enqueueAttributes(appUserId: "u", attributes: ["key": .string("same")])
+        let old = Task { try await manager.flush(appUserId: "u") }
+        await fulfillment(of: [started], timeout: 2)
+        manager.resetToDefaultStorage(clearQueue: true)
+        let next = MockPaymentClient()
+        manager.updateDependencies(storage: InMemoryPaymentStorage(), client: next)
+        try manager.enqueueAttributes(appUserId: "u", attributes: ["key": .string("same")])
+        gate.finish()
+        do {
+            try await old.value
+            XCTFail("Expected stale flush to stop")
+        } catch is CancellationError {}
+        XCTAssertEqual(manager.pendingBucket(appUserId: "u")?.attributes["key"], .string("same"))
+        try await manager.flush(appUserId: "u")
+        XCTAssertEqual(next.patchAttributesCalls.count, 1)
+    }
+
+    func testInFlightUpdateIsSentAfterFirstBatch() async throws {
+        let client = MockPaymentClient()
+        let manager = AppActorCustomerAttributesManager(storage: InMemoryPaymentStorage(), client: client)
+        client.patchAttributesHandler = { [weak manager] user, request in
+            if request.attributes["key"] == .string("first") {
+                try manager?.enqueueAttributes(appUserId: user, attributes: ["key": .string("second")])
+            }
+            return AppActorMutationResult(requestId: "ok")
+        }
+        try manager.enqueueAttributes(appUserId: "u", attributes: ["key": .string("first")])
+        try await manager.flush(appUserId: "u")
+        XCTAssertEqual(client.patchAttributesCalls.map { $0.request.attributes["key"] }, [.string("first"), .string("second")])
         XCTAssertNil(manager.pendingBucket(appUserId: "u"))
     }
 
