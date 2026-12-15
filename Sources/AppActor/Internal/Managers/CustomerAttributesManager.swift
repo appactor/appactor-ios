@@ -13,23 +13,29 @@ final class AppActorCustomerAttributesManager: @unchecked Sendable {
     // Writes made before configure belong to this launch only. Never import an
     // ownerless queue from an earlier launch into the first configured project.
     private var staged: PendingState?
+    private var firstInstallAnonymousID: String?
+    // Only the destinations of attempted sends are durable, so revocation survives relaunch.
+    private var pendingIDFA: [String: IDFAValues] = [:]
     private var storage: any AppActorPaymentStorage
     private var client: (any AppActorPaymentClientProtocol)?
 
     init(
         storage: (any AppActorPaymentStorage)? = nil,
         client: (any AppActorPaymentClientProtocol)? = nil,
+        stagingStorage: (any AppActorPaymentStorage)? = nil,
         trackingStatus: @escaping @Sendable () -> String? = { TrackingAuthorization.status }
     ) {
         self.trackingStatus = trackingStatus
-        self.storage = storage ?? AppActorUserDefaultsPaymentStorage()
+        self.storage = storage ?? stagingStorage ?? AppActorUserDefaultsPaymentStorage()
         staged = storage == nil ? PendingState() : nil
         self.client = client
+        if let storage { purgeLegacyIDFA(from: storage) }
     }
 
     func updateDependencies(
         storage: any AppActorPaymentStorage,
-        client: (any AppActorPaymentClientProtocol)?
+        client: (any AppActorPaymentClientProtocol)?,
+        previousAppUserId: String? = nil
     ) {
         let tasks = lock.withLock {
             let tasks = invalidateFlushesLocked()
@@ -39,7 +45,14 @@ final class AppActorCustomerAttributesManager: @unchecked Sendable {
             // writes for a different, previously stored account in this project.
             let pending = staged
             staged = nil
-            if let user = storage.currentAppUserId, let writes = pending?.buckets[user] {
+            pendingIDFA.removeAll()
+            purgeLegacyIDFA(from: storage)
+            // Only an identity minted by this manager on an unconfigured install can
+            // follow the first explicit user. A stored anonymous ID is also an account.
+            let fresh = firstInstallAnonymousID
+            firstInstallAnonymousID = nil
+            let transferable = fresh.flatMap { $0 == previousAppUserId ? pending?.buckets[$0] : nil }
+            if let user = storage.currentAppUserId, let writes = pending?.buckets[user] ?? transferable {
                 var state = loadState(from: storage)
                 var bucket = state.buckets[user] ?? PendingBucket()
                 bucket.applyStaged(writes)
@@ -76,6 +89,8 @@ final class AppActorCustomerAttributesManager: @unchecked Sendable {
             }
             storage = defaultStorage
             staged = PendingState()
+            firstInstallAnonymousID = nil
+            pendingIDFA.removeAll()
             client = nil
             return tasks
         }
@@ -83,12 +98,20 @@ final class AppActorCustomerAttributesManager: @unchecked Sendable {
     }
 
     var currentAppUserId: String? {
-        identityStorage().currentAppUserId
+        lock.withLock { identityStorageLocked().currentAppUserId }
     }
 
     @discardableResult
     func ensureAppUserId() -> String {
-        identityStorage().ensureAppUserId()
+        lock.withLock {
+            let identity = identityStorageLocked()
+            if staged != nil, identity.currentAppUserId == nil, !AppActorProjectStorage.hasConfiguredProject(storage) {
+                let id = identity.generateAnonymousAppUserId()
+                firstInstallAnonymousID = id
+                return id
+            }
+            return identity.ensureAppUserId()
+        }
     }
 
     func enqueueAttributes(
@@ -257,19 +280,33 @@ final class AppActorCustomerAttributesManager: @unchecked Sendable {
                     flushes[appUserId] = nil
                     return nil
                 }
+                // Claim these values for this drain only. A failed request must not replay them.
+                pendingIDFA.removeValue(forKey: appUserId)
                 return (client, bucket)
             }
             guard let (client, bucket) = next else { return }
             do {
                 // Recheck at each send, including retries and split batches.
                 if !bucket.attributes.isEmpty {
+                    var attemptedIDFA = false
                     try await deliverIsolatingRejections(bucket.attributes) { attributes in
                         var attributes = attributes
-                        if let id = attributes[AppActorAttributeKey.idfa] {
-                            if case .string(let value) = id, TrackingAuthorization.validIDFA(value), self.trackingStatus() == "authorized" {
-                                try self.rememberIDFA([AppActorAttributeKey.idfa], appUserId: appUserId, generation: generation)
-                            } else {
-                                attributes.removeValue(forKey: AppActorAttributeKey.idfa)
+                        let idfa = AppActorAttributeKey.idfa
+                        let consent = AppActorAttributeKey.attConsentStatus
+                        if attributes[idfa] != nil || attributes[consent] == .string("authorized") {
+                            let status = self.trackingStatus()
+                            if status != "authorized", attributes[consent] == .string("authorized") {
+                                if let status, status == "denied" || status == "restricted" {
+                                    attributes[consent] = .string(status)
+                                } else {
+                                    attributes.removeValue(forKey: consent)
+                                }
+                            }
+                            if let id = attributes.removeValue(forKey: idfa), !attemptedIDFA,
+                               status == "authorized", case .string(let value) = id, TrackingAuthorization.validIDFA(value) {
+                                try self.rememberIDFA([idfa], appUserId: appUserId, generation: generation)
+                                attemptedIDFA = true
+                                attributes[idfa] = id
                             }
                         }
                         guard !attributes.isEmpty else { return }
@@ -290,13 +327,18 @@ final class AppActorCustomerAttributesManager: @unchecked Sendable {
                 }
 
                 for identifiers in integrationIdentifierBatches(bucket.integrationIdentifiers) {
+                    var attemptedIDFA = false
                     try await deliverIsolatingRejections(identifiers) { identifiers in
                         let identifiers = identifiers.filter { key, value in
                             !TrackingAuthorization.isIDFA(key) ||
-                                (TrackingAuthorization.validIDFA(value) && self.trackingStatus() == "authorized")
+                                (!attemptedIDFA && TrackingAuthorization.validIDFA(value) && self.trackingStatus() == "authorized")
                         }
                         guard !identifiers.isEmpty else { return }
-                        try self.rememberIDFA(identifiers.keys.filter(TrackingAuthorization.isIDFA), appUserId: appUserId, generation: generation)
+                        let adKeys = identifiers.keys.filter(TrackingAuthorization.isIDFA)
+                        if !adKeys.isEmpty {
+                            try self.rememberIDFA(adKeys, appUserId: appUserId, generation: generation)
+                            attemptedIDFA = true
+                        }
                         _ = try await client.patchIntegrationIdentifiers(
                             appUserId: appUserId,
                             request: AppActorSetIntegrationIdentifiersRequest(integrationIdentifiers: identifiers)
@@ -405,7 +447,7 @@ final class AppActorCustomerAttributesManager: @unchecked Sendable {
     ) {
         try? mutateState(generation: generation) { state in
             guard var bucket = state.buckets[appUserId] else { return }
-            for (key, value) in attributes where bucket.attributes[key] == value {
+            for (key, value) in attributes where key != AppActorAttributeKey.idfa && bucket.attributes[key] == value {
                 bucket.attributes.removeValue(forKey: key)
             }
             state.update(bucket, for: appUserId)
@@ -430,7 +472,7 @@ final class AppActorCustomerAttributesManager: @unchecked Sendable {
     ) {
         try? mutateState(generation: generation) { state in
             guard var bucket = state.buckets[appUserId] else { return }
-            for (key, value) in identifiers where bucket.integrationIdentifiers[key] == value {
+            for (key, value) in identifiers where !TrackingAuthorization.isIDFA(key) && bucket.integrationIdentifiers[key] == value {
                 bucket.integrationIdentifiers.removeValue(forKey: key)
             }
             state.update(bucket, for: appUserId)
@@ -501,14 +543,57 @@ final class AppActorCustomerAttributesManager: @unchecked Sendable {
         }
     }
 
-    private func identityStorage() -> any AppActorPaymentStorage {
-        lock.withLock {
-            staged == nil ? storage : AppActorProjectStorage.lastIdentityStorage(storage)
+    private func identityStorageLocked() -> any AppActorPaymentStorage {
+        staged == nil ? storage : AppActorProjectStorage.lastIdentityStorage(storage)
+    }
+
+    private struct IDFAValues {
+        var attribute: AppActorAttributeValue?
+        var identifiers: [String: String]
+    }
+
+    private func extractIDFA(from state: inout PendingState) -> [String: IDFAValues] {
+        var result: [String: IDFAValues] = [:]
+        for (user, var bucket) in state.buckets {
+            let attribute = bucket.attributes.removeValue(forKey: AppActorAttributeKey.idfa)
+            let identifiers = bucket.integrationIdentifiers.filter { TrackingAuthorization.isIDFA($0.key) }
+            if attribute != nil || !identifiers.isEmpty {
+                for key in identifiers.keys { bucket.integrationIdentifiers.removeValue(forKey: key) }
+                result[user] = IDFAValues(attribute: attribute, identifiers: identifiers)
+            }
+            // Custom fields and metadata have no ATT-gated delivery or revocation path.
+            let customIDs = bucket.attributes.keys.filter(TrackingAuthorization.isIDFA)
+            let metadataIDs = bucket.attribution?.metadata.keys.filter {
+                $0 == AppActorAttributeKey.idfa || TrackingAuthorization.isIDFA($0)
+            } ?? []
+            guard result[user] != nil || !customIDs.isEmpty || !metadataIDs.isEmpty else { continue }
+            for key in customIDs { bucket.attributes.removeValue(forKey: key) }
+            for key in metadataIDs { bucket.attribution?.metadata.removeValue(forKey: key) }
+            state.update(bucket, for: user)
         }
+        return result
+    }
+
+    private func purgeLegacyIDFA(from storage: any AppActorPaymentStorage) {
+        let legacy = persistedState(from: storage)
+        var state = legacy
+        _ = extractIDFA(from: &state)
+        if state != legacy { saveState(state, to: storage) }
     }
 
     private func loadState(from storage: any AppActorPaymentStorage) -> PendingState {
         if let staged { return staged }
+        var state = persistedState(from: storage)
+        for (user, values) in pendingIDFA {
+            var bucket = state.buckets[user] ?? PendingBucket()
+            bucket.attributes[AppActorAttributeKey.idfa] = values.attribute
+            bucket.integrationIdentifiers.merge(values.identifiers) { _, new in new }
+            state.buckets[user] = bucket
+        }
+        return state
+    }
+
+    private func persistedState(from storage: any AppActorPaymentStorage) -> PendingState {
         guard let raw = storage.string(forKey: AppActorPaymentStorageKey.customerAttributesQueue),
               let data = raw.data(using: .utf8),
               let state = try? Self.makeDecoder().decode(PendingState.self, from: data) else {
@@ -524,6 +609,7 @@ final class AppActorCustomerAttributesManager: @unchecked Sendable {
             staged = state
             return
         }
+        pendingIDFA = extractIDFA(from: &state)
         guard !state.isEmpty else {
             storage.remove(forKey: AppActorPaymentStorageKey.customerAttributesQueue)
             return

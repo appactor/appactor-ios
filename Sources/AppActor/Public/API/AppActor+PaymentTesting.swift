@@ -60,8 +60,11 @@ extension AppActor {
         self.asaManager = nil
 
         // Tests skip bootstrap, so eagerly establish the local identity now.
-        _ = storage.resolveAppUserId(explicit: config.appUserId)
-        self.customerAttributesManager.updateDependencies(storage: storage, client: client)
+        let previousAppUserId = storage.currentAppUserId
+        storage.resolveAppUserId(explicit: config.appUserId)
+        self.customerAttributesManager.updateDependencies(
+            storage: storage, client: client, previousAppUserId: previousAppUserId
+        )
         storage.ensureAppAccountToken()
         storage.clearLegacyIdentityState()
         self.isBootstrapComplete = true

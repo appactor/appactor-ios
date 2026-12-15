@@ -23,14 +23,14 @@ AppActor handles in-app purchases, subscriptions, and entitlements so you can fo
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/appactor/appactor-ios.git", from: "0.3.8")
+    .package(url: "https://github.com/appactor/appactor-ios.git", from: "0.3.9")
 ]
 ```
 
 ### CocoaPods
 
 ```ruby
-pod 'AppActor', :git => 'https://github.com/appactor/appactor-ios.git', :tag => '0.3.8'
+pod 'AppActor', :git => 'https://github.com/appactor/appactor-ios.git', :tag => '0.3.9'
 ```
 
 ## Migrating to 0.3.2
@@ -105,7 +105,10 @@ It can send `$idfv`. For automatic IDFA collection the host must load
 AppTrackingTransparency and AdSupport and already have ATT authorization.
 The SDK links neither framework and never requests permission. Manual
 `idfa` writes also require existing ATT authorization and a nonzero UUID.
-Call again after a consent change. With denied or restricted status, the
+IDFA values stay in memory for a single send attempt. The SDK ignores IDFA
+aliases in custom attributes and attribution metadata. Call the collection
+or integration method again after a failed attempt or a consent change.
+With denied or restricted status, the
 next flush for that user queues deletions for IDFA fields previously sent
 by this SDK. The host app controls consent and privacy disclosures.
 `$idfa` and `$fcmToken` are reserved keys.

@@ -161,6 +161,44 @@ final class PaymentStorageTests: XCTestCase {
         XCTAssertTrue(manager.pendingUserIds().isEmpty)
     }
 
+    @MainActor
+    func testFirstConfigureTransfersOnlyNewlyMintedAnonymousWritesToExplicitUser() async throws {
+        let sdk = AppActor.shared
+        let manager = AppActorCustomerAttributesManager(stagingStorage: storage)
+        let original = sdk.customerAttributesManager
+        defer { sdk.paymentContext.customerAttributesManager = original }
+        sdk.paymentContext.customerAttributesManager = manager
+        let client = MockPaymentClient()
+        try await sdk.setAdConsent(adUserData: false)
+        try await sdk.setIntegrationIdentifier("gclid", value: "first-click")
+        try await sdk.updateAttribution(AppActorAttribution(provider: "partner", campaignName: "spring"))
+        let anonymous = try XCTUnwrap(storage.currentAppUserId)
+        XCTAssertTrue(storage.isCurrentAppUserIdAnonymous)
+        XCTAssertEqual(manager.pendingUserIds(), [anonymous])
+        let config = AppActorPaymentConfiguration(apiKey: "pk_first", appUserId: "alice")
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        XCTAssertTrue(try sdk.configureInternal(config, testClient: client, baseStorage: storage, directory: root))
+        XCTAssertEqual(manager.pendingUserIds(), ["alice"])
+        try await manager.flush(appUserId: "alice")
+        XCTAssertEqual(client.patchAttributesCalls.first?.appUserId, "alice")
+        XCTAssertEqual(client.patchAttributesCalls.first?.request.attributes["$adUserData"], .bool(false))
+        XCTAssertEqual(client.patchIntegrationIdentifiersCalls.first?.request.integrationIdentifiers["gclid"], "first-click")
+        XCTAssertEqual(client.patchAttributionCalls.first?.request.attribution.campaignName, "spring")
+        XCTAssertTrue(manager.pendingUserIds().isEmpty)
+        await sdk.reset()
+    }
+
+    func testPreviouslyStoredAnonymousIdentityCannotTransferStagedWrites() throws {
+        let anonymous = storage.generateAnonymousAppUserId()
+        let manager = AppActorCustomerAttributesManager(stagingStorage: storage)
+        try manager.enqueueAttributes(appUserId: manager.ensureAppUserId(), attributes: ["tier": "private"])
+        let project = AppActorProjectStorage.open(base: storage, apiKey: "pk_first")
+        project.resolveAppUserId(explicit: "alice")
+        manager.updateDependencies(storage: project, client: MockPaymentClient(), previousAppUserId: anonymous)
+        XCTAssertTrue(manager.pendingUserIds().isEmpty)
+    }
+
     func testStagedWritesCannotFollowAStoredIdentityToAnotherAccount() async throws {
         let manager = AppActorCustomerAttributesManager()
         let client = MockPaymentClient()

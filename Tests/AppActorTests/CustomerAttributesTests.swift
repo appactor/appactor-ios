@@ -573,6 +573,102 @@ final class CustomerAttributesTests: XCTestCase {
         XCTAssertEqual(TrackingAuthorization.status(of: DeniedTrackingStub.self), "denied")
     }
 
+    func testIDFAValuesNeverReachStandardDefaultsOrReplayAfterOfflineAttempt() async throws {
+        let key = AppActorPaymentStorageKey.customerAttributesQueue
+        let defaults = UserDefaults.standard
+        let original = defaults.object(forKey: key)
+        defer { defaults.set(original, forKey: key) }
+        defaults.removeObject(forKey: key)
+        let manager = AppActorCustomerAttributesManager(
+            storage: AppActorUserDefaultsPaymentStorage(), client: client, trackingStatus: { "authorized" }
+        )
+        let id = UUID().uuidString
+        try manager.enqueueAttributes(appUserId: "u", attributes: ["$idfa": .string(id), "tier": "gold"])
+        XCTAssertFalse(try XCTUnwrap(defaults.string(forKey: key)).contains(id))
+        for alias in ["idfa", "ios_ifa", "IFA"] {
+            try manager.enqueueIntegrationIdentifier(appUserId: "u", key: alias, value: id)
+            XCTAssertFalse(try XCTUnwrap(defaults.string(forKey: key)).contains(id))
+        }
+        client.patchIntegrationIdentifiersHandler = { _, _ in
+            throw AppActorError.networkError(URLError(.notConnectedToInternet))
+        }
+        try await manager.flush(appUserId: "u")
+        XCTAssertEqual(client.patchAttributesCalls.last?.request.attributes["$idfa"], .string(id))
+        XCTAssertEqual(client.patchIntegrationIdentifiersCalls.last?.request.integrationIdentifiers["idfa"], id)
+        let persisted = try XCTUnwrap(defaults.string(forKey: key))
+        XCTAssertFalse(persisted.contains(id))
+        XCTAssertTrue(persisted.contains("idfaKeys"))
+        client.patchIntegrationIdentifiersHandler = nil
+        try await manager.flush(appUserId: "u")
+        XCTAssertEqual(client.patchIntegrationIdentifiersCalls.count, 1)
+        let revoked = AppActorCustomerAttributesManager(
+            storage: AppActorUserDefaultsPaymentStorage(), client: client, trackingStatus: { "denied" }
+        )
+        try await revoked.flush(appUserId: "u")
+        XCTAssertEqual(client.deleteAttributeCalls.map(\.key), ["$idfa"])
+        XCTAssertEqual(Set(client.deleteIntegrationIdentifierCalls.map(\.key)), ["idfa", "ios_ifa", "IFA"])
+    }
+
+    func testCustomFieldsAndMetadataCannotPersistIDFAOrBypassATT() async throws {
+        let manager = AppActorCustomerAttributesManager(storage: storage, client: client, trackingStatus: { "denied" })
+        let id = UUID().uuidString
+        try manager.enqueueAttributes(appUserId: "u", attributes: ["idfa": .string(id), "tier": "gold"])
+        try manager.enqueueAttribution(appUserId: "u", attribution: AppActorAttribution(
+            provider: "partner", metadata: ["IDFA": .string(id), "ios_ifa": .string(id), "channel": "social"]
+        ))
+        let persisted = try XCTUnwrap(storage.string(forKey: AppActorPaymentStorageKey.customerAttributesQueue))
+        XCTAssertFalse(persisted.contains(id))
+        try await manager.flush(appUserId: "u")
+        XCTAssertEqual(client.patchAttributesCalls.last?.request.attributes, ["tier": "gold"])
+        XCTAssertEqual(client.patchAttributionCalls.last?.request.attribution.metadata, ["channel": "social"])
+    }
+
+    func testSplitRejectedBatchRetriesOnlyOrdinaryFields() async throws {
+        let manager = AppActorCustomerAttributesManager(storage: storage, client: client, trackingStatus: { "authorized" })
+        let id = UUID().uuidString
+        try manager.enqueueAttributes(appUserId: "u", attributes: ["$idfa": .string(id), "tier": "gold"])
+        client.patchAttributesHandler = { _, request in
+            if request.attributes["$idfa"] != nil {
+                throw AppActorError.serverError(httpStatus: 422, code: nil, message: nil, details: nil, requestId: nil)
+            }
+            return AppActorMutationResult(requestId: nil)
+        }
+        try await manager.flush(appUserId: "u")
+        XCTAssertEqual(client.patchAttributesCalls.count, 2)
+        XCTAssertEqual(client.patchAttributesCalls.last?.request.attributes, ["tier": "gold"])
+        XCTAssertNil(manager.pendingBucket(appUserId: "u"))
+    }
+
+    func testUpgradeScrubsLegacyIDFAWithoutReplayingOrLosingOtherWrites() async throws {
+        let key = AppActorPaymentStorageKey.customerAttributesQueue
+        let id = UUID().uuidString
+        storage.set("""
+        {"buckets":{"u":{"attributes":{"$idfa":"\(id)","tier":"gold"},
+        "integrationIdentifiers":{"idfa":"\(id)","gclid":"click"}}}}
+        """, forKey: key)
+        let manager = AppActorCustomerAttributesManager(storage: storage, client: client, trackingStatus: { "authorized" })
+        XCTAssertFalse(try XCTUnwrap(storage.string(forKey: key)).contains(id))
+        try await manager.flush(appUserId: "u")
+        XCTAssertEqual(client.patchAttributesCalls.last?.request.attributes, ["tier": "gold"])
+        XCTAssertEqual(client.patchIntegrationIdentifiersCalls.last?.request.integrationIdentifiers, ["gclid": "click"])
+    }
+
+    func testRevocationBetweenReconciliationAndPatchRemovesStaleAuthorization() async throws {
+        for includeID in [true, false] {
+            let firstRead = AttributeFlushInjectionState()
+            let manager = AppActorCustomerAttributesManager(storage: storage, client: client, trackingStatus: {
+                firstRead.shouldInject() ? "authorized" : "denied"
+            })
+            var attributes: [String: AppActorAttributeValue] = ["tier": "gold", "$attConsentStatus": "authorized"]
+            if includeID { attributes["$idfa"] = .string(UUID().uuidString) }
+            try manager.enqueueAttributes(appUserId: "u", attributes: attributes)
+            try await manager.flush(appUserId: "u")
+            XCTAssertEqual(client.patchAttributesCalls.last?.request.attributes, ["tier": "gold", "$attConsentStatus": "denied"])
+            XCTAssertNil(manager.pendingBucket(appUserId: "u"))
+        }
+        XCTAssertEqual(client.patchAttributesCalls.count, 2)
+    }
+
     func testRetryAfterRevocationDeletesPreviouslySentIDsAndKeepsOtherKeys() async throws {
         let value = UUID().uuidString
         let authorized = AppActorCustomerAttributesManager(storage: storage, client: client, trackingStatus: { "authorized" })

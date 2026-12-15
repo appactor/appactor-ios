@@ -113,6 +113,10 @@ struct AppActorProjectStorage: AppActorPaymentStorage {
         }
     }
 
+    static func hasConfiguredProject(_ base: any AppActorPaymentStorage) -> Bool {
+        base.string(forKey: ownerKey) != nil || base.string(forKey: lastKey) != nil
+    }
+
     /// Before configure, stage only against the last known identity. Do not claim
     /// a scope or modify another project's identity for a preconfigure write.
     static func lastIdentityStorage(_ base: any AppActorPaymentStorage) -> any AppActorPaymentStorage {

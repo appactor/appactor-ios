@@ -214,7 +214,9 @@ extension AppActor {
         // returns with appUserId/isAnonymous immediately usable.
         let previousAppUserId = storage.currentAppUserId
         storage.resolveAppUserId(explicit: config.appUserId)
-        self.customerAttributesManager.updateDependencies(storage: storage, client: client)
+        self.customerAttributesManager.updateDependencies(
+            storage: storage, client: client, previousAppUserId: previousAppUserId
+        )
         // A cancelled startup reverts without clearing what its session published, which a retry
         // for the same user keeps. Another user must not see it, nor have their launch seed
         // skipped or their caches cleared against the previous user's entitlements. The published
@@ -829,7 +831,7 @@ private extension AppActor {
         }
     }
 
-    func withIdentityTransition<Result>(
+    func withIdentityTransition<Result: Sendable>(
         _ operation: (IdentityTransition, any AppActorPaymentStorage) async throws -> Result
     ) async throws -> Result {
         guard paymentLifecycle == .configured else { throw AppActorError.notConfigured }

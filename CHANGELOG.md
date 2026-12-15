@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.9
+
+- Keep IDFA values in memory for one send attempt, remove legacy plaintext values from the active project queue, and retain pending revocation deletes across launches.
+- Recheck ATT authorization immediately before sending attributes and integration IDs, including split batches. Remove stale authorization when permission changes.
+- Transfer anonymous writes staged on a fresh install to the first explicitly configured user. Writes for a previously stored identity remain isolated.
+- Constrain `withIdentityTransition`'s generic `Result` parameter to `Sendable` so `AppActor` compiles cleanly in Swift 6.0/6.1 strict concurrency mode (`Xcode 16` / `macos-15`).
+
 ## 0.3.8
 
 - Add `collectIabTcfConsent()` (and `AppActorPlugin` `collect_iab_tcf_consent` bridge method) to explicitly read and validate `IABTCF_TCString` from standard `UserDefaults` on demand, and reject BOM, zero-width space, and ASCII separator characters in `setAdConsent(tcString:)`.
