@@ -86,7 +86,9 @@ final class BootstrapTests: XCTestCase {
         XCTAssertNotNil(profileContext?[AppActorAttributeKey.platform])
         XCTAssertNotNil(profileContext?[AppActorAttributeKey.locale])
         XCTAssertNotNil(profileContext?[AppActorAttributeKey.deviceModel])
-        XCTAssertNil(profileContext?[AppActorAttributeKey.idfv])
+        XCTAssertNil(profileContext?["$idfv"])
+        XCTAssertNil(profileContext?["$idfa"])
+        XCTAssertNil(profileContext?["$attConsentStatus"])
     }
 
     func testConfigureTreatsWhitespaceAppUserIdAsOmittedAndReusesCachedIdentity() async {

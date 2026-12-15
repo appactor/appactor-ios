@@ -3,33 +3,29 @@ import Foundation
 final class AppActorCustomerAttributesManager: @unchecked Sendable {
     fileprivate static let maxQueuedUsers = 10
     fileprivate static let maxQueuedAttributesPerUser = 100
-    fileprivate static let maxQueuedIntegrationIdentifiersPerUser = 50
-    fileprivate static let maxIntegrationIdentifiersPerRequest = 25
 
     private let lock = NSLock()
     private var generation: UInt64 = 0
     private var flushes: [String: Task<Void, Error>] = [:]
-    let trackingStatus: @Sendable () -> String?
     // Writes made before configure belong to this launch only. Never import an
     // ownerless queue from an earlier launch into the first configured project.
     private var staged: PendingState?
     private var firstInstallAnonymousID: String?
-    // Only the destinations of attempted sends are durable, so revocation survives relaunch.
-    private var pendingIDFA: [String: IDFAValues] = [:]
     private var storage: any AppActorPaymentStorage
     private var client: (any AppActorPaymentClientProtocol)?
 
     init(
         storage: (any AppActorPaymentStorage)? = nil,
         client: (any AppActorPaymentClientProtocol)? = nil,
-        stagingStorage: (any AppActorPaymentStorage)? = nil,
-        trackingStatus: @escaping @Sendable () -> String? = { TrackingAuthorization.status }
+        stagingStorage: (any AppActorPaymentStorage)? = nil
     ) {
-        self.trackingStatus = trackingStatus
         self.storage = storage ?? stagingStorage ?? AppActorUserDefaultsPaymentStorage()
         staged = storage == nil ? PendingState() : nil
         self.client = client
-        if let storage { purgeLegacyIDFA(from: storage) }
+        if let storage {
+            Self.scrubLegacyStorage(base: storage)
+            Self.scrubLegacyQueue(in: storage, key: AppActorPaymentStorageKey.customerAttributesQueue)
+        }
     }
 
     func updateDependencies(
@@ -45,8 +41,8 @@ final class AppActorCustomerAttributesManager: @unchecked Sendable {
             // writes for a different, previously stored account in this project.
             let pending = staged
             staged = nil
-            pendingIDFA.removeAll()
-            purgeLegacyIDFA(from: storage)
+            Self.scrubLegacyStorage(base: storage)
+            Self.scrubLegacyQueue(in: storage, key: AppActorPaymentStorageKey.customerAttributesQueue)
             // Only an identity minted by this manager on an unconfigured install can
             // follow the first explicit user. A stored anonymous ID is also an account.
             let fresh = firstInstallAnonymousID
@@ -56,7 +52,6 @@ final class AppActorCustomerAttributesManager: @unchecked Sendable {
                 var state = loadState(from: storage)
                 var bucket = state.buckets[user] ?? PendingBucket()
                 bucket.applyStaged(writes)
-                if writes.attribution != nil { state.deliveredAttributionUserIds.remove(user) }
                 state.update(bucket, for: user)
                 trimQueuedUsers(&state, preserving: user)
                 saveState(state, to: storage)
@@ -64,6 +59,44 @@ final class AppActorCustomerAttributesManager: @unchecked Sendable {
             return tasks
         }
         tasks.forEach { $0.cancel() }
+    }
+
+    /// Idempotent first-launch cleanup run before any network flush.
+    ///
+    /// Purges legacy device-ID fingerprints across all scopes and rewrites every scoped
+    /// customer attributes queue so legacy integration identifiers, general attribution,
+    /// ad consent, IDFA tracking, and removed reserved keys are erased from disk while
+    /// preserving normal custom attributes and kept profile context writes.
+    static func scrubLegacyStorage(base: any AppActorPaymentStorage) {
+        let rawStorage: any AppActorPaymentStorage = (base as? AppActorProjectStorage)?.rawBase ?? base
+
+        for key in rawStorage.allKeys() {
+            if AppActorPaymentStorageKey.isOwnedLegacyDeviceFingerprintKey(key) {
+                rawStorage.remove(forKey: key)
+            } else if AppActorPaymentStorageKey.isOwnedScopedAttributesQueueKey(key) {
+                scrubLegacyQueue(in: rawStorage, key: key)
+            }
+        }
+    }
+
+    static func scrubLegacyQueue(in storage: any AppActorPaymentStorage, key: String) {
+        guard let raw = storage.string(forKey: key) else { return }
+        guard let data = raw.data(using: .utf8),
+              let state = try? makeDecoder().decode(PendingState.self, from: data) else {
+            storage.remove(forKey: key)
+            return
+        }
+        guard !state.isEmpty else {
+            storage.remove(forKey: key)
+            return
+        }
+        guard let encoded = try? makeEncoder().encode(state),
+              let cleanedRaw = String(data: encoded, encoding: .utf8) else {
+            return
+        }
+        if cleanedRaw != raw {
+            storage.set(cleanedRaw, forKey: key)
+        }
     }
 
     func cancelInFlight() {
@@ -90,7 +123,6 @@ final class AppActorCustomerAttributesManager: @unchecked Sendable {
             storage = defaultStorage
             staged = PendingState()
             firstInstallAnonymousID = nil
-            pendingIDFA.removeAll()
             client = nil
             return tasks
         }
@@ -129,125 +161,20 @@ final class AppActorCustomerAttributesManager: @unchecked Sendable {
         }
     }
 
-    func enqueueIntegrationIdentifier(
-        appUserId: String,
-        key: String,
-        value: String,
-        includeAuthorizedConsent: Bool = false
-    ) throws {
-        try mutateState { state in
-            var bucket = state.buckets[appUserId] ?? PendingBucket()
-            if includeAuthorizedConsent {
-                bucket.queue(attributes: [AppActorAttributeKey.attConsentStatus: .string("authorized")], unsetKeys: [])
-            }
-            bucket.queue(integrationIdentifiers: [key: value])
-            try enforceCaps(bucket)
-            bucket.updatedAt = Date()
-            state.buckets[appUserId] = bucket
-            trimQueuedUsers(&state, preserving: appUserId)
-        }
-    }
-
-    func unsetIntegrationIdentifier(
-        appUserId: String,
-        key: String
-    ) throws {
-        try mutateState { state in
-            var bucket = state.buckets[appUserId] ?? PendingBucket()
-            bucket.queue(integrationIdentifiers: [:], unsetKeys: [key])
-            try enforceCaps(bucket)
-            bucket.updatedAt = Date()
-            state.buckets[appUserId] = bucket
-            trimQueuedUsers(&state, preserving: appUserId)
-        }
-    }
-
-    func enqueueAttribution(
-        appUserId: String,
-        attribution: AppActorAttribution,
-        identifiers: [String: String] = [:]
-    ) throws {
-        try mutateState { state in
-            var bucket = state.buckets[appUserId] ?? PendingBucket()
-            bucket.queue(integrationIdentifiers: identifiers)
-            try enforceCaps(bucket)
-            bucket.attribution = attribution
-            bucket.updatedAt = Date()
-            state.buckets[appUserId] = bucket
-            trimQueuedUsers(&state, preserving: appUserId)
-        }
-    }
-
     /// Moves `appUserId`'s queue state to `newAppUserId`, which the server has folded it into:
-    /// its queued writes go under what that user has queued (they are newer) and before any made
-    /// from now on. Its attribution, queued or already delivered, replaces `newAppUserId`'s
-    /// older queued attribution: on the server the newer attribution wins.
+    /// its queued writes go on top of what that user had queued earlier and before any made
+    /// from now on.
     func moveQueuedMutations(from appUserId: String, to newAppUserId: String) {
         lock.withLock {
             guard appUserId != newAppUserId else { return }
             var state = loadState(from: storage)
-            let moved = state.buckets[appUserId]
-            let wasDelivered = state.deliveredAttributionUserIds.contains(appUserId)
-            if let keys = state.idfaKeys.removeValue(forKey: appUserId) {
-                state.idfaKeys[newAppUserId, default: []].formUnion(keys)
-                saveState(state, to: storage)
-            }
-            guard moved != nil || wasDelivered else { return }
+            guard let moved = state.buckets.removeValue(forKey: appUserId) else { return }
 
             var bucket = state.buckets[newAppUserId] ?? PendingBucket()
-            // A separate overflow bucket could replay the target's older consent after a revocation.
-            if let moved { bucket.applyStaged(moved) }
-            if wasDelivered && moved?.attribution == nil { bucket.attribution = nil }
+            bucket.applyStaged(moved)
             bucket.updatedAt = Date()
             state.update(bucket, for: newAppUserId)
-            state.buckets.removeValue(forKey: appUserId)
-            state.deliveredAttributionUserIds.remove(appUserId)
-            if wasDelivered,
-               state.buckets.contains(where: { $0.key != newAppUserId && $0.value.attribution != nil }) {
-                state.deliveredAttributionUserIds.insert(newAppUserId)
-            }
-            state.pruneDeliveredAttributionUserIdsIfNeeded()
             trimQueuedUsers(&state, preserving: newAppUserId)
-            saveState(state, to: storage)
-        }
-    }
-
-    /// Remember which destinations may need a delete, never a second copy of the ID.
-    private func rememberIDFA(_ keys: [String], appUserId: String, generation: UInt64) throws {
-        guard !keys.isEmpty else { return }
-        try mutateState(generation: generation) { $0.idfaKeys[appUserId, default: []].formUnion(keys) }
-    }
-
-    // Purge before any network call. An unrelated offline write must not keep a
-    // revoked ID in storage until connectivity returns.
-    private func reconcileIDFA(appUserId: String, generation: UInt64) {
-        lock.withLock {
-            guard generation == self.generation else { return }
-            var state = loadState(from: storage)
-            var bucket = state.buckets[appUserId] ?? PendingBucket()
-            let pendingIDs = bucket.integrationIdentifiers.keys.filter(TrackingAuthorization.isIDFA)
-            let idfa = AppActorAttributeKey.idfa
-            let consent = AppActorAttributeKey.attConsentStatus
-            guard state.idfaKeys[appUserId] != nil || bucket.attributes[idfa] != nil ||
-                  bucket.attributes[consent] == .string("authorized") || !pendingIDs.isEmpty else { return }
-            let status = trackingStatus()
-            guard status != "authorized" else { return }
-
-            bucket.attributes.removeValue(forKey: idfa)
-            if bucket.attributes[consent] == .string("authorized") {
-                bucket.attributes.removeValue(forKey: consent)
-            }
-            for key in pendingIDs { bucket.integrationIdentifiers.removeValue(forKey: key) }
-            if let status, status == "denied" || status == "restricted" {
-                bucket.queue(attributes: [consent: .string(status)], unsetKeys: [])
-                let sent = state.idfaKeys[appUserId] ?? []
-                storage.setAutomaticProfileContextFingerprint(nil, appUserId: appUserId)
-                if sent.contains(idfa) {
-                    bucket.queue(attributes: [:], unsetKeys: [idfa])
-                }
-                bucket.queue(integrationIdentifiers: [:], unsetKeys: sent.filter { $0 != idfa }.sorted())
-            }
-            state.update(bucket, for: appUserId)
             saveState(state, to: storage)
         }
     }
@@ -272,7 +199,6 @@ final class AppActorCustomerAttributesManager: @unchecked Sendable {
 
     private func drain(appUserId: String, generation: UInt64) async throws {
         while true {
-            reconcileIDFA(appUserId: appUserId, generation: generation)
             // Retire under the queue lock so a racing enqueue never joins an empty drain.
             let next = try lock.withLock { () throws -> (any AppActorPaymentClientProtocol, PendingBucket)? in
                 guard generation == self.generation else { throw CancellationError() }
@@ -280,35 +206,12 @@ final class AppActorCustomerAttributesManager: @unchecked Sendable {
                     flushes[appUserId] = nil
                     return nil
                 }
-                // Claim these values for this drain only. A failed request must not replay them.
-                pendingIDFA.removeValue(forKey: appUserId)
                 return (client, bucket)
             }
             guard let (client, bucket) = next else { return }
             do {
-                // Recheck at each send, including retries and split batches.
                 if !bucket.attributes.isEmpty {
-                    var attemptedIDFA = false
                     try await deliverIsolatingRejections(bucket.attributes) { attributes in
-                        var attributes = attributes
-                        let idfa = AppActorAttributeKey.idfa
-                        let consent = AppActorAttributeKey.attConsentStatus
-                        if attributes[idfa] != nil || attributes[consent] == .string("authorized") {
-                            let status = self.trackingStatus()
-                            if status != "authorized", attributes[consent] == .string("authorized") {
-                                if let status, status == "denied" || status == "restricted" {
-                                    attributes[consent] = .string(status)
-                                } else {
-                                    attributes.removeValue(forKey: consent)
-                                }
-                            }
-                            if let id = attributes.removeValue(forKey: idfa), !attemptedIDFA,
-                               status == "authorized", case .string(let value) = id, TrackingAuthorization.validIDFA(value) {
-                                try self.rememberIDFA([idfa], appUserId: appUserId, generation: generation)
-                                attemptedIDFA = true
-                                attributes[idfa] = id
-                            }
-                        }
                         guard !attributes.isEmpty else { return }
                         _ = try await client.patchAttributes(
                             appUserId: appUserId,
@@ -320,49 +223,10 @@ final class AppActorCustomerAttributesManager: @unchecked Sendable {
                 }
 
                 for key in bucket.unsetAttributeKeys {
-                    try await deliverDeletion(protected: key == AppActorAttributeKey.idfa) {
+                    try await deliverDeletion {
                         _ = try await client.deleteAttribute(appUserId: appUserId, key: key)
                     }
                     removeFlushedUnset(appUserId: appUserId, key: key, generation: generation)
-                }
-
-                for identifiers in integrationIdentifierBatches(bucket.integrationIdentifiers) {
-                    var attemptedIDFA = false
-                    try await deliverIsolatingRejections(identifiers) { identifiers in
-                        let identifiers = identifiers.filter { key, value in
-                            !TrackingAuthorization.isIDFA(key) ||
-                                (!attemptedIDFA && TrackingAuthorization.validIDFA(value) && self.trackingStatus() == "authorized")
-                        }
-                        guard !identifiers.isEmpty else { return }
-                        let adKeys = identifiers.keys.filter(TrackingAuthorization.isIDFA)
-                        if !adKeys.isEmpty {
-                            try self.rememberIDFA(adKeys, appUserId: appUserId, generation: generation)
-                            attemptedIDFA = true
-                        }
-                        _ = try await client.patchIntegrationIdentifiers(
-                            appUserId: appUserId,
-                            request: AppActorSetIntegrationIdentifiersRequest(integrationIdentifiers: identifiers)
-                        )
-                    } remove: { identifiers in
-                        self.removeFlushedIntegrationIdentifiers(appUserId: appUserId, identifiers: identifiers, generation: generation)
-                    }
-                }
-
-                for key in bucket.unsetIntegrationIdentifierKeys {
-                    try await deliverDeletion(protected: TrackingAuthorization.isIDFA(key)) {
-                        _ = try await client.deleteIntegrationIdentifier(appUserId: appUserId, key: key)
-                    }
-                    removeFlushedUnsetIntegrationIdentifier(appUserId: appUserId, key: key, generation: generation)
-                }
-
-                if let attribution = bucket.attribution {
-                    let delivered = try await deliver {
-                        _ = try await client.patchAttribution(
-                            appUserId: appUserId,
-                            request: AppActorUpdateAttributionRequest(attribution: attribution)
-                        )
-                    }
-                    removeFlushedAttribution(appUserId: appUserId, attribution: attribution, delivered: delivered, generation: generation)
                 }
             } catch {
                 lock.withLock {
@@ -375,13 +239,13 @@ final class AppActorCustomerAttributesManager: @unchecked Sendable {
         }
     }
 
-    // A signed permanent payload rejection ends this mutation so later identifiers can drain.
-    // Unverified responses (including protected 404s), merge conflicts and transient failures stay queued.
-    private func deliverDeletion(protected: Bool, send: () async throws -> Void) async throws {
+    // A signed 404 or signed permanent payload rejection ends this deletion.
+    // Unverified responses, merge conflicts, and transient failures stay queued.
+    private func deliverDeletion(send: () async throws -> Void) async throws {
         try Task.checkCancellation()
         do {
             try await send()
-        } catch let error as AppActorError where error.httpStatus == 404 && (!protected || error.isSignatureVerified) {
+        } catch let error as AppActorError where error.httpStatus == 404 && error.isSignatureVerified {
             return
         } catch let error as AppActorError where error.isPermanentClientError {
             Log.customer.warn("Customer attribute deletion rejected by the server")
@@ -436,8 +300,7 @@ final class AppActorCustomerAttributesManager: @unchecked Sendable {
 
     func pendingUserIds() -> [String] {
         lock.withLock {
-            let state = loadState(from: storage)
-            return Set(state.buckets.keys).union(state.idfaKeys.keys).sorted()
+            loadState(from: storage).buckets.keys.sorted()
         }
     }
 
@@ -448,7 +311,7 @@ final class AppActorCustomerAttributesManager: @unchecked Sendable {
     ) {
         try? mutateState(generation: generation) { state in
             guard var bucket = state.buckets[appUserId] else { return }
-            for (key, value) in attributes where key != AppActorAttributeKey.idfa && bucket.attributes[key] == value {
+            for (key, value) in attributes where bucket.attributes[key] == value {
                 bucket.attributes.removeValue(forKey: key)
             }
             state.update(bucket, for: appUserId)
@@ -458,80 +321,8 @@ final class AppActorCustomerAttributesManager: @unchecked Sendable {
     private func removeFlushedUnset(appUserId: String, key: String, generation: UInt64) {
         try? mutateState(generation: generation) { state in
             guard var bucket = state.buckets[appUserId] else { return }
-            if key == AppActorAttributeKey.idfa, bucket.unsetAttributeKeys.contains(key) {
-                state.acknowledgeDeletion(key, for: appUserId)
-            }
             bucket.unsetAttributeKeys.removeAll { $0 == key }
             state.update(bucket, for: appUserId)
-        }
-    }
-
-    private func removeFlushedIntegrationIdentifiers(
-        appUserId: String,
-        identifiers: [String: String],
-        generation: UInt64
-    ) {
-        try? mutateState(generation: generation) { state in
-            guard var bucket = state.buckets[appUserId] else { return }
-            for (key, value) in identifiers where !TrackingAuthorization.isIDFA(key) && bucket.integrationIdentifiers[key] == value {
-                bucket.integrationIdentifiers.removeValue(forKey: key)
-            }
-            state.update(bucket, for: appUserId)
-        }
-    }
-
-    private func removeFlushedUnsetIntegrationIdentifier(appUserId: String, key: String, generation: UInt64) {
-        try? mutateState(generation: generation) { state in
-            guard var bucket = state.buckets[appUserId] else { return }
-            if TrackingAuthorization.isIDFA(key), bucket.unsetIntegrationIdentifierKeys.contains(key) {
-                state.acknowledgeDeletion(key, for: appUserId)
-            }
-            bucket.unsetIntegrationIdentifierKeys.removeAll { $0 == key }
-            state.update(bucket, for: appUserId)
-        }
-    }
-
-    private func integrationIdentifierBatches(_ identifiers: [String: String]) -> [[String: String]] {
-        var batches: [[String: String]] = []
-        var current: [String: String] = [:]
-
-        for key in identifiers.keys.sorted() {
-            current[key] = identifiers[key]
-            if current.count == Self.maxIntegrationIdentifiersPerRequest {
-                batches.append(current)
-                current = [:]
-            }
-        }
-
-        if !current.isEmpty {
-            batches.append(current)
-        }
-
-        return batches
-    }
-
-    /// Removes a delivered or permanently rejected attribution from the queue.
-    ///
-    /// When delivered while another user still holds a queued attribution, remembers `appUserId`
-    /// so a subsequent `logIn` fold clears the older user's stale queued attribution.
-    private func removeFlushedAttribution(
-        appUserId: String,
-        attribution: AppActorAttribution,
-        delivered: Bool,
-        generation: UInt64
-    ) {
-        try? mutateState(generation: generation) { state in
-            if var bucket = state.buckets[appUserId] {
-                if bucket.attribution == attribution {
-                    bucket.attribution = nil
-                }
-                state.update(bucket, for: appUserId)
-            }
-            if delivered,
-               state.buckets.contains(where: { $0.key != appUserId && $0.value.attribution != nil }) {
-                state.deliveredAttributionUserIds.insert(appUserId)
-            }
-            state.pruneDeliveredAttributionUserIdsIfNeeded()
         }
     }
 
@@ -548,50 +339,9 @@ final class AppActorCustomerAttributesManager: @unchecked Sendable {
         staged == nil ? storage : AppActorProjectStorage.lastIdentityStorage(storage)
     }
 
-    private struct IDFAValues {
-        var attribute: AppActorAttributeValue?
-        var identifiers: [String: String]
-    }
-
-    private func extractIDFA(from state: inout PendingState) -> [String: IDFAValues] {
-        var result: [String: IDFAValues] = [:]
-        for (user, var bucket) in state.buckets {
-            let attribute = bucket.attributes.removeValue(forKey: AppActorAttributeKey.idfa)
-            let identifiers = bucket.integrationIdentifiers.filter { TrackingAuthorization.isIDFA($0.key) }
-            if attribute != nil || !identifiers.isEmpty {
-                for key in identifiers.keys { bucket.integrationIdentifiers.removeValue(forKey: key) }
-                result[user] = IDFAValues(attribute: attribute, identifiers: identifiers)
-            }
-            // Custom fields and metadata have no ATT-gated delivery or revocation path.
-            let customIDs = bucket.attributes.keys.filter(TrackingAuthorization.isIDFA)
-            let metadataIDs = bucket.attribution?.metadata.keys.filter {
-                $0 == AppActorAttributeKey.idfa || TrackingAuthorization.isIDFA($0)
-            } ?? []
-            guard result[user] != nil || !customIDs.isEmpty || !metadataIDs.isEmpty else { continue }
-            for key in customIDs { bucket.attributes.removeValue(forKey: key) }
-            for key in metadataIDs { bucket.attribution?.metadata.removeValue(forKey: key) }
-            state.update(bucket, for: user)
-        }
-        return result
-    }
-
-    private func purgeLegacyIDFA(from storage: any AppActorPaymentStorage) {
-        let legacy = persistedState(from: storage)
-        var state = legacy
-        _ = extractIDFA(from: &state)
-        if state != legacy { saveState(state, to: storage) }
-    }
-
     private func loadState(from storage: any AppActorPaymentStorage) -> PendingState {
         if let staged { return staged }
-        var state = persistedState(from: storage)
-        for (user, values) in pendingIDFA {
-            var bucket = state.buckets[user] ?? PendingBucket()
-            bucket.attributes[AppActorAttributeKey.idfa] = values.attribute
-            bucket.integrationIdentifiers.merge(values.identifiers) { _, new in new }
-            state.buckets[user] = bucket
-        }
-        return state
+        return persistedState(from: storage)
     }
 
     private func persistedState(from storage: any AppActorPaymentStorage) -> PendingState {
@@ -604,13 +354,10 @@ final class AppActorCustomerAttributesManager: @unchecked Sendable {
     }
 
     private func saveState(_ state: PendingState, to storage: any AppActorPaymentStorage) {
-        var state = state
-        state.pruneDeliveredAttributionUserIdsIfNeeded()
         if staged != nil {
             staged = state
             return
         }
-        pendingIDFA = extractIDFA(from: &state)
         guard !state.isEmpty else {
             storage.remove(forKey: AppActorPaymentStorageKey.customerAttributesQueue)
             return
@@ -639,87 +386,65 @@ private func enforceCaps(_ bucket: AppActorCustomerAttributesManager.PendingBuck
     guard bucket.attributes.count + bucket.unsetAttributeKeys.count <= AppActorCustomerAttributesManager.maxQueuedAttributesPerUser else {
         throw AppActorError.validationError("Too many queued customer attribute mutations")
     }
-    guard bucket.integrationIdentifiers.count + bucket.unsetIntegrationIdentifierKeys.count <= AppActorCustomerAttributesManager.maxQueuedIntegrationIdentifiersPerUser else {
-        throw AppActorError.validationError("Too many queued integration identifiers")
-    }
 }
 
 private func trimQueuedUsers(
     _ state: inout AppActorCustomerAttributesManager.PendingState,
     preserving appUserId: String
 ) {
-    if state.buckets.count > AppActorCustomerAttributesManager.maxQueuedUsers {
-        let regular = state.buckets.filter { $0.value.hasRegularWrites }
-        let overflow = regular.count - AppActorCustomerAttributesManager.maxQueuedUsers
-        if overflow > 0 {
-            let removable = regular.filter { $0.key != appUserId }.sorted { $0.value.updatedAt < $1.value.updatedAt }
-            for (user, var bucket) in removable.prefix(overflow) {
-                bucket.retainPrivacyOnly()
-                state.update(bucket, for: user)
-            }
-        }
+    let overflow = state.buckets.count - AppActorCustomerAttributesManager.maxQueuedUsers
+    guard overflow > 0 else { return }
+    let removable = state.buckets
+        .filter { $0.key != appUserId }
+        .sorted { $0.value.updatedAt < $1.value.updatedAt }
+    for (user, _) in removable.prefix(overflow) {
+        state.buckets.removeValue(forKey: user)
     }
-    state.pruneDeliveredAttributionUserIdsIfNeeded()
+}
+
+private struct DynamicQueueCodingKey: CodingKey {
+    let stringValue: String
+    let intValue: Int? = nil
+
+    init(_ stringValue: String) {
+        self.stringValue = stringValue
+    }
+
+    init?(stringValue: String) {
+        self.stringValue = stringValue
+    }
+
+    init?(intValue: Int) {
+        nil
+    }
 }
 
 extension AppActorCustomerAttributesManager {
     struct PendingState: Codable, Sendable, Equatable {
         var buckets: [String: PendingBucket] = [:]
-        var deliveredAttributionUserIds: Set<String> = []
-        var idfaKeys: [String: Set<String>] = [:]
 
         init() {}
 
         private enum CodingKeys: String, CodingKey {
             case buckets
-            case deliveredAttributionUserIds
-            case idfaKeys
-        }
-
-        private enum LegacyCodingKeys: String, CodingKey {
-            case customAttributionSnapshots
-            case deliveredAttributions
         }
 
         init(from decoder: Decoder) throws {
             let container = try decoder.container(keyedBy: CodingKeys.self)
-            buckets = try container.decodeIfPresent([String: PendingBucket].self, forKey: .buckets) ?? [:]
-            idfaKeys = try container.decodeIfPresent([String: Set<String>].self, forKey: .idfaKeys) ?? [:]
-            var deliveredUserIds = try container.decodeIfPresent(Set<String>.self, forKey: .deliveredAttributionUserIds) ?? []
-
-            let hasQueuedAttribution = buckets.values.contains { $0.attribution != nil }
-            if hasQueuedAttribution {
-                let legacyContainer = try decoder.container(keyedBy: LegacyCodingKeys.self)
-                if let legacyDelivered = try legacyContainer.decodeIfPresent([String: AppActorAttribution].self, forKey: .deliveredAttributions) {
-                    for (userId, legacyAttribution) in legacyDelivered where buckets[userId]?.attribution != legacyAttribution {
-                        deliveredUserIds.insert(userId)
+            var decoded: [String: PendingBucket] = [:]
+            if container.contains(.buckets),
+               let bucketsContainer = try? container.nestedContainer(keyedBy: DynamicQueueCodingKey.self, forKey: .buckets) {
+                for userKey in bucketsContainer.allKeys {
+                    if let bucket = try? bucketsContainer.decode(PendingBucket.self, forKey: userKey), !bucket.isEmpty {
+                        decoded[userKey.stringValue] = bucket
                     }
                 }
-                if let legacySnapshots = try legacyContainer.decodeIfPresent([String: AppActorAttribution].self, forKey: .customAttributionSnapshots) {
-                    for userId in legacySnapshots.keys where buckets[userId]?.attribution == nil {
-                        deliveredUserIds.insert(userId)
-                    }
-                }
-            } else {
-                deliveredUserIds.removeAll()
             }
-
-            deliveredAttributionUserIds = deliveredUserIds
+            buckets = decoded
         }
 
         var isEmpty: Bool {
-            buckets.isEmpty && deliveredAttributionUserIds.isEmpty && idfaKeys.isEmpty
-        }
-
-        mutating func acknowledgeDeletion(_ key: String, for user: String) {
-            idfaKeys[user]?.remove(key)
-            if idfaKeys[user]?.isEmpty == true { idfaKeys.removeValue(forKey: user) }
-        }
-
-        mutating func pruneDeliveredAttributionUserIdsIfNeeded() {
-            if !buckets.values.contains(where: { $0.attribution != nil }) {
-                deliveredAttributionUserIds.removeAll()
-            }
+            buckets.isEmpty
         }
 
         mutating func update(_ bucket: PendingBucket, for appUserId: String) {
@@ -728,186 +453,102 @@ extension AppActorCustomerAttributesManager {
             } else {
                 buckets[appUserId] = bucket
             }
-            pruneDeliveredAttributionUserIdsIfNeeded()
         }
     }
 
     struct PendingBucket: Codable, Sendable, Equatable {
         var attributes: [String: AppActorAttributeValue] = [:]
         var unsetAttributeKeys: [String] = []
-        var integrationIdentifiers: [String: String] = [:]
-        var unsetIntegrationIdentifierKeys: [String] = []
-        var attribution: AppActorAttribution?
         var updatedAt: Date = Date()
         // Old queues have no per-key timestamps. Use stable ordering until the next write.
         private var attributeOrder: [String] = []
-        private var identifierOrder: [String] = []
-        private static let consent: Set<String> = [
-            AppActorAttributeKey.attConsentStatus, AppActorAttributeKey.tcString,
-            AppActorAttributeKey.adUserData, AppActorAttributeKey.adPersonalization
-        ]
-
-        // An automatic profile before the ATT prompt contains no user decision.
-        private static func isConsent(_ key: String, _ value: AppActorAttributeValue?) -> Bool {
-            consent.contains(key) && !(key == AppActorAttributeKey.attConsentStatus && value == .string("not_determined"))
-        }
-
-        var hasRegularWrites: Bool {
-            attribution != nil || !integrationIdentifiers.isEmpty ||
-                attributes.contains { !Self.isConsent($0.key, $0.value) } ||
-                unsetAttributeKeys.contains { !Self.consent.contains($0) && $0 != AppActorAttributeKey.idfa } ||
-                unsetIntegrationIdentifierKeys.contains { !TrackingAuthorization.isIDFA($0) }
-        }
-
-        mutating func retainPrivacyOnly() {
-            attributes = attributes.filter { Self.isConsent($0.key, $0.value) }
-            unsetAttributeKeys.removeAll { !Self.consent.contains($0) && $0 != AppActorAttributeKey.idfa }
-            integrationIdentifiers.removeAll()
-            unsetIntegrationIdentifierKeys.removeAll { !TrackingAuthorization.isIDFA($0) }
-            attribution = nil
-            attributeOrder.removeAll()
-            identifierOrder.removeAll()
-        }
 
         init(
             attributes: [String: AppActorAttributeValue] = [:],
             unsetAttributeKeys: [String] = [],
-            integrationIdentifiers: [String: String] = [:],
-            unsetIntegrationIdentifierKeys: [String] = [],
-            attribution: AppActorAttribution? = nil,
             updatedAt: Date = Date()
         ) {
             self.attributes = attributes
             self.unsetAttributeKeys = unsetAttributeKeys
-            self.integrationIdentifiers = integrationIdentifiers
-            self.unsetIntegrationIdentifierKeys = unsetIntegrationIdentifierKeys
-            self.attribution = attribution
             self.updatedAt = updatedAt
         }
 
         private enum CodingKeys: String, CodingKey {
             case attributes
             case unsetAttributeKeys
-            case integrationIdentifiers
-            case unsetIntegrationIdentifierKeys
-            case attribution
-            case updatedAt, attributeOrder, identifierOrder
+            case updatedAt
+            case attributeOrder
         }
 
         init(from decoder: Decoder) throws {
             let container = try decoder.container(keyedBy: CodingKeys.self)
-            attributes = try container.decodeIfPresent([String: AppActorAttributeValue].self, forKey: .attributes) ?? [:]
-            unsetAttributeKeys = try container.decodeIfPresent([String].self, forKey: .unsetAttributeKeys) ?? []
-            integrationIdentifiers = try container.decodeIfPresent([String: String].self, forKey: .integrationIdentifiers) ?? [:]
-            unsetIntegrationIdentifierKeys = try container.decodeIfPresent([String].self, forKey: .unsetIntegrationIdentifierKeys) ?? []
-            attribution = try container.decodeIfPresent(AppActorAttribution.self, forKey: .attribution)
-            updatedAt = try container.decodeIfPresent(Date.self, forKey: .updatedAt) ?? Date()
-            attributeOrder = try container.decodeIfPresent([String].self, forKey: .attributeOrder) ?? []
-            identifierOrder = try container.decodeIfPresent([String].self, forKey: .identifierOrder) ?? []
-            // Older reconciliation could exceed either bound. Repair both before
-            // checking the cap on a new consent write or deletion in the other queue.
+            var decodedAttributes: [String: AppActorAttributeValue] = [:]
+            if container.contains(.attributes),
+               let attrsContainer = try? container.nestedContainer(keyedBy: DynamicQueueCodingKey.self, forKey: .attributes) {
+                for attrKey in attrsContainer.allKeys {
+                    let key = attrKey.stringValue
+                    guard !AppActorAttributeKey.isRemovedLegacyQueueKey(key) else { continue }
+                    if let value = try? attrsContainer.decode(AppActorAttributeValue.self, forKey: attrKey) {
+                        decodedAttributes[key] = value
+                    }
+                }
+            }
+            attributes = decodedAttributes
+
+            let rawUnsets = (try? container.decodeIfPresent([String].self, forKey: .unsetAttributeKeys)) ?? []
+            var seenUnsets = Set<String>()
+            unsetAttributeKeys = rawUnsets.filter { key in
+                !AppActorAttributeKey.isRemovedLegacyQueueKey(key) && seenUnsets.insert(key).inserted
+            }
+
+            updatedAt = (try? container.decodeIfPresent(Date.self, forKey: .updatedAt)) ?? Date()
+
+            let currentKeys = Set(attributes.keys).union(unsetAttributeKeys)
+            let rawOrder = (try? container.decodeIfPresent([String].self, forKey: .attributeOrder)) ?? []
+            attributeOrder = rawOrder.filter { currentKeys.contains($0) }
+
             if attributes.count + unsetAttributeKeys.count > AppActorCustomerAttributesManager.maxQueuedAttributesPerUser {
                 limitAttributes()
             }
-            if integrationIdentifiers.count + unsetIntegrationIdentifierKeys.count >
-                AppActorCustomerAttributesManager.maxQueuedIntegrationIdentifiersPerUser {
-                limitIdentifiers()
-            }
         }
 
-        // Both queues are independently bounded. When merging, reserve space for
-        // consent and IDFA deletions before ordinary deletes and new values.
         mutating func applyStaged(_ newer: PendingBucket) {
             queue(attributes: newer.attributes, unsetKeys: newer.unsetAttributeKeys)
-            queue(integrationIdentifiers: newer.integrationIdentifiers, unsetKeys: newer.unsetIntegrationIdentifierKeys)
-            if let attribution = newer.attribution { self.attribution = attribution }
             updatedAt = newer.updatedAt
             limitAttributes()
-            limitIdentifiers()
         }
 
         private mutating func limitAttributes() {
-            let hasIDFADelete = unsetAttributeKeys.contains(AppActorAttributeKey.idfa)
-            let consentValues = attributes
-            Self.limit(&attributes, unsets: &unsetAttributeKeys, order: &attributeOrder,
-                       max: AppActorCustomerAttributesManager.maxQueuedAttributesPerUser) {
-                Self.isConsent($0, consentValues[$0]) || ($0 == AppActorAttributeKey.idfa && hasIDFADelete)
-            }
-        }
-
-        private mutating func limitIdentifiers() {
-            let deletes = Set(unsetIntegrationIdentifierKeys.filter(TrackingAuthorization.isIDFA))
-            Self.limit(&integrationIdentifiers, unsets: &unsetIntegrationIdentifierKeys, order: &identifierOrder,
-                       max: AppActorCustomerAttributesManager.maxQueuedIntegrationIdentifiersPerUser, protect: deletes.contains)
-        }
-
-        private static func limit<Value>(
-            _ values: inout [String: Value], unsets: inout [String], order: inout [String],
-            max: Int, protect: (String) -> Bool
-        ) {
-            let excess = values.count + unsets.count - max
+            let excess = attributes.count + unsetAttributeKeys.count - AppActorCustomerAttributesManager.maxQueuedAttributesPerUser
             guard excess > 0 else { return }
-            let current = Set(values.keys).union(unsets)
-            let oldestFirst = current.subtracting(order).sorted() + order.filter(current.contains)
-            let dropped = Set(oldestFirst.filter { !protect($0) }.prefix(excess))
-            unsets.removeAll { dropped.contains($0) }
-            values = values.filter { !dropped.contains($0.key) }
-            order = oldestFirst.filter { !dropped.contains($0) }
+            let current = Set(attributes.keys).union(unsetAttributeKeys)
+            let oldestFirst = current.subtracting(attributeOrder).sorted() + attributeOrder.filter(current.contains)
+            let dropped = Set(oldestFirst.prefix(excess))
+            unsetAttributeKeys.removeAll { dropped.contains($0) }
+            attributes = attributes.filter { !dropped.contains($0.key) }
+            attributeOrder = oldestFirst.filter { !dropped.contains($0) }
         }
 
-        mutating func queue(attributes: [String: AppActorAttributeValue], unsetKeys: [String]) {
-            var updates = attributes
-            let att = AppActorAttributeKey.attConsentStatus
-            if updates[att] == .string("not_determined"),
-               self.attributes[att] == .string("denied") || self.attributes[att] == .string("restricted") {
-                updates.removeValue(forKey: att)
-            }
-            Self.queue(updates, unsets: unsetKeys, into: &self.attributes, unsetKeys: &unsetAttributeKeys, order: &attributeOrder)
-            if updates.contains(where: { Self.isConsent($0.key, $0.value) }) || !Self.consent.isDisjoint(with: unsetKeys)
-                || unsetKeys.contains(AppActorAttributeKey.idfa) {
-                limitAttributes()
-            }
-        }
-
-        mutating func queue(integrationIdentifiers: [String: String], unsetKeys: [String] = []) {
-            Self.queue(
-                integrationIdentifiers, unsets: unsetKeys, into: &self.integrationIdentifiers,
-                unsetKeys: &unsetIntegrationIdentifierKeys, order: &identifierOrder
-            )
-            if unsetKeys.contains(where: TrackingAuthorization.isIDFA) { limitIdentifiers() }
-        }
-
-        /// Queues sets and unsets over what is queued; the later one for a key wins.
-        private static func queue<Value>(
-            _ sets: [String: Value],
-            unsets: [String],
-            into values: inout [String: Value],
-            unsetKeys: inout [String],
-            order: inout [String]
-        ) {
-            let current = Set(values.keys).union(unsetKeys)
+        mutating func queue(attributes sets: [String: AppActorAttributeValue], unsetKeys unsets: [String]) {
+            let current = Set(attributes.keys).union(unsetAttributeKeys)
             let incoming = Set(sets.keys).union(unsets)
-            order = current.subtracting(order).sorted() + order.filter(current.contains)
-            order.removeAll { incoming.contains($0) }
-            order.append(contentsOf: incoming.sorted())
+            attributeOrder = current.subtracting(attributeOrder).sorted() + attributeOrder.filter(current.contains)
+            attributeOrder.removeAll { incoming.contains($0) }
+            attributeOrder.append(contentsOf: incoming.sorted())
             for (key, value) in sets {
-                values[key] = value
-                unsetKeys.removeAll { $0 == key }
+                attributes[key] = value
+                unsetAttributeKeys.removeAll { $0 == key }
             }
             for key in unsets {
-                values.removeValue(forKey: key)
-                if !unsetKeys.contains(key) {
-                    unsetKeys.append(key)
+                attributes.removeValue(forKey: key)
+                if !unsetAttributeKeys.contains(key) {
+                    unsetAttributeKeys.append(key)
                 }
             }
         }
 
         var isEmpty: Bool {
-            attributes.isEmpty
-                && unsetAttributeKeys.isEmpty
-                && integrationIdentifiers.isEmpty
-                && unsetIntegrationIdentifierKeys.isEmpty
-                && attribution == nil
+            attributes.isEmpty && unsetAttributeKeys.isEmpty
         }
     }
 }

@@ -310,14 +310,7 @@ extension AppActor {
     }
 
     func handleDidBecomeActive() {
-        guard paymentLifecycle == .configured else { return }
-        guard isBootstrapComplete else {
-            // An ATT prompt may close after the first profile read but before startup settles.
-            if !paymentContext.isRevertingStartup, let user = paymentStorage?.currentAppUserId {
-                scheduleAutomaticProfileContextSync(appUserId: user)
-            }
-            return
-        }
+        guard paymentLifecycle == .configured, isBootstrapComplete else { return }
         if let manager = offeringsManager {
             Task { await manager.setBackground(false) }
         }

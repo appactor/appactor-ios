@@ -18,9 +18,6 @@ final class MockPaymentClient: AppActorPaymentClientProtocol, @unchecked Sendabl
     var postRestoreHandler: ((AppActorRestoreRequest) async throws -> AppActorRestoreResult)?
     var patchAttributesHandler: ((String, AppActorSetAttributesRequest) async throws -> AppActorMutationResult)?
     var deleteAttributeHandler: ((String, String) async throws -> AppActorMutationResult)?
-    var patchIntegrationIdentifiersHandler: ((String, AppActorSetIntegrationIdentifiersRequest) async throws -> AppActorMutationResult)?
-    var deleteIntegrationIdentifierHandler: ((String, String) async throws -> AppActorMutationResult)?
-    var patchAttributionHandler: ((String, AppActorUpdateAttributionRequest) async throws -> AppActorMutationResult)?
     var getRemoteConfigsHandler: ((String?, String?, String?, String?) async throws -> AppActorRemoteConfigFetchResult)?
     var evaluateExperimentsHandler: ((String, String?, String?) async throws -> AppActorExperimentsEvaluateFetchResult)?
     var evaluateExperimentsWithStickyHandler: ((String, String?, String?, String?) async throws -> AppActorExperimentsEvaluateFetchResult)?
@@ -58,21 +55,6 @@ final class MockPaymentClient: AppActorPaymentClientProtocol, @unchecked Sendabl
 
     private var _deleteAttributeCalls: [(appUserId: String, key: String)] = []
     var deleteAttributeCalls: [(appUserId: String, key: String)] { queue.sync { _deleteAttributeCalls } }
-
-    private var _patchIntegrationIdentifiersCalls: [(appUserId: String, request: AppActorSetIntegrationIdentifiersRequest)] = []
-    var patchIntegrationIdentifiersCalls: [(appUserId: String, request: AppActorSetIntegrationIdentifiersRequest)] {
-        queue.sync { _patchIntegrationIdentifiersCalls }
-    }
-
-    private var _deleteIntegrationIdentifierCalls: [(appUserId: String, key: String)] = []
-    var deleteIntegrationIdentifierCalls: [(appUserId: String, key: String)] {
-        queue.sync { _deleteIntegrationIdentifierCalls }
-    }
-
-    private var _patchAttributionCalls: [(appUserId: String, request: AppActorUpdateAttributionRequest)] = []
-    var patchAttributionCalls: [(appUserId: String, request: AppActorUpdateAttributionRequest)] {
-        queue.sync { _patchAttributionCalls }
-    }
 
     private var _getRemoteConfigsCalls: [(appUserId: String?, appVersion: String?, country: String?, eTag: String?)] = []
     var getRemoteConfigsCalls: [(appUserId: String?, appVersion: String?, country: String?, eTag: String?)] {
@@ -169,33 +151,6 @@ final class MockPaymentClient: AppActorPaymentClientProtocol, @unchecked Sendabl
             return try await handler(appUserId, key)
         }
         return AppActorMutationResult(requestId: "req_mock_attribute_delete")
-    }
-
-    func patchIntegrationIdentifiers(
-        appUserId: String,
-        request: AppActorSetIntegrationIdentifiersRequest
-    ) async throws -> AppActorMutationResult {
-        queue.sync { _patchIntegrationIdentifiersCalls.append((appUserId: appUserId, request: request)) }
-        if let handler = patchIntegrationIdentifiersHandler {
-            return try await handler(appUserId, request)
-        }
-        return AppActorMutationResult(requestId: "req_mock_integration_identifiers")
-    }
-
-    func deleteIntegrationIdentifier(appUserId: String, key: String) async throws -> AppActorMutationResult {
-        queue.sync { _deleteIntegrationIdentifierCalls.append((appUserId: appUserId, key: key)) }
-        if let handler = deleteIntegrationIdentifierHandler {
-            return try await handler(appUserId, key)
-        }
-        return AppActorMutationResult(requestId: "req_mock_integration_identifier_delete")
-    }
-
-    func patchAttribution(appUserId: String, request: AppActorUpdateAttributionRequest) async throws -> AppActorMutationResult {
-        queue.sync { _patchAttributionCalls.append((appUserId: appUserId, request: request)) }
-        if let handler = patchAttributionHandler {
-            return try await handler(appUserId, request)
-        }
-        return AppActorMutationResult(requestId: "req_mock_attribution")
     }
 
     func getRemoteConfigs(appUserId: String?, appVersion: String?, country: String?, eTag: String?) async throws -> AppActorRemoteConfigFetchResult {

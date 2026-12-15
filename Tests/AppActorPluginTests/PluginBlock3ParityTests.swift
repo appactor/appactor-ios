@@ -217,9 +217,6 @@ private final class MockPluginExperimentClient: AppActorPaymentClientProtocol, @
     func postRestore(_ request: AppActorRestoreRequest) async throws -> AppActorRestoreResult { fatalError("unused") }
     func patchAttributes(appUserId: String, request: AppActorSetAttributesRequest) async throws -> AppActorMutationResult { AppActorMutationResult(requestId: nil) }
     func deleteAttribute(appUserId: String, key: String) async throws -> AppActorMutationResult { AppActorMutationResult(requestId: nil) }
-    func patchIntegrationIdentifiers(appUserId: String, request: AppActorSetIntegrationIdentifiersRequest) async throws -> AppActorMutationResult { AppActorMutationResult(requestId: nil) }
-    func deleteIntegrationIdentifier(appUserId: String, key: String) async throws -> AppActorMutationResult { AppActorMutationResult(requestId: nil) }
-    func patchAttribution(appUserId: String, request: AppActorUpdateAttributionRequest) async throws -> AppActorMutationResult { AppActorMutationResult(requestId: nil) }
     func postASAAttribution(_ request: AppActorASAAttributionRequest) async throws -> AppActorASAAttributionResponseDTO { fatalError("unused") }
 
     func evaluateExperiments(appUserId: String, appVersion: String?, country: String?) async throws -> AppActorExperimentsEvaluateFetchResult {

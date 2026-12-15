@@ -27,6 +27,12 @@ private final class PluginAttributesTestStorage: AppActorPaymentStorage, @unchec
         defer { lock.unlock() }
         store.removeValue(forKey: key)
     }
+
+    func allKeys() -> [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return Array(store.keys)
+    }
 }
 
 private final class PluginAttributesTestClient: AppActorPaymentClientProtocol, @unchecked Sendable {
@@ -35,18 +41,8 @@ private final class PluginAttributesTestClient: AppActorPaymentClientProtocol, @
     private var _attributeCalls: [(String, AppActorSetAttributesRequest)] = []
     var attributeCalls: [(String, AppActorSetAttributesRequest)] { queue.sync { _attributeCalls } }
 
-    private var _attributionCalls: [(String, AppActorUpdateAttributionRequest)] = []
-    var attributionCalls: [(String, AppActorUpdateAttributionRequest)] { queue.sync { _attributionCalls } }
-
-    private var _integrationIdentifierCalls: [(String, AppActorSetIntegrationIdentifiersRequest)] = []
-    var integrationIdentifierCalls: [(String, AppActorSetIntegrationIdentifiersRequest)] {
-        queue.sync { _integrationIdentifierCalls }
-    }
-
-    private var _deleteIntegrationIdentifierCalls: [(String, String)] = []
-    var deleteIntegrationIdentifierCalls: [(String, String)] {
-        queue.sync { _deleteIntegrationIdentifierCalls }
-    }
+    private var _deleteAttributeCalls: [(String, String)] = []
+    var deleteAttributeCalls: [(String, String)] { queue.sync { _deleteAttributeCalls } }
 
     func login(_ request: AppActorLoginRequest) async throws -> AppActorLoginResult {
         AppActorLoginResult(appUserId: request.newAppUserId, customerInfo: AppActorCustomerInfo(appUserId: request.newAppUserId), customerETag: nil, requestId: nil, signatureVerified: false)
@@ -78,21 +74,7 @@ private final class PluginAttributesTestClient: AppActorPaymentClientProtocol, @
     }
 
     func deleteAttribute(appUserId: String, key: String) async throws -> AppActorMutationResult {
-        AppActorMutationResult(requestId: nil)
-    }
-
-    func patchIntegrationIdentifiers(appUserId: String, request: AppActorSetIntegrationIdentifiersRequest) async throws -> AppActorMutationResult {
-        queue.sync { _integrationIdentifierCalls.append((appUserId, request)) }
-        return AppActorMutationResult(requestId: nil)
-    }
-
-    func deleteIntegrationIdentifier(appUserId: String, key: String) async throws -> AppActorMutationResult {
-        queue.sync { _deleteIntegrationIdentifierCalls.append((appUserId, key)) }
-        return AppActorMutationResult(requestId: nil)
-    }
-
-    func patchAttribution(appUserId: String, request: AppActorUpdateAttributionRequest) async throws -> AppActorMutationResult {
-        queue.sync { _attributionCalls.append((appUserId, request)) }
+        queue.sync { _deleteAttributeCalls.append((appUserId, key)) }
         return AppActorMutationResult(requestId: nil)
     }
 
@@ -174,61 +156,6 @@ final class PluginCustomerAttributesTests: XCTestCase {
         XCTAssertEqual(client.attributeCalls.last?.1.attributes["tier"], .string("gold"))
     }
 
-    func testUpdateAttributionRequestRoutesToNativeSDK() async throws {
-        let json = await AppActorPlugin.shared.execute(
-            method: "update_attribution",
-            withJson: #"{"attribution":{"provider":"apple_search_ads","network":"apple_search_ads","campaign":"Launch","metadata":{"keyword":"swift"}}}"#
-        )
-        let envelope = try parseEnvelope(json)
-
-        XCTAssertEqual(envelope["success"] as? Bool, true)
-        XCTAssertEqual(client.attributionCalls.last?.1.attribution.network, "apple_search_ads")
-        XCTAssertEqual(client.attributionCalls.last?.1.attribution.metadata["keyword"], .string("swift"))
-    }
-
-    func testUpdateAttributionRequestRejectsMissingProvider() async throws {
-        let json = await AppActorPlugin.shared.execute(
-            method: "update_attribution",
-            withJson: #"{"attribution":{"campaign":"Launch"}}"#
-        )
-        let envelope = try parseEnvelope(json)
-
-        XCTAssertNotEqual(envelope["success"] as? Bool, true)
-        XCTAssertTrue(client.attributionCalls.isEmpty)
-    }
-
-    func testCollectIabTcfConsentUsesOnlyValidExplicitDefaultsValues() async throws {
-        let defaults = UserDefaults.standard
-        let key = "IABTCF_TCString"
-        let original = defaults.object(forKey: key)
-        defer { defaults.set(original, forKey: key) }
-
-        func collect() async throws {
-            let response = await AppActorPlugin.shared.execute(method: "collect_iab_tcf_consent", withJson: "{}")
-            XCTAssertEqual(try parseEnvelope(response)["success"] as? Bool, true)
-        }
-
-        defaults.removeObject(forKey: key)
-        try await collect()
-        for invalid: Any in [123, "", "aa..bb", "space here", "a\n", "x!", String(repeating: "a", count: 1025)] {
-            defaults.set(invalid, forKey: key)
-            try await collect()
-        }
-        XCTAssertTrue(client.attributeCalls.isEmpty)
-        defaults.set("CO.test-1_2", forKey: key)
-        try await collect()
-        XCTAssertEqual(client.attributeCalls.map { $0.1.attributes }, [["$tcString": "CO.test-1_2"]])
-    }
-
-    func testAdConsentBridge() async throws {
-        let response = await AppActorPlugin.shared.execute(
-            method: "set_ad_consent", withJson: #"{"adUserData":false,"adPersonalization":true,"tcString":"CO.test"}"#
-        )
-        XCTAssertEqual(try parseEnvelope(response)["success"] as? Bool, true)
-        XCTAssertEqual(client.attributeCalls.last?.1.attributes,
-                       ["$adUserData": false, "$adPersonalization": true, "$tcString": "CO.test"])
-    }
-
     private func bridgeContract() throws -> [String: Any] {
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent()
@@ -238,6 +165,10 @@ final class PluginCustomerAttributesTests: XCTestCase {
 
     func testHybridWireRequestsReachNativeAndPreservePluginErrors() async throws {
         let contract = try bridgeContract()
+        XCTAssertNil(contract["identifierMethod"])
+        XCTAssertNil(contract["identifiers"])
+        XCTAssertNil(contract["urls"])
+
         for group in ["calls", "errors"] {
             for call in try XCTUnwrap(contract[group] as? [[String: Any]]) {
                 let method = try XCTUnwrap(call["method"] as? String)
@@ -252,79 +183,10 @@ final class PluginCustomerAttributesTests: XCTestCase {
                 }
             }
         }
-        XCTAssertEqual(client.attributionCalls.count, 1)
-        XCTAssertEqual(client.attributionCalls.first?.1.attribution.clickId, "t")
-        XCTAssertEqual(client.attributionCalls.first?.1.attribution.campaign, "yaz 🔥")
-        XCTAssertEqual(client.integrationIdentifierCalls.count, 1)
-        XCTAssertEqual(client.integrationIdentifierCalls.first?.0, client.attributionCalls.first?.0)
-        XCTAssertEqual(client.integrationIdentifierCalls.first?.1.integrationIdentifiers["gclid"], "g")
-    }
-
-    func testHybridAttributionURLVectors() throws {
-        let rows = try XCTUnwrap(bridgeContract()["urls"] as? [[String: Any]])
-        for row in rows {
-            let prefix = try XCTUnwrap(row["url"] as? String)
-            let url = prefix + String(repeating: "x", count: try XCTUnwrap(row["pad"] as? Int))
-            let link = AttributionURL(url)
-            XCTAssertEqual(link != nil, row["accepted"] as? Bool, prefix)
-            XCTAssertEqual(link?.attribution.clickId, row["clickId"] as? String, prefix)
-            XCTAssertEqual(link?.attribution.campaign, row["campaign"] as? String, prefix)
-        }
-    }
-
-    func testIntegrationIdentifierWireContract() async throws {
-        let contract = try bridgeContract()
-        let method = try XCTUnwrap(contract["identifierMethod"] as? String)
-        let expected = try XCTUnwrap(contract["identifiers"] as? [String])
-        XCTAssertEqual(expected.count, 53)
-        XCTAssertEqual(AppActorIntegrationIdentifier.allCases.map(\.rawValue), expected)
-        for key in expected {
-            let result = await AppActorPlugin.shared.execute(
-                method: method, withJson: #"{"type":"\#(key)","value":"id"}"#
-            )
-            XCTAssertEqual(try parseEnvelope(result)["success"] as? Bool, true)
-            if key == "idfa" {
-                XCTAssertNil(client.integrationIdentifierCalls.last?.1.integrationIdentifiers[key])
-            } else {
-                XCTAssertEqual(client.integrationIdentifierCalls.last?.1.integrationIdentifiers, [key: "id"])
-            }
-        }
-    }
-
-    func testSetIntegrationIdentifierSupportsKeyAndTypeAndNullClear() async throws {
-        let missingValue = await AppActorPlugin.shared.execute(
-            method: "set_integration_identifier",
-            withJson: #"{"key":"firebase_app_instance_id"}"#
-        )
-        let missingEnvelope = try parseEnvelope(missingValue)
-        XCTAssertNotEqual(missingEnvelope["success"] as? Bool, true)
-
-        let byKey = await AppActorPlugin.shared.execute(
-            method: "set_integration_identifier",
-            withJson: #"{"key":"firebase_app_instance_id","value":"fid_123"}"#
-        )
-        XCTAssertEqual(try parseEnvelope(byKey)["success"] as? Bool, true)
         XCTAssertEqual(
-            client.integrationIdentifierCalls.last?.1.integrationIdentifiers["firebase_app_instance_id"],
-            "fid_123"
+            client.deleteAttributeCalls.map(\.1),
+            [AppActorAttributeKey.email, AppActorAttributeKey.displayName, AppActorAttributeKey.phoneNumber]
         )
-
-        let byType = await AppActorPlugin.shared.execute(
-            method: "set_integration_identifier",
-            withJson: #"{"type":"adjust_adid","value":"adj_456"}"#
-        )
-        XCTAssertEqual(try parseEnvelope(byType)["success"] as? Bool, true)
-        XCTAssertEqual(
-            client.integrationIdentifierCalls.last?.1.integrationIdentifiers["adjust_adid"],
-            "adj_456"
-        )
-
-        let explicitNull = await AppActorPlugin.shared.execute(
-            method: "set_integration_identifier",
-            withJson: #"{"key":"firebase_app_instance_id","value":null}"#
-        )
-        XCTAssertEqual(try parseEnvelope(explicitNull)["success"] as? Bool, true)
-        XCTAssertEqual(client.deleteIntegrationIdentifierCalls.last?.1, "firebase_app_instance_id")
     }
 
     func testReservedProfileHelpersRequireValueFieldButAllowNullClear() async throws {
@@ -332,7 +194,6 @@ final class PluginCustomerAttributesTests: XCTestCase {
             ("set_email", #"{"unexpected":"x"}"#, #"{"email":null}"#),
             ("set_display_name", #"{}"#, #"{"display_name":null}"#),
             ("set_phone_number", #"{}"#, #"{"phone_number":null}"#),
-            ("set_push_token", #"{}"#, #"{"push_token":null}"#),
         ]
 
         for (method, missingPayload, nullPayload) in cases {
@@ -346,8 +207,15 @@ final class PluginCustomerAttributesTests: XCTestCase {
         }
     }
 
-    func testRemovedAttributionShortcutMethodsReturnUnknownMethod() async throws {
+    func testRemovedIntegrationAttributionConsentAndPushMethodsReturnUnknownMethod() async throws {
         let removedMethods = [
+            "set_push_token",
+            "set_ad_consent",
+            "collect_iab_tcf_consent",
+            "collect_attribution_from_url",
+            "collect_device_identifiers",
+            "set_integration_identifier",
+            "update_attribution",
             "set_media_source",
             "set_campaign",
             "set_ad_group",
@@ -363,32 +231,13 @@ final class PluginCustomerAttributesTests: XCTestCase {
             )
             let json = await AppActorPlugin.shared.execute(
                 method: method,
-                withJson: #"{"value":"test"}"#
+                withJson: #"{}"#
             )
             let envelope = try parseEnvelope(json)
             XCTAssertNil(envelope["success"], "\(method) must not succeed")
             let error = try XCTUnwrap(envelope["error"] as? [String: Any])
-            XCTAssertEqual(error["code"] as? Int, AppActorPluginError.unknownMethod)
+            XCTAssertEqual(error["code"] as? Int, AppActorPluginError.unknownMethod, "\(method) must return unknownMethod")
         }
-    }
-
-    func testUpdateAttributionRequestPreservesSnakeCaseAcquisitionFields() async throws {
-        let json = await AppActorPlugin.shared.execute(
-            method: "update_attribution",
-            withJson: #"{"provider":"custom","provider_name":"facebook","campaign_id":"cmp_123","campaign_name":"Spring","ad_group":"Retargeting","click_id":"click_123","attributed_at":"2026-05-16T12:00:00.000Z"}"#
-        )
-        let envelope = try parseEnvelope(json)
-        let attribution = try XCTUnwrap(client.attributionCalls.last?.1.attribution)
-
-        XCTAssertEqual(envelope["success"] as? Bool, true)
-        XCTAssertEqual(attribution.provider, "custom")
-        XCTAssertEqual(attribution.providerName, "facebook")
-        XCTAssertEqual(attribution.campaignId, "cmp_123")
-        XCTAssertEqual(attribution.campaignName, "Spring")
-        XCTAssertEqual(attribution.campaign, "Spring")
-        XCTAssertEqual(attribution.adGroup, "Retargeting")
-        XCTAssertEqual(attribution.clickId, "click_123")
-        XCTAssertEqual(attribution.attributedAt, "2026-05-16T12:00:00.000Z")
     }
 
     private func parseEnvelope(_ json: String) throws -> [String: Any] {
