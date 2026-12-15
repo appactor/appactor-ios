@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.10
+
+- Unblock queued attribute, identifier, and attribution writes after a signature-verified permanent rejection (`400`/`409`/`413`/`422`, excluding concurrent identity merge conflicts) on protected `$idfa` deletions while retaining unsigned, auth (`401`/`403`), network, rate-limit, and server errors.
+- Add `collect_attribution_from_url` bridge method to `AppActorPlugin` so hybrid SDKs delegate URL attribution parsing and writes atomically to native `AppActor.collectAttributionFromUrl(_:)`.
+- Add cross-SDK bridge contract test fixtures (`contract/bridge.json`) covering all 53 canonical integration identifier keys, profile clearing, IAB TCF consent, and 22 attribution URL vectors.
+
 ## 0.3.9
 
 - Keep IDFA values in memory for one send attempt, remove legacy plaintext values from the active project queue, and retain pending revocation deletes across launches.

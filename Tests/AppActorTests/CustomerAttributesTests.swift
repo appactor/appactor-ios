@@ -129,7 +129,7 @@ final class CustomerAttributesTests: XCTestCase {
         let next = AppActorCustomerAttributesManager(storage: storage, client: client, trackingStatus: { "denied" })
         client.patchAttributesHandler = nil
         client.deleteIntegrationIdentifierHandler = { _, _ in
-            throw AppActorError.serverError(httpStatus: 400, code: nil, message: nil, details: nil, requestId: nil)
+            throw AppActorError.serverError(httpStatus: 400, code: nil, message: nil, details: nil, requestId: nil, isSignatureVerified: false)
         }
         _ = try? await next.flush(appUserId: "u")
         XCTAssertTrue(next.pendingUserIds().contains("u"))
@@ -841,6 +841,32 @@ final class CustomerAttributesTests: XCTestCase {
             .filter { $0.request.attributes["key_13"] == nil }
             .flatMap { $0.request.attributes.keys }
         XCTAssertEqual(Set(delivered), Set(attributes.keys).subtracting(["key_13"]))
+    }
+
+    func testProtectedDeleteOnlyUnblocksOnVerifiedPermanentRejection() async throws {
+        let manager = AppActorCustomerAttributesManager(storage: storage, client: client)
+        try manager.enqueueAttributes(appUserId: "u", attributes: [:], unsetKeys: ["$idfa"])
+        try manager.enqueueIntegrationIdentifier(appUserId: "u", key: "firebase_app_instance_id", value: "fid")
+        try manager.enqueueAttribution(appUserId: "u", attribution: AppActorAttribution(network: "meta"))
+        for (status, verified) in [(400, false), (404, false), (408, true), (429, true), (503, true), (0, false)] {
+            client.deleteAttributeHandler = { _, _ in
+                if status == 0 { throw AppActorError.networkError(URLError(.timedOut)) }
+                throw AppActorError.serverError(httpStatus: status, code: nil, message: nil, details: nil,
+                                               requestId: nil, isSignatureVerified: verified)
+            }
+            _ = try? await manager.flush(appUserId: "u")
+            XCTAssertEqual(manager.pendingBucket(appUserId: "u")?.unsetAttributeKeys, ["$idfa"])
+            XCTAssertTrue(client.patchIntegrationIdentifiersCalls.isEmpty)
+            XCTAssertTrue(client.patchAttributionCalls.isEmpty)
+        }
+        client.deleteAttributeHandler = { _, _ in
+            throw AppActorError.serverError(httpStatus: 422, code: nil, message: nil, details: nil,
+                                           requestId: nil, isSignatureVerified: true)
+        }
+        try await manager.flush(appUserId: "u")
+        XCTAssertNil(manager.pendingBucket(appUserId: "u"))
+        XCTAssertEqual(client.patchIntegrationIdentifiersCalls.count, 1)
+        XCTAssertEqual(client.patchAttributionCalls.count, 1)
     }
 
     func testUnsetForAUserTheServerDoesNotHaveIsDone() async throws {

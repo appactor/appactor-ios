@@ -229,26 +229,58 @@ final class PluginCustomerAttributesTests: XCTestCase {
                        ["$adUserData": false, "$adPersonalization": true, "$tcString": "CO.test"])
     }
 
+    private func bridgeContract() throws -> [String: Any] {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        let data = try Data(contentsOf: root.appendingPathComponent("contract/bridge.json"))
+        return try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+    }
+
+    func testHybridWireRequestsReachNativeAndPreservePluginErrors() async throws {
+        let contract = try bridgeContract()
+        for group in ["calls", "errors"] {
+            for call in try XCTUnwrap(contract[group] as? [[String: Any]]) {
+                let method = try XCTUnwrap(call["method"] as? String)
+                let data = try JSONSerialization.data(withJSONObject: XCTUnwrap(call["payload"]))
+                let response = await AppActorPlugin.shared.execute(method: method, withJson: String(decoding: data, as: UTF8.self))
+                let envelope = try parseEnvelope(response)
+                if group == "errors" {
+                    let error = try XCTUnwrap(envelope["error"] as? [String: Any])
+                    XCTAssertEqual(error["code"] as? Int, call["code"] as? Int, method)
+                } else {
+                    XCTAssertEqual(envelope["success"] as? Bool, true, method)
+                }
+            }
+        }
+        XCTAssertEqual(client.attributionCalls.count, 1)
+        XCTAssertEqual(client.attributionCalls.first?.1.attribution.clickId, "t")
+        XCTAssertEqual(client.attributionCalls.first?.1.attribution.campaign, "yaz 🔥")
+        XCTAssertEqual(client.integrationIdentifierCalls.count, 1)
+        XCTAssertEqual(client.integrationIdentifierCalls.first?.0, client.attributionCalls.first?.0)
+        XCTAssertEqual(client.integrationIdentifierCalls.first?.1.integrationIdentifiers["gclid"], "g")
+    }
+
+    func testHybridAttributionURLVectors() throws {
+        let rows = try XCTUnwrap(bridgeContract()["urls"] as? [[String: Any]])
+        for row in rows {
+            let prefix = try XCTUnwrap(row["url"] as? String)
+            let url = prefix + String(repeating: "x", count: try XCTUnwrap(row["pad"] as? Int))
+            let link = AttributionURL(url)
+            XCTAssertEqual(link != nil, row["accepted"] as? Bool, prefix)
+            XCTAssertEqual(link?.attribution.clickId, row["clickId"] as? String, prefix)
+            XCTAssertEqual(link?.attribution.campaign, row["campaign"] as? String, prefix)
+        }
+    }
+
     func testIntegrationIdentifierWireContract() async throws {
-        let expected = [
-            "appsflyer_id", "adjust_adid", "branch_id", "firebase_app_instance_id",
-            "amplitude_user_id", "amplitude_device_id", "mixpanel_distinct_id", "fb_anon_id",
-            "onesignal_id", "posthog_distinct_id", "segment_anonymous_id", "segment_user_id",
-            "braze_external_id", "customer_io_id", "clevertap_id", "mparticle_id",
-            "iterable_user_id", "statsig_user_id", "onesignal_external_id", "intercom_user_id",
-            "airship_channel_id", "airship_named_user_id", "singular_id", "tenjin_id",
-            "airbridge_device_id", "kochava_device_id", "fbp", "fbc",
-            "fb_login_id", "ttclid", "ttp", "tiktok_external_id",
-            "gclid", "gbraid", "wbraid", "sc_click_id",
-            "sc_cookie1", "ga_client_id", "idfa", "idfv",
-            "gps_adid", "app_set_id",
-            "appmetrica_profile_id", "appmetrica_device_id", "clevertap_object_id", "clevertap_identity",
-            "mpid", "appsflyer_customer_user_id", "braze_id", "braze_alias", "cio_id", "fire_adid", "android_id",
-        ]
+        let contract = try bridgeContract()
+        let method = try XCTUnwrap(contract["identifierMethod"] as? String)
+        let expected = try XCTUnwrap(contract["identifiers"] as? [String])
+        XCTAssertEqual(expected.count, 53)
         XCTAssertEqual(AppActorIntegrationIdentifier.allCases.map(\.rawValue), expected)
         for key in expected {
             let result = await AppActorPlugin.shared.execute(
-                method: "set_integration_identifier", withJson: #"{"type":"\#(key)","value":"id"}"#
+                method: method, withJson: #"{"type":"\#(key)","value":"id"}"#
             )
             XCTAssertEqual(try parseEnvelope(result)["success"] as? Bool, true)
             if key == "idfa" {

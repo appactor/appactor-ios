@@ -187,6 +187,17 @@ struct SetAdConsentRequest: AppActorPluginRequest {
     }
 }
 
+struct CollectAttributionFromUrlRequest: AppActorPluginRequest {
+    static let method = "collect_attribution_from_url"
+    let url: String
+
+    @MainActor
+    func execute() async throws -> AppActorPluginResult {
+        try await AppActor.shared.collectAttributionFromUrl(url)
+        return .successVoid
+    }
+}
+
 struct CollectIabTcfConsentRequest: AppActorPluginRequest {
     static let method = "collect_iab_tcf_consent"
 

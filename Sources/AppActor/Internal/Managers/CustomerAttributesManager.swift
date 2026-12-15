@@ -375,14 +375,15 @@ final class AppActorCustomerAttributesManager: @unchecked Sendable {
         }
     }
 
-    // A rejected deletion is still owed. Stop this drain instead of retrying in a tight loop.
+    // A signed permanent payload rejection ends this mutation so later identifiers can drain.
+    // Unverified responses (including protected 404s), merge conflicts and transient failures stay queued.
     private func deliverDeletion(protected: Bool, send: () async throws -> Void) async throws {
         try Task.checkCancellation()
         do {
             try await send()
         } catch let error as AppActorError where error.httpStatus == 404 && (!protected || error.isSignatureVerified) {
             return
-        } catch let error as AppActorError where !protected && error.isPermanentClientError {
+        } catch let error as AppActorError where error.isPermanentClientError {
             Log.customer.warn("Customer attribute deletion rejected by the server")
         }
     }

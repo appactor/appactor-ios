@@ -24,6 +24,7 @@ enum AppActorPluginRequestRouter {
             SetPushTokenRequest.self,
             SetAdConsentRequest.self,
             CollectIabTcfConsentRequest.self,
+            CollectAttributionFromUrlRequest.self,
             CollectDeviceIdentifiersRequest.self,
             SetIntegrationIdentifierRequest.self,
             UpdateAttributionRequest.self,
