@@ -2,6 +2,96 @@ import XCTest
 @testable import AppActor
 
 final class PaymentStorageTests: XCTestCase {
+    @MainActor
+    func testPreparingStorageCannotClaimAnUpgradeBeforeConfiguration() async throws {
+        storage.setAppUserId("appactor-anon-original")
+        let before = defaults.dictionaryRepresentation()
+        let preview = AppActorProjectStorage(base: storage, apiKey: "pk_cancelled")
+        XCTAssertNil(preview.projectDirectory(root: nil))
+        XCTAssertTrue(NSDictionary(dictionary: before).isEqual(to: defaults.dictionaryRepresentation()))
+        let config = AppActorPaymentConfiguration(apiKey: "pk_active")
+        let sdk = AppActor.shared
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        XCTAssertTrue(try sdk.configureInternal(config, testClient: MockPaymentClient(), baseStorage: storage, directory: root))
+        XCTAssertEqual(sdk.paymentStorage?.currentAppUserId, "appactor-anon-original")
+        await sdk.reset()
+    }
+
+    @MainActor
+    func testFirstProjectClaimsLegacyIdentityAndReceiptAndSwitchIsReversible() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let legacy = storage.generateAnonymousAppUserId()
+        let originalToken = storage.ensureAppAccountToken()
+        let installDate = storage.asaInstallDate
+        storage.setAsaAttributionCompleted(true)
+        let oldQueue = AppActorAtomicJSONQueueStore(directory: root)
+        oldQueue.upsert(.fixture(key: "apple:original", appUserId: legacy))
+        oldQueue.markPosted(key: "apple:paid")
+
+        let sdk = AppActor.shared
+        func open(_ key: String) throws -> any AppActorPaymentStorage {
+            // Stop before bootstrap, like a process exit. An explicit reset wipes that project.
+            sdk.paymentLifecycle = .idle
+            let config = AppActorPaymentConfiguration(apiKey: key, baseURL: URL(string: "https://example.com")!)
+            XCTAssertTrue(try sdk.configureInternal(config, testClient: MockPaymentClient(), baseStorage: storage, directory: root))
+            return try XCTUnwrap(sdk.paymentStorage)
+        }
+        let a = try open("pk_A")
+        XCTAssertEqual(a.currentAppUserId, legacy)
+        XCTAssertEqual(a.appAccountToken, originalToken)
+        XCTAssertEqual(a.asaInstallDate, installDate)
+        XCTAssertTrue(a.asaAttributionCompleted)
+        XCTAssertEqual(sdk.paymentQueueStore?.snapshot().first?.appUserId, legacy)
+        a.setFoldedAnonymousAppUser((legacy, "alice-A"))
+        a.bindLoginToken(from: legacy, to: "alice-A")
+        a.setAppUserId("alice-A")
+        let keys = [AppActorPaymentStorageKey.pendingPurchaseContexts, AppActorPaymentStorageKey.reportedExperimentExposures,
+                    "sk2_sub_status_sync_alice", AppActorPaymentStorageKey.lastRequestId]
+        for key in keys { a.set("from-A", forKey: key) }
+        let resources: [AppActorCacheResource] = [.offerings, .offlineProductCatalog, .customer(appUserId: "alice-A"),
+            .remoteConfigs(appUserId: nil), .experiments(appUserId: "alice-A")]
+        for resource in resources {
+            await sdk.paymentETagManager?.storeFresh("A", for: resource, eTag: "tag-A", verified: true)
+        }
+        let b = try open("pk_B")
+        XCTAssertTrue(b.isCurrentAppUserIdAnonymous)
+        XCTAssertNotEqual(b.appAccountToken, a.appAccountToken)
+        XCTAssertNil(b.foldedAnonymousAppUser)
+        XCTAssertFalse(b.asaAttributionCompleted)
+        for key in keys { XCTAssertNil(b.string(forKey: key)) }
+        XCTAssertEqual(sdk.paymentQueueStore?.pendingCount(), 0)
+        let watcher = try XCTUnwrap(sdk.transactionWatcher)
+        for source in [AppActorPaymentQueueItem.Source.sweep, .transactionUpdates] {
+            let observeA = await watcher.shouldObserve(transactionId: "original", source: source)
+            let observeB = await watcher.shouldObserve(transactionId: "unrelated", source: source)
+            XCTAssertFalse(observeA)
+            XCTAssertTrue(observeB)
+        }
+        let explicit = await watcher.shouldObserve(transactionId: "original", source: .restore)
+        XCTAssertTrue(explicit)
+        XCTAssertEqual(sdk.paymentQueueStore?.isPosted(key: "apple:paid"), false)
+        for resource in resources {
+            let tag = await sdk.paymentETagManager?.eTag(for: resource)
+            XCTAssertNil(tag)
+        }
+        await sdk.reset()
+        let restored = try open("pk_A")
+        XCTAssertEqual(restored.currentAppUserId, "alice-A")
+        XCTAssertEqual(restored.previousTokens(for: restored.appAccountToken), [originalToken])
+        XCTAssertEqual(restored.foldedAnonymousAppUser?.anonymousId, legacy)
+        XCTAssertEqual(restored.asaInstallDate, installDate)
+        XCTAssertTrue(restored.asaAttributionCompleted)
+        XCTAssertEqual(sdk.paymentQueueStore?.snapshot().first?.appUserId, legacy)
+        XCTAssertEqual(sdk.paymentQueueStore?.isPosted(key: "apple:paid"), true)
+        for resource in resources {
+            let tag = await sdk.paymentETagManager?.eTag(for: resource)
+            XCTAssertEqual(tag, "tag-A")
+        }
+        await sdk.reset()
+    }
+
 
     private var defaults: UserDefaults!
     private var storage: AppActorUserDefaultsPaymentStorage!
@@ -22,7 +112,7 @@ final class PaymentStorageTests: XCTestCase {
         let client = MockPaymentClient()
         let orphan = AppActorCustomerAttributesManager(storage: storage)
         try orphan.enqueueAttributes(appUserId: "ownerless", attributes: ["tier": "legacy"])
-        let first = AppActorAttributeScopedStorage(base: storage, apiKey: "pk_first")
+        let first = AppActorProjectStorage.open(base: storage, apiKey: "pk_first")
         XCTAssertNil(storage.string(forKey: AppActorPaymentStorageKey.customerAttributesQueue))
         let a = AppActorCustomerAttributesManager(storage: first)
         try a.enqueueAttributes(appUserId: "same", attributes: ["tier": "private"])
@@ -32,8 +122,8 @@ final class PaymentStorageTests: XCTestCase {
         let device = AppActorPaymentStorageKey.deviceIdentifiersFingerprintPrefix + "same"
         first.set("device-a", forKey: device)
 
-        func reopen(_ key: String) -> AppActorAttributeScopedStorage {
-            AppActorAttributeScopedStorage(base: AppActorUserDefaultsPaymentStorage(defaults: defaults), apiKey: key)
+        func reopen(_ key: String) -> AppActorProjectStorage {
+            AppActorProjectStorage.open(base: AppActorUserDefaultsPaymentStorage(defaults: defaults), apiKey: key)
         }
         let second = reopen("pk_second")
         let b = AppActorCustomerAttributesManager(storage: second, client: client)
@@ -61,12 +151,12 @@ final class PaymentStorageTests: XCTestCase {
         storage.setAppUserId("same")
         let manager = AppActorCustomerAttributesManager()
         try manager.enqueueAttributes(appUserId: "same", attributes: ["new": "staged"])
-        let first = AppActorAttributeScopedStorage(base: storage, apiKey: "pk_first")
+        let first = AppActorProjectStorage.open(base: storage, apiKey: "pk_first")
         let queued = AppActorCustomerAttributesManager(storage: first)
         try queued.enqueueAttributes(appUserId: "same", attributes: ["old": "offline"])
         manager.updateDependencies(storage: first, client: MockPaymentClient())
         XCTAssertEqual(manager.pendingBucket(appUserId: "same")?.attributes, ["old": "offline", "new": "staged"])
-        let second = AppActorAttributeScopedStorage(base: storage, apiKey: "pk_second")
+        let second = AppActorProjectStorage.open(base: storage, apiKey: "pk_second")
         manager.updateDependencies(storage: second, client: MockPaymentClient())
         XCTAssertTrue(manager.pendingUserIds().isEmpty)
     }
@@ -76,7 +166,7 @@ final class PaymentStorageTests: XCTestCase {
         let client = MockPaymentClient()
         try manager.enqueueIntegrationIdentifier(appUserId: "alice", key: "gclid", value: "private")
         storage.setAppUserId("bob")
-        let second = AppActorAttributeScopedStorage(base: storage, apiKey: "pk_second")
+        let second = AppActorProjectStorage.open(base: storage, apiKey: "pk_second")
         manager.updateDependencies(storage: second, client: client)
         XCTAssertTrue(manager.pendingUserIds().isEmpty)
         for id in ["alice", "bob"] { try await manager.flush(appUserId: id) }
@@ -85,7 +175,7 @@ final class PaymentStorageTests: XCTestCase {
 
     func testStagedAndOfflineQueuesMergeWithinCapsRetainingConsentAndDeletes() throws {
         storage.setAppUserId("same")
-        let project = AppActorAttributeScopedStorage(base: storage, apiKey: "pk_full")
+        let project = AppActorProjectStorage.open(base: storage, apiKey: "pk_full")
         let queued = AppActorCustomerAttributesManager(storage: project)
         let full = Dictionary(uniqueKeysWithValues: (0..<100).map { ("field_\($0)", AppActorAttributeValue.bool(false)) })
         try queued.enqueueAttributes(appUserId: "same", attributes: full)
@@ -108,7 +198,7 @@ final class PaymentStorageTests: XCTestCase {
 
     func testFullDeleteQueuesKeepConsentWithdrawalAndOlderIDFADeletes() throws {
         storage.setAppUserId("same")
-        let project = AppActorAttributeScopedStorage(base: storage, apiKey: "pk_deletes")
+        let project = AppActorProjectStorage.open(base: storage, apiKey: "pk_deletes")
         let queued = AppActorCustomerAttributesManager(storage: project)
         let keys = [AppActorAttributeKey.idfa] + (0..<99).map { "field_\($0)" }
         try queued.enqueueAttributes(appUserId: "same", attributes: [:], unsetKeys: keys)

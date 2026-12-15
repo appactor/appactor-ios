@@ -76,7 +76,7 @@ extension AppActor {
             appUserId: appUserId,
             appVersion: AppActorAutoDeviceInfo.appVersion,
             country: Self.experimentDeviceCountryCode
-        ), paymentStorage?.currentAppUserId == appUserId {
+        ), experimentManager === manager, paymentStorage?.currentAppUserId == appUserId {
             self.paymentCachedExperiments = batch
         }
     }

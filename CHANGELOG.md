@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.8
+
+- Add `collectIabTcfConsent()` (and `AppActorPlugin` `collect_iab_tcf_consent` bridge method) to explicitly read and validate `IABTCF_TCString` from standard `UserDefaults` on demand, and reject BOM, zero-width space, and ASCII separator characters in `setAdConsent(tcString:)`.
+- Preserve consent attributes (`$attConsentStatus`, `$tcString`, `$adUserData`, `$adPersonalization`) and IDFA revocation deletes under full-queue pressure with deterministic FIFO attribute/identifier eviction and acknowledged IDFA deletion tracking.
+- Isolate receipt queues, project storage directories, and automatic `TransactionWatcher` sweeps by project API key scope so unfinished StoreKit transactions from another project key are never cross-claimed.
+- Serialize `logIn()`/`logOut()` identity transitions with a session-scoped `IdentityTransitionGate`, nest transition depth in `AppActorTransactionWatcher`, guard `AppActorPaymentProcessor` after stop/reset, and fence launch/customer cache publication across `reset()`.
+
 ## 0.3.7
 
 - Scope pending attribute/attribution/identifier queues and profile fingerprints by API key hash so cold starts with a different project key never leak prior project queues (`P1-08`).

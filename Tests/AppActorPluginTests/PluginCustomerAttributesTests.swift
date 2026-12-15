@@ -197,6 +197,29 @@ final class PluginCustomerAttributesTests: XCTestCase {
         XCTAssertTrue(client.attributionCalls.isEmpty)
     }
 
+    func testCollectIabTcfConsentUsesOnlyValidExplicitDefaultsValues() async throws {
+        let defaults = UserDefaults.standard
+        let key = "IABTCF_TCString"
+        let original = defaults.object(forKey: key)
+        defer { defaults.set(original, forKey: key) }
+
+        func collect() async throws {
+            let response = await AppActorPlugin.shared.execute(method: "collect_iab_tcf_consent", withJson: "{}")
+            XCTAssertEqual(try parseEnvelope(response)["success"] as? Bool, true)
+        }
+
+        defaults.removeObject(forKey: key)
+        try await collect()
+        for invalid: Any in [123, "", "aa..bb", "space here", "a\n", "x!", String(repeating: "a", count: 1025)] {
+            defaults.set(invalid, forKey: key)
+            try await collect()
+        }
+        XCTAssertTrue(client.attributeCalls.isEmpty)
+        defaults.set("CO.test-1_2", forKey: key)
+        try await collect()
+        XCTAssertEqual(client.attributeCalls.map { $0.1.attributes }, [["$tcString": "CO.test-1_2"]])
+    }
+
     func testAdConsentBridge() async throws {
         let response = await AppActorPlugin.shared.execute(
             method: "set_ad_consent", withJson: #"{"adUserData":false,"adPersonalization":true,"tcString":"CO.test"}"#

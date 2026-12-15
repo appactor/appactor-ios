@@ -124,6 +124,7 @@ final class AppActorAtomicJSONQueueStore: AppActorPaymentQueueStoreProtocol, @un
         let dec = JSONDecoder()
         dec.dateDecodingStrategy = .secondsSince1970
         self.decoder = dec
+        if FileManager.default.fileExists(atPath: fileURL.path) { excludeFromBackup() }
     }
 
     /// In-memory cache for the posted ledger. Keys → postedAt timestamps.
@@ -371,6 +372,22 @@ final class AppActorAtomicJSONQueueStore: AppActorPaymentQueueStoreProtocol, @un
         return postedLedger ?? [:]
     }
 
+    /// Read just the transaction keys, without opening, migrating or updating a different store.
+    static func otherProjectKeys(root: URL, current: URL?) -> Set<String> {
+        struct Item: Decodable { let key: String }
+        struct Queue: Decodable { let items: [Item] }
+        let projects = root.appendingPathComponent("projects", isDirectory: true)
+        let others = (try? FileManager.default.contentsOfDirectory(at: projects, includingPropertiesForKeys: nil)) ?? []
+        var keys = Set<String>()
+        let decoder = JSONDecoder()
+        for directory in [root] + others where directory.standardizedFileURL.path != current?.standardizedFileURL.path {
+            guard let data = try? Data(contentsOf: directory.appendingPathComponent("payment_queue.json")) else { continue }
+            let items = (try? decoder.decode(Queue.self, from: data).items) ?? (try? decoder.decode([Item].self, from: data))
+            if let items { keys.formUnion(items.map(\.key)) }
+        }
+        return keys
+    }
+
     // MARK: - Disk I/O
 
     private func loadFromDisk() -> [String: AppActorPaymentQueueItem] {
@@ -477,6 +494,7 @@ final class AppActorAtomicJSONQueueStore: AppActorPaymentQueueStoreProtocol, @un
         )
         do {
             try data.write(to: fileURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            excludeFromBackup()
         } catch {
             Log.storage.error("Queue disk write failed: \(error.localizedDescription)")
         }
@@ -490,13 +508,16 @@ final class AppActorAtomicJSONQueueStore: AppActorPaymentQueueStoreProtocol, @un
         return appSupport.appendingPathComponent("appactor", isDirectory: true)
     }
 
-    /// Removes the persisted queue file from the default directory.
-    ///
-    /// Thread-safe: performs only a filesystem delete without touching any store
-    /// instance state. Use this from `reset()` to avoid data races with
-    /// a running `PaymentProcessor` that owns a live store instance.
-    static func deletePersistedFile() {
-        let fileURL = defaultDirectory.appendingPathComponent("payment_queue.json")
+    private func excludeFromBackup() {
+        var url = fileURL
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        do { try url.setResourceValues(values) }
+        catch { Log.storage.warn("Could not exclude the payment queue from backup") }
+    }
+
+    /// Called after the owning processor and watcher have stopped.
+    func deletePersistedFile() {
         try? FileManager.default.removeItem(at: fileURL)
     }
 }

@@ -80,24 +80,64 @@ final class AppActorUserDefaultsPaymentStorage: AppActorPaymentStorage, @uncheck
     }
 }
 
-/// Only customer writes and their delivery fingerprints are project-specific here.
-/// Identity, StoreKit and ASA keep their existing keys.
-struct AppActorAttributeScopedStorage: AppActorPaymentStorage {
+/// The first key owns the old paths in place. The owner never changes, even on
+/// reset. Subsequent keys have independent defaults, receipt files and cache trees.
+/// Keep the already-scoped 0.3.7 attribute keys for every project.
+struct AppActorProjectStorage: AppActorPaymentStorage {
+    private static let claimLock = NSLock()
+    private static let ownerKey = "appactor_legacy_scope_v1"
+    private static let lastKey = "appactor_last_configured_scope"
     private let base: any AppActorPaymentStorage
-    private let prefix: String
+    private let scope: String
+    private let ownsLegacy: Bool
 
+    /// Resolving the cache path before an await must not claim a cancelled startup.
     init(base: any AppActorPaymentStorage, apiKey: String) {
         self.base = base
-        prefix = "appactor_\(AppActorCacheResource.apiKeyHash(apiKey))_"
-        // There is no reliable owner for pre-scope queues. Never replay them under a new key.
-        base.remove(forKey: AppActorPaymentStorageKey.customerAttributesQueue)
+        scope = AppActorCacheResource.apiKeyHash(apiKey)
+        let owner = base.string(forKey: Self.ownerKey) ?? base.string(forKey: Self.lastKey)
+        ownsLegacy = owner == nil || owner == scope
+    }
+
+    /// Resolve again under the lock only when configuration has won the lifecycle check.
+    static func open(base: any AppActorPaymentStorage, apiKey: String) -> Self {
+        claimLock.withLock {
+            let project = Self(base: base, apiKey: apiKey)
+            if base.string(forKey: ownerKey) == nil {
+                base.set(base.string(forKey: lastKey) ?? project.scope, forKey: ownerKey)
+            }
+            base.set(project.scope, forKey: lastKey)
+            // This pre-0.3.7 queue could contain unscoped plaintext advertising IDs.
+            base.remove(forKey: AppActorPaymentStorageKey.customerAttributesQueue)
+            return project
+        }
+    }
+
+    /// Before configure, stage only against the last known identity. Do not claim
+    /// a scope or modify another project's identity for a preconfigure write.
+    static func lastIdentityStorage(_ base: any AppActorPaymentStorage) -> any AppActorPaymentStorage {
+        guard let scope = base.string(forKey: lastKey), scope != base.string(forKey: ownerKey) else { return base }
+        return AppActorProjectStorage(base: base, scope: scope)
+    }
+
+    private init(base: any AppActorPaymentStorage, scope: String) {
+        self.base = base
+        self.scope = scope
+        ownsLegacy = false
+    }
+
+    func projectDirectory(root: URL?) -> URL? {
+        if ownsLegacy { return root }
+        return (root ?? AppActorAtomicJSONQueueStore.defaultDirectory)
+            .appendingPathComponent("projects", isDirectory: true)
+            .appendingPathComponent(scope, isDirectory: true)
     }
 
     private func scoped(_ key: String) -> String {
-        if key == AppActorPaymentStorageKey.customerAttributesQueue ||
+        if !ownsLegacy || key == AppActorPaymentStorageKey.customerAttributesQueue ||
             key.hasPrefix(AppActorPaymentStorageKey.automaticProfileContextFingerprintPrefix) ||
             key.hasPrefix(AppActorPaymentStorageKey.deviceIdentifiersFingerprintPrefix) {
-            return prefix + key
+            return "appactor_\(scope)_\(key)"
         }
         return key
     }

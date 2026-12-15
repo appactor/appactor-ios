@@ -94,6 +94,152 @@ final class IdentitySessionTests: XCTestCase {
     }
 
     // MARK: - I-S6-3: a logIn that resolves after reset()
+    func testLateLoginCannotUndoLogout() async throws {
+        storage.setAppUserId("alice")
+        let started = calledExpectation("alice -> bob")
+        let release = AsyncSignal()
+        holdLogin(started: started, release: release)
+        let login = Task { try await appactor.logIn(newAppUserId: "bob") }
+        await fulfillment(of: [started], timeout: 2)
+        let loggedOut = XCTestExpectation(description: "logout finished")
+        let logout = Task {
+            try await appactor.logOut()
+            loggedOut.fulfill()
+        }
+        // On the old SDK logout completes here. A FIFO gate instead waits for the reply.
+        _ = await XCTWaiter.fulfillment(of: [loggedOut], timeout: 0.2)
+        await release.signal()
+        _ = try await login.value
+        try await logout.value
+        XCTAssertTrue(appactor.isAnonymous)
+        XCTAssertNotEqual(appactor.customerInfo.appUserId, "bob")
+    }
+
+    func testCancelledLogoutLeavesQueueBeforeActiveLoginFinishes() async throws {
+        let started = calledExpectation("login started")
+        let release = AsyncSignal()
+        holdLogin(started: started, release: release)
+        let login = Task { try await appactor.logIn(newAppUserId: "bob") }
+        await fulfillment(of: [started], timeout: 2)
+
+        let waiting = expectation(description: "logout queued")
+        let finished = expectation(description: "cancelled logout finished")
+        let logout = Task { @MainActor in
+            waiting.fulfill()
+            defer { finished.fulfill() }
+            try await appactor.logOut()
+        }
+        await fulfillment(of: [waiting], timeout: 2)
+        logout.cancel()
+        let result = await XCTWaiter.fulfillment(of: [finished], timeout: 1)
+        // Always release the network mock so a failed assertion cannot hang the suite.
+        await release.signal()
+        _ = try await login.value
+        do {
+            try await logout.value
+            XCTFail("A cancelled logout must not switch users")
+        } catch is CancellationError {}
+        XCTAssertEqual(result, .completed)
+        XCTAssertEqual(storage.currentAppUserId, "bob")
+        try await appactor.logOut()
+        XCTAssertTrue(appactor.isAnonymous)
+    }
+
+    func testConcurrentLoginsUsePrecedingResultAsSource() async throws {
+        let started = calledExpectation("first login")
+        let release = AsyncSignal()
+        holdLogin(started: started, release: release)
+        let first = Task { try await appactor.logIn(newAppUserId: "A") }
+        await fulfillment(of: [started], timeout: 2)
+        mockClient.loginHandler = nil
+        let finished = XCTestExpectation(description: "second finished")
+        let second = Task {
+            _ = try await appactor.logIn(newAppUserId: "B")
+            finished.fulfill()
+        }
+        _ = await XCTWaiter.fulfillment(of: [finished], timeout: 0.2)
+        let buffering = await appactor.transactionWatcher?.isIdentityTransitioning
+        XCTAssertEqual(buffering, true)
+        await release.signal()
+        _ = try await first.value
+        try await second.value
+        XCTAssertEqual(mockClient.loginCalls.map(\.currentAppUserId), ["user_a", "A"])
+        XCTAssertEqual(storage.currentAppUserId, "B")
+    }
+
+    func testConcurrentLogoutsRotateOnce() async throws {
+        let started = calledExpectation("flush")
+        let release = AsyncSignal()
+        try appactor.customerAttributesManager.enqueueAttributes(appUserId: "user_a", attributes: ["test": .bool(true)])
+        mockClient.patchAttributesHandler = { _, _ in
+            started.fulfill()
+            await release.wait()
+            throw AppActorError.networkError(URLError(.notConnectedToInternet))
+        }
+        let generation = appactor.paymentContext.identityGeneration
+        let first = Task { try await appactor.logOut() }
+        await fulfillment(of: [started], timeout: 2)
+        let entered = calledExpectation("second logout")
+        let second = Task {
+            entered.fulfill()
+            try await appactor.logOut()
+        }
+        await fulfillment(of: [entered], timeout: 2)
+        await release.signal()
+        try await first.value
+        do {
+            try await second.value
+            XCTFail("Already anonymous")
+        } catch let error as AppActorError {
+            XCTAssertEqual(error.kind, .validation)
+        }
+        XCTAssertEqual(appactor.paymentContext.identityGeneration, generation &+ 1)
+    }
+
+    func testConcurrentResetJoinsSingleTeardown() async {
+        let release = AsyncSignal()
+        let count = appactor.paymentContext.resetCount
+        appactor.foregroundTask = Task { await release.wait() }
+        let first = Task { await appactor.reset() }
+        while appactor.paymentLifecycle != .resetting { await Task.yield() }
+        let entered = calledExpectation("second reset")
+        let second = Task {
+            entered.fulfill()
+            await appactor.reset()
+        }
+        await fulfillment(of: [entered], timeout: 2)
+        XCTAssertEqual(appactor.paymentLifecycle, .resetting)
+        await release.signal()
+        await first.value
+        await second.value
+        XCTAssertEqual(appactor.paymentContext.resetCount, count &+ 1)
+        XCTAssertEqual(appactor.paymentLifecycle, .idle)
+    }
+
+    func testNestedTransitionsKeepBufferingUntilLastEnd() async throws {
+        let watcher = try XCTUnwrap(appactor.transactionWatcher)
+        await watcher.beginIdentityTransition(appUserId: "alice")
+        await watcher.beginIdentityTransition(appUserId: "alice")
+        await watcher.endIdentityTransition()
+        let stillBuffering = await watcher.isIdentityTransitioning
+        XCTAssertTrue(stillBuffering)
+        await watcher.endIdentityTransition()
+        let drained = await watcher.isIdentityTransitioning
+        XCTAssertFalse(drained)
+    }
+
+    func testLoginDropsResponseAfterIdentityGenerationChanges() async {
+        let started = calledExpectation("login")
+        let release = AsyncSignal()
+        holdLogin(started: started, release: release)
+        let login = Task { try await appactor.logIn(newAppUserId: "bob") }
+        await fulfillment(of: [started], timeout: 2)
+        appactor.paymentContext.identityGeneration &+= 1
+        await release.signal()
+        if case .success = await login.result { XCTFail("stale identity") }
+        XCTAssertEqual(storage.currentAppUserId, "user_a")
+    }
+
 
     private func holdLogin(started: XCTestExpectation, release: AsyncSignal) {
         mockClient.loginHandler = { request in

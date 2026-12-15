@@ -38,6 +38,14 @@ actor AppActorTransactionWatcher {
 
     private let processor: AppActorPaymentProcessor
     private let storage: AppActorPaymentStorage
+    private let projectRoot: URL?
+    // StoreKit redelivers unfinished transactions across API key changes. Look up
+    // other projects only on first automatic delivery, never on the launch thread.
+    private lazy var otherProjectKeys: Set<String> = {
+        guard let project = storage as? AppActorProjectStorage else { return [] }
+        let root = projectRoot ?? AppActorAtomicJSONQueueStore.defaultDirectory
+        return AppActorAtomicJSONQueueStore.otherProjectKeys(root: root, current: project.projectDirectory(root: root))
+    }()
     private let silentSyncFetcher: any AppActorStoreKitSilentSyncFetcherProtocol
     private var listenerTask: Task<Void, Never>?
     static let foregroundSweepCooldown: TimeInterval = 60
@@ -48,7 +56,8 @@ actor AppActorTransactionWatcher {
 
     /// When true, incoming transactions are buffered instead of enqueued.
     /// Set during logIn/logOut to prevent items from being tagged with the wrong appUserId.
-    private(set) var isIdentityTransitioning = false
+    private var identityTransitionDepth = 0
+    var isIdentityTransitioning: Bool { identityTransitionDepth > 0 }
     private var identityTransitionAppUserId: String?
 
     private struct BufferedTransaction {
@@ -76,8 +85,10 @@ actor AppActorTransactionWatcher {
     init(
         processor: AppActorPaymentProcessor,
         storage: AppActorPaymentStorage,
-        silentSyncFetcher: any AppActorStoreKitSilentSyncFetcherProtocol
+        silentSyncFetcher: any AppActorStoreKitSilentSyncFetcherProtocol,
+        projectRoot: URL? = nil
     ) {
+        self.projectRoot = projectRoot
         self.processor = processor
         self.storage = storage
         self.silentSyncFetcher = silentSyncFetcher
@@ -133,8 +144,9 @@ actor AppActorTransactionWatcher {
     /// Begins an identity transition. Transactions arriving during transition are buffered
     /// with their current (pre-switch) appUserId to prevent wrong-user attribution.
     func beginIdentityTransition(appUserId: String? = nil) {
+        identityTransitionDepth += 1
+        guard identityTransitionDepth == 1 else { return }
         identityTransitionAppUserId = AppActorPaymentValidation.nonBlankAppUserId(appUserId) ?? storage.ensureAppUserId()
-        isIdentityTransitioning = true
     }
 
     /// Ends an identity transition and flushes buffered transactions.
@@ -144,7 +156,8 @@ actor AppActorTransactionWatcher {
             Log.storeKit.debug("endIdentityTransition called without matching begin — no-op")
             return
         }
-        isIdentityTransitioning = false
+        identityTransitionDepth -= 1
+        guard !isIdentityTransitioning else { return }
         identityTransitionAppUserId = nil
         let buffered = pendingBuffer
         pendingBuffer.removeAll()
@@ -289,12 +302,18 @@ actor AppActorTransactionWatcher {
 
     // MARK: - Internal
 
+    func shouldObserve(transactionId: String, source: AppActorPaymentQueueItem.Source) -> Bool {
+        guard source == .transactionUpdates || source == .sweep else { return true }
+        return !otherProjectKeys.contains(AppActorPaymentQueueItem.makeKey(transactionId: transactionId))
+    }
+
     func handleVerifiedTransaction(
         _ transaction: Transaction,
         jws: String,
         source: AppActorPaymentQueueItem.Source,
         clientPurchaseContext: AppActorClientPurchaseContext? = nil
     ) async {
+        guard shouldObserve(transactionId: String(transaction.id), source: source) else { return }
         let observedContext = clientPurchaseContext ?? AppActorClientPurchaseContext.forQueueSource(source)
         let jwsPayload = AppActorASATransactionSupport.decodeJWSPayload(jws)
         let transactionReason = AppActorASATransactionSupport.resolveReason(

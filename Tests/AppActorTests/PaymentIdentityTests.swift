@@ -759,6 +759,7 @@ final class PaymentIdentityTests: XCTestCase {
     /// The server's rules (appactor-final-api publicAppUserIdSchema and lib/validation.ts).
     func testValidationRejectsWhatTheServerRejects() {
         let rejected = [
+            "appactor-deleted-123", "appactor-deleted-", " APPACTOR-DELETED-123 ", "AppActor-Deleted-xyz",
             "", "nan", "NaN", "NAN", String(repeating: "x", count: 256),
             "guest", " GUEST ", "0", "-1", "null", "(null)", "Undefined", "nil", "none",
             "no_user", "unknown", "unidentified", "anonymous", "[]", "{}", "[object Object]",

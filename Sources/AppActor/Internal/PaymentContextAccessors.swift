@@ -26,6 +26,10 @@ extension AppActor {
         set {
             paymentContext.lifecycle = newValue
             AppActorPaymentContext._lifecycle = newValue
+            if newValue != .configured {
+                paymentContext.identityGate.invalidate()
+                paymentContext.identityGate = IdentityTransitionGate()
+            }
             if newValue == .configured {
                 paymentContext.sessionGeneration &+= 1
             }
@@ -148,5 +152,43 @@ extension AppActor {
 
     var customerAttributesManager: AppActorCustomerAttributesManager {
         paymentContext.customerAttributesManager
+    }
+}
+
+/// A session owns its own FIFO. A reset wakes queued callers without waiting for
+/// the in-flight network request or letting its eventual release unlock a new session.
+@MainActor
+final class IdentityTransitionGate {
+    nonisolated init() {}
+    private var busy = false
+    private var waiters: [(id: UUID, continuation: CheckedContinuation<Void, Error>)] = []
+
+    func acquire() async throws {
+        try Task.checkCancellation()
+        guard busy else {
+            busy = true
+            return
+        }
+        let id = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { waiters.append((id, $0)) }
+        } onCancel: {
+            Task { @MainActor in
+                // Release or reset may have resumed this waiter already.
+                guard let index = self.waiters.firstIndex(where: { $0.id == id }) else { return }
+                self.waiters.remove(at: index).continuation.resume(throwing: CancellationError())
+            }
+        }
+    }
+
+    func release() {
+        if waiters.isEmpty { busy = false }
+        else { waiters.removeFirst().continuation.resume() }
+    }
+
+    func invalidate() {
+        let pending = waiters
+        waiters.removeAll()
+        for waiter in pending { waiter.continuation.resume(throwing: AppActorError.notConfigured) }
     }
 }

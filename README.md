@@ -23,14 +23,14 @@ AppActor handles in-app purchases, subscriptions, and entitlements so you can fo
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/appactor/appactor-ios.git", from: "0.3.7")
+    .package(url: "https://github.com/appactor/appactor-ios.git", from: "0.3.8")
 ]
 ```
 
 ### CocoaPods
 
 ```ruby
-pod 'AppActor', :git => 'https://github.com/appactor/appactor-ios.git', :tag => '0.3.7'
+pod 'AppActor', :git => 'https://github.com/appactor/appactor-ios.git', :tag => '0.3.8'
 ```
 
 ## Migrating to 0.3.2
@@ -95,6 +95,10 @@ try await AppActor.shared.setAttributes([
 `$bundleId`, `$locale`, `$timezone`, `$localeCountry`, `$storefrontCountry`, and
 `$attConsentStatus` when available. `$ipCountry` is server/proxy-derived; the iOS
 SDK does not perform IP geolocation.
+
+Use `try await AppActor.shared.collectIabTcfConsent()` after the consent manager saves
+`IABTCF_TCString` in standard user defaults. It reads once per call and ignores
+missing or invalid strings. Use `setAdConsent` to pass individual consent values.
 
 Call `try await AppActor.shared.collectDeviceIdentifiers()` to opt in to device IDs.
 It can send `$idfv`. For automatic IDFA collection the host must load

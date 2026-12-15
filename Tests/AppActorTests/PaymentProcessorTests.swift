@@ -375,6 +375,25 @@ final class PaymentProcessorTests: XCTestCase {
 
     // MARK: - 2. Single Drain Loop
 
+    func testLateResponsesCannotRestoreQueueAfterStop() async {
+        for succeed in [true, false] {
+            let store = InMemoryPaymentQueueStore()
+            let processor = await makeProcessor(store: store)
+            let item = makeItem()
+            store.upsert(item)
+            client.postReceiptHandler = { _ in
+                await processor.stop()
+                store.clear()
+                if !succeed { throw URLError(.timedOut) }
+                return AppActorReceiptPostResponse(status: "ok", requestId: nil)
+            }
+            await processor.drainAll()
+            XCTAssertTrue(store.snapshot().isEmpty)
+            XCTAssertFalse(store.isPosted(key: item.ledgerKey))
+            client.postReceiptHandler = nil
+        }
+    }
+
     func testKickTwiceOnlyOneDrain() async {
         var callCount = 0
         client.postReceiptHandler = { (_: AppActorReceiptPostRequest) in

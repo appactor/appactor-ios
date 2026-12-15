@@ -187,6 +187,16 @@ struct SetAdConsentRequest: AppActorPluginRequest {
     }
 }
 
+struct CollectIabTcfConsentRequest: AppActorPluginRequest {
+    static let method = "collect_iab_tcf_consent"
+
+    @MainActor
+    func execute() async throws -> AppActorPluginResult {
+        try await AppActor.shared.collectIabTcfConsent()
+        return .successVoid
+    }
+}
+
 struct CollectDeviceIdentifiersRequest: AppActorPluginRequest {
     static let method = "collect_device_identifiers"
 

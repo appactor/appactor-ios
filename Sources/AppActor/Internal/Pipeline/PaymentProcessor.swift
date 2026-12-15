@@ -181,6 +181,7 @@ actor AppActorPaymentProcessor {
     /// Finishes the transaction directly when skipping to prevent it from reappearing
     /// in `Transaction.unfinished` on subsequent boots.
     func enqueue(item: AppActorPaymentQueueItem, transaction: Transaction) async {
+        guard !isStopped else { return }
         if isAlreadyPosted(item) {
             Log.receipts.debug("[key=\(item.key)] Skipped enqueue — already in posted ledger")
             emitEvent(.duplicateSkipped(key: item.key), item: item)
@@ -202,6 +203,7 @@ actor AppActorPaymentProcessor {
     /// Also checks the posted ledger — the same transaction may have been enqueued
     /// and posted by `Transaction.updates` before the purchase flow runs.
     func enqueueAndAwait(item: AppActorPaymentQueueItem, transaction: Transaction) async -> AppActorReceiptPostResult {
+        guard !isStopped else { return .queued }
         if isAlreadyPosted(item) {
             Log.receipts.debug("[key=\(item.key)] Skipped enqueueAndAwait — already in posted ledger")
             emitEvent(.duplicateSkipped(key: item.key), item: item)
@@ -385,6 +387,7 @@ actor AppActorPaymentProcessor {
     /// Marks keys as posted in the ledger and removes any matching queued items.
     /// Used by bulk restore to close the dedup gap after finishing transactions directly.
     func markPostedAndReconcile(keys: [String]) {
+        guard !isStopped else { return }
         let keysToReconcile = Set(keys)
         let existingItems = store.snapshot()
         for key in keys {
@@ -437,6 +440,7 @@ actor AppActorPaymentProcessor {
     /// 6. Loop while there's work
     @discardableResult
     private func drainOnce() async -> Bool {
+        guard !isStopped else { return false }
         // Purge expired posted ledger entries on every drain (90 days retention)
         store.purgeExpiredLedgerEntries(olderThan: 90 * 24 * 60 * 60)
         let purgedDeadLetters = store.purgeExpiredDeadLetters()
@@ -458,7 +462,7 @@ actor AppActorPaymentProcessor {
         var hasWork = true
         var didWork = false
 
-        while hasWork && !Task.isCancelled {
+        while hasWork && !isStopped && !Task.isCancelled {
             hasWork = false
             let now = clock()
 
@@ -497,6 +501,7 @@ actor AppActorPaymentProcessor {
             }
 
             // Step 3: Claim ready items — claimReady sets phase=.posting and persists
+            guard !isStopped else { return false }
             let claimed = store.claimReady(limit: maxConcurrentPosts, now: now)
 
             if !claimed.isEmpty {
@@ -529,12 +534,18 @@ actor AppActorPaymentProcessor {
 
     /// POSTs a single item to the server and handles the response.
     private func processItem(_ item: AppActorPaymentQueueItem) async {
+        defer { inFlight.remove(item.key) }
+        guard !isStopped else { return }
         await beforeReceipt(item.appUserId)
+        guard !isStopped else { return }
         let request = Self.makeRequest(from: item)
 
         do {
             let response = try await client.postReceipt(request)
+            guard !isStopped else { return }
             await handleResponse(item: item, response: response)
+        } catch where isStopped {
+            return
         } catch let paymentError as AppActorError where paymentError.kind == .decoding {
             // HTTP 200 decoding error: keep unfinished and retryable instead of dead-lettering
             // or calling transaction.finish() so paid purchases are never silently lost.
@@ -610,8 +621,6 @@ actor AppActorPaymentProcessor {
                 scheduleRetry(item: item, backoff: delay, errorDescription: error.localizedDescription, errorCode: (error as? AppActorError)?.code)
             }
         }
-
-        inFlight.remove(item.key)
     }
 
     /// Handles the server response for a POSTed item.
@@ -760,6 +769,7 @@ actor AppActorPaymentProcessor {
     /// (e.g. by `sweepUnfinished` at boot). Removes the item regardless.
     private func finishAndRemove(_ item: AppActorPaymentQueueItem) async {
         await finishTransaction(item)
+        guard !isStopped else { return }
         store.remove(key: item.key)
     }
 

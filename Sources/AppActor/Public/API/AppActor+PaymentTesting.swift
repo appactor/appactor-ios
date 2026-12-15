@@ -18,7 +18,7 @@ extension AppActor {
         silentSyncFetcher: (any AppActorStoreKitSilentSyncFetcherProtocol)? = nil
     ) {
         paymentLifecycle = .configured
-        let storage = AppActorAttributeScopedStorage(base: storage, apiKey: config.apiKey)
+        let storage = AppActorProjectStorage.open(base: storage, apiKey: config.apiKey)
         _ = storage.asaInstallDate
         let etagManager = etagManager ?? AppActorETagManager()
         self.paymentETagManager = etagManager

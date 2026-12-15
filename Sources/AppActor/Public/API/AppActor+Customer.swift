@@ -116,27 +116,25 @@ extension AppActor {
         guard customerInfo.appUserId == nil else { return }
 
         // 1. Disk cache (survives relaunch within offline grace) — renders active premium instantly.
-        if let cached = await manager.cachedInfo(appUserId: appUserId) {
-            if !cached.activeEntitlementKeys.isEmpty {
-                publishLaunchSeed(cached, expectedAppUserId: appUserId)
-                return
-            }
-            // Cached snapshot has no active entitlements (e.g. expired while offline):
-            // check StoreKit 2 first in case a renewal happened offline.
-            let offlineKeys = await manager.activeEntitlementKeysOffline(appUserId: appUserId)
-            if offlineKeys.isEmpty {
-                publishLaunchSeed(cached, expectedAppUserId: appUserId)
-                return
-            }
+        let cached = await manager.cachedInfo(appUserId: appUserId)
+        guard customerManager === manager else { return }
+        if let cached, !cached.activeEntitlementKeys.isEmpty {
+            publishLaunchSeed(cached, expectedAppUserId: appUserId)
+            return
         }
 
-        // 2. Cache miss (e.g. reinstall) → derive from StoreKit so premium still shows. No
-        // snapshot the caches were fetched under exists, so this one counts as a change.
+        // 2. Check StoreKit for a renewal or a cache miss. A reset can replace
+        // the manager with a different project's, even for the same user ID.
         let offlineKeys = await manager.activeEntitlementKeysOffline(appUserId: appUserId)
+        guard customerManager === manager else { return }
+        if let cached, offlineKeys.isEmpty {
+            publishLaunchSeed(cached, expectedAppUserId: appUserId)
+            return
+        }
         if let offlineInfo = await offlineCustomerInfoIfIdentityMatches(
             expectedAppUserId: appUserId,
             offlineKeys: offlineKeys
-        ), customerInfo.appUserId == nil {
+        ), customerManager === manager, customerInfo.appUserId == nil {
             await setCustomerInfoIfIdentityMatches(offlineInfo, expectedAppUserId: appUserId)
         }
     }
@@ -166,17 +164,19 @@ extension AppActor {
         let activeEntitlementsChanged = previousActiveKeys != info.activeEntitlementKeys
 
         if activeEntitlementsChanged {
+            let session = sessionGeneration
             self.paymentRemoteConfigs = nil
             self.paymentCachedExperiments = [:]
             if let remoteConfigManager {
                 await remoteConfigManager.clearCache(appUserId: expectedAppUserId)
+                guard sessionGeneration == session else { return }
             }
             if let experimentManager {
                 await experimentManager.clearCache(appUserId: expectedAppUserId)
             }
 
             // Checked again: another snapshot, or an identity switch, can land during the clears.
-            guard isPublishable(info, expectedAppUserId: expectedAppUserId) else { return }
+            guard sessionGeneration == session, isPublishable(info, expectedAppUserId: expectedAppUserId) else { return }
         }
 
         self.customerInfo = info

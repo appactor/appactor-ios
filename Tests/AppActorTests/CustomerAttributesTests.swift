@@ -3,6 +3,145 @@ import XCTest
 
 @MainActor
 final class CustomerAttributesTests: XCTestCase {
+    func testCustomAttributeDeleteCannotAcknowledgeAnIDFAIntegration() async throws {
+        let manager = AppActorCustomerAttributesManager(storage: storage, client: client, trackingStatus: { "authorized" })
+        try manager.enqueueIntegrationIdentifier(appUserId: "u", key: "ifa", value: UUID().uuidString)
+        try await manager.flush(appUserId: "u")
+        try manager.enqueueAttributes(appUserId: "u", attributes: [:], unsetKeys: ["ifa"])
+        try await manager.flush(appUserId: "u")
+        let revoked = AppActorCustomerAttributesManager(storage: storage, client: client, trackingStatus: { "denied" })
+        try await revoked.flush(appUserId: "u")
+        XCTAssertEqual(client.deleteAttributeCalls.map(\.key), ["ifa"])
+        XCTAssertEqual(client.deleteIntegrationIdentifierCalls.map(\.key), ["ifa"])
+        XCTAssertTrue(revoked.pendingUserIds().isEmpty)
+    }
+
+    func testLegacyReconciliationOverflowCannotBlockConsentOrDeletes() throws {
+        // 0.3.7 could add an ATT flag and IDFA deletes to an already full queue.
+        var legacy = AppActorCustomerAttributesManager.PendingState()
+        let bucket = AppActorCustomerAttributesManager.PendingBucket(
+            attributes: Dictionary(uniqueKeysWithValues: (0..<100).map { ("k\($0)", .bool(true)) }),
+            unsetAttributeKeys: ["$idfa"],
+            integrationIdentifiers: Dictionary(uniqueKeysWithValues: (0..<50).map { ("id\($0)", "v") }),
+            unsetIntegrationIdentifierKeys: ["ifa"]
+        )
+        legacy.buckets = ["consent": bucket, "deletion": bucket]
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .secondsSince1970
+        storage.set(String(decoding: try encoder.encode(legacy), as: UTF8.self),
+                    forKey: AppActorPaymentStorageKey.customerAttributesQueue)
+        let manager = AppActorCustomerAttributesManager(storage: storage)
+        XCTAssertNoThrow(try manager.enqueueAttributes(appUserId: "consent", attributes: ["$adUserData": false]))
+        XCTAssertNoThrow(try manager.unsetIntegrationIdentifier(appUserId: "deletion", key: "ios_ifa"))
+        for id in ["consent", "deletion"] {
+            let fixed = try XCTUnwrap(manager.pendingBucket(appUserId: id))
+            XCTAssertEqual(fixed.attributes.count + fixed.unsetAttributeKeys.count, 100)
+            XCTAssertEqual(fixed.integrationIdentifiers.count + fixed.unsetIntegrationIdentifierKeys.count, 50)
+            XCTAssertTrue(fixed.unsetAttributeKeys.contains("$idfa"))
+            XCTAssertTrue(fixed.unsetIntegrationIdentifierKeys.contains("ifa"))
+        }
+    }
+
+    func testFoldWithFullIdentifierQueueCannotReplayOlderConsent() throws {
+        let manager = AppActorCustomerAttributesManager(storage: storage)
+        try manager.enqueueAttributes(appUserId: "zuser", attributes: ["$adUserData": true])
+        for i in 0..<50 {
+            try manager.enqueueIntegrationIdentifier(appUserId: "zuser", key: "id\(i)", value: "v")
+        }
+        try manager.enqueueAttributes(appUserId: "anon", attributes: ["$adUserData": false])
+        try manager.enqueueIntegrationIdentifier(appUserId: "anon", key: "new", value: "v")
+        manager.moveQueuedMutations(from: "anon", to: "zuser")
+        XCTAssertEqual(manager.pendingBucket(appUserId: "zuser")?.attributes["$adUserData"], false)
+        XCTAssertNil(manager.pendingBucket(appUserId: "anon")?.attributes["$adUserData"])
+    }
+
+    func testUndeterminedProfileDoesNotRetainEveryAnonymousUser() throws {
+        let manager = AppActorCustomerAttributesManager(storage: storage)
+        for i in 0..<13 {
+            try manager.enqueueAttributes(appUserId: "anon_\(i)", attributes: ["$attConsentStatus": "not_determined", "profile": "v"])
+        }
+        XCTAssertEqual(manager.pendingUserIds().count, 10)
+        try manager.enqueueAttributes(appUserId: "u", attributes: ["$attConsentStatus": "denied"])
+        try manager.enqueueAttributes(appUserId: "u", attributes: ["$attConsentStatus": "not_determined", "profile": "v"])
+        XCTAssertEqual(manager.pendingBucket(appUserId: "u")?.attributes["$attConsentStatus"], "denied")
+    }
+
+    func testPrivacyQueueSurvivesUserChurnAndRelaunch() throws {
+        let manager = AppActorCustomerAttributesManager(storage: storage)
+        for user in 0..<13 {
+            let id = "owner_\(user)"
+            try manager.enqueueAttributes(appUserId: id, attributes: [
+                "$attConsentStatus": "denied", "$adUserData": "false", "$adPersonalization": "false", "discard": "v"
+            ], unsetKeys: ["$idfa", "$tcString"])
+            for key in ["idfa", "ifa", "ios_ifa", "iosifa"] {
+                try manager.unsetIntegrationIdentifier(appUserId: id, key: key)
+            }
+        }
+        for user in 0..<12 {
+            try manager.enqueueAttributes(appUserId: "anon_\(user)", attributes: ["profile": "v"])
+        }
+        let next = AppActorCustomerAttributesManager(storage: storage)
+        for user in 0..<13 {
+            let bucket = try XCTUnwrap(next.pendingBucket(appUserId: "owner_\(user)"))
+            XCTAssertEqual(Set(bucket.attributes.keys), ["$attConsentStatus", "$adUserData", "$adPersonalization"])
+            XCTAssertEqual(Set(bucket.unsetAttributeKeys), ["$idfa", "$tcString"])
+            XCTAssertEqual(Set(bucket.unsetIntegrationIdentifierKeys), ["idfa", "ifa", "ios_ifa", "iosifa"])
+        }
+        XCTAssertEqual(next.pendingUserIds().filter { $0.hasPrefix("anon_") }.count, 10)
+    }
+
+    func testConsentMakesRoomAtBothQueueLimits() throws {
+        let manager = appactor.customerAttributesManager
+        try manager.enqueueAttributes(appUserId: "u", attributes: ["oldest": "v"])
+        try manager.enqueueAttributes(appUserId: "u", attributes: Dictionary(
+            uniqueKeysWithValues: (0..<99).map { ("a\($0)", .string("v")) }))
+        for i in 0..<50 {
+            try manager.enqueueIntegrationIdentifier(appUserId: "u", key: "k\(i)", value: "v")
+        }
+        XCTAssertNoThrow(try manager.enqueueAttributes(appUserId: "u", attributes: ["$adUserData": "false"], unsetKeys: ["$tcString"]))
+        XCTAssertNoThrow(try manager.unsetIntegrationIdentifier(appUserId: "u", key: "ios_ifa"))
+        let bucket = try XCTUnwrap(manager.pendingBucket(appUserId: "u"))
+        XCTAssertNil(bucket.attributes["oldest"])
+        XCTAssertEqual(bucket.attributes["$adUserData"], "false")
+        XCTAssertEqual(bucket.attributes.count + bucket.unsetAttributeKeys.count, 100)
+        XCTAssertTrue(bucket.unsetAttributeKeys.contains("$tcString"))
+        XCTAssertEqual(bucket.integrationIdentifiers.count, 49)
+        XCTAssertEqual(bucket.unsetIntegrationIdentifierKeys, ["ios_ifa"])
+    }
+
+    func testOfflineIDFAReconciliationStaysBoundedAndRetriesAfterRelaunch() async throws {
+        let authorized = AppActorCustomerAttributesManager(storage: storage, client: client, trackingStatus: { "authorized" })
+        let id = UUID().uuidString
+        try authorized.enqueueAttributes(appUserId: "u", attributes: ["$idfa": .string(id)])
+        try authorized.enqueueIntegrationIdentifier(appUserId: "u", key: "ifa", value: id)
+        try await authorized.flush(appUserId: "u")
+        let revoked = AppActorCustomerAttributesManager(storage: storage, client: client, trackingStatus: { "denied" })
+        try revoked.enqueueAttributes(appUserId: "u", attributes: Dictionary(
+            uniqueKeysWithValues: (0..<100).map { ("a\($0)", .string("v")) }))
+        client.patchAttributesHandler = { _, _ in throw AppActorError.networkError(URLError(.notConnectedToInternet)) }
+        try await revoked.flush(appUserId: "u")
+        let bucket = try XCTUnwrap(revoked.pendingBucket(appUserId: "u"))
+        XCTAssertEqual(bucket.attributes.count + bucket.unsetAttributeKeys.count, 100)
+        XCTAssertNoThrow(try revoked.enqueueAttributes(appUserId: "u", attributes: ["$adPersonalization": "false"]))
+        for i in 0..<12 { try revoked.enqueueAttributes(appUserId: "other\(i)", attributes: ["k": "v"]) }
+        let raw = try XCTUnwrap(storage.string(forKey: AppActorPaymentStorageKey.customerAttributesQueue))
+        XCTAssertTrue(raw.contains("\"idfaKeys\":{\"u\":"))
+        let next = AppActorCustomerAttributesManager(storage: storage, client: client, trackingStatus: { "denied" })
+        client.patchAttributesHandler = nil
+        client.deleteIntegrationIdentifierHandler = { _, _ in
+            throw AppActorError.serverError(httpStatus: 400, code: nil, message: nil, details: nil, requestId: nil)
+        }
+        _ = try? await next.flush(appUserId: "u")
+        XCTAssertTrue(next.pendingUserIds().contains("u"))
+        client.deleteIntegrationIdentifierHandler = { _, _ in
+            throw AppActorError.serverError(httpStatus: 404, code: nil, message: nil, details: nil, requestId: nil)
+        }
+        try await next.flush(appUserId: "u")
+        XCTAssertEqual(client.deleteAttributeCalls.map(\.key), ["$idfa"])
+        XCTAssertEqual(client.deleteIntegrationIdentifierCalls.map(\.key), ["ifa", "ifa"])
+        XCTAssertFalse(next.pendingUserIds().contains("u"))
+    }
+
 
     private var appactor: AppActor!
     private var client: MockPaymentClient!
@@ -119,7 +258,7 @@ final class CustomerAttributesTests: XCTestCase {
                        ["$adUserData": true, "$adPersonalization": false, "$tcString": "CO.test"])
         try await appactor.setAdConsent(adUserData: false)
         XCTAssertEqual(client.patchAttributesCalls.last?.request.attributes, ["$adUserData": false])
-        for invalid in [" ", String(repeating: "a", count: 1025)] {
+        for invalid in [" ", "a\u{200B}b", "a\u{85}b", "a\u{feff}b", "a\u{1c}b", String(repeating: "a", count: 1025)] {
             do {
                 try await appactor.setAdConsent(adUserData: true, tcString: invalid)
                 XCTFail("Invalid consent accepted")

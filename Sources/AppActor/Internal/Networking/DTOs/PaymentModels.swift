@@ -186,6 +186,9 @@ enum AppActorPaymentValidation {
         guard !id.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }) else {
             throw AppActorError.validationError("appUserId must not contain control characters")
         }
+        guard !trimmed.lowercased().hasPrefix("appactor-deleted-") else {
+            throw AppActorError.validationError("appUserId uses a reserved deletion prefix")
+        }
         guard !isPlaceholderAppUserId(id) else {
             throw AppActorError.validationError("appUserId '\(trimmed)' is reserved")
         }

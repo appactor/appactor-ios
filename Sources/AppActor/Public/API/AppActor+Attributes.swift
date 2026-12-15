@@ -34,7 +34,10 @@ extension AppActor {
         if let adUserData { attributes[AppActorAttributeKey.adUserData] = .bool(adUserData) }
         if let adPersonalization { attributes[AppActorAttributeKey.adPersonalization] = .bool(adPersonalization) }
         if let tcString {
-            guard !tcString.isEmpty, tcString.rangeOfCharacter(from: .whitespacesAndNewlines) == nil else {
+            // Also reject JavaScript's BOM, zero-width space and Kotlin's ASCII separators.
+            let whitespace = CharacterSet.whitespacesAndNewlines
+                .union(CharacterSet(charactersIn: "\u{FEFF}\u{200B}\u{1C}\u{1D}\u{1E}\u{1F}"))
+            guard !tcString.isEmpty, tcString.rangeOfCharacter(from: whitespace) == nil else {
                 throw AppActorError.validationError("TC string must be nonempty and contain no whitespace")
             }
             attributes[AppActorAttributeKey.tcString] = .string(tcString)
@@ -42,6 +45,18 @@ extension AppActor {
         guard !attributes.isEmpty else { return }
         try validateAttributes(attributes, allowReserved: true)
         try await enqueueAttributes(attributes)
+    }
+
+    /// Reads the CMP's current TC string once, only on explicit request. Missing or
+    /// malformed values leave the user's existing consent unchanged.
+    public func collectIabTcfConsent() async throws {
+        let defaults = UserDefaults.standard
+        let key = "IABTCF_TCString"
+        // string(forKey:) may convert a numeric preference to text.
+        guard let value = defaults.object(forKey: key) as? String,
+              value.utf8.count <= 1024,
+              value.wholeMatch(of: #/[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*/#) != nil else { return }
+        try await setAdConsent(tcString: value)
     }
 
     public func setEmail(_ email: String?) async throws {

@@ -40,17 +40,11 @@ extension AppActor {
         if let validationError = config.validationError {
             throw validationError
         }
-        let storage = AppActorUserDefaultsPaymentStorage()
-        if storage.currentAppUserId == nil {
-            await AppActorProtectedData.waitUntilAvailable()
-            if Task.isCancelled { return }
-        }
+        // Both the legacy ownership marker and the identity can be unreadable before unlock.
+        let resets = shared.paymentContext.resetCount
+        await AppActorProtectedData.waitUntilAvailable()
+        guard !Task.isCancelled, shared.paymentContext.resetCount == resets else { return }
         AppActorProtectedData.recordFirstUnlockProbe()
-        // Before anything can read the cache.
-        if !storage.unverifiedSaltRouteCachePurged {
-            await AppActorCacheDiskStore().clearUnverifiedSaltRouteEntries()
-            storage.setUnverifiedSaltRouteCachePurged()
-        }
         try await shared.configureAndStart(config)
     }
 
@@ -74,19 +68,34 @@ extension AppActor {
             Log.sdk.warn("configure() waited out a startup that reset() ended — ignored. Call configure() again.")
             return
         }
-        guard try configureInternal(config, testClient: testClient) else { return }
+        if let error = config.validationError { throw error }
+        let base = AppActorUserDefaultsPaymentStorage()
+        if paymentLifecycle == .idle {
+            let storage = AppActorProjectStorage(base: base, apiKey: config.apiKey)
+            if !storage.unverifiedSaltRouteCachePurged {
+                let directory = storage.projectDirectory(root: nil)?.appendingPathComponent("http-cache-v2")
+                await AppActorCacheDiskStore(directory: directory).clearUnverifiedSaltRouteEntries()
+                guard !Task.isCancelled, paymentContext.resetCount == resets, paymentLifecycle == .idle else { return }
+                storage.setUnverifiedSaltRouteCachePurged()
+            }
+        }
+        guard !Task.isCancelled, try configureInternal(config, testClient: testClient, baseStorage: base) else { return }
 
         let session = sessionGeneration
         if let processor = paymentProcessor, let storage = paymentStorage {
             await processor.reassignUnpostedItemsWithRejectedAppUserId(to: storage.ensureAppUserId())
         }
+        guard isSessionCurrent(session) else { return }
         await wireReceiptCustomerInfoUpdateHandler()
+        guard isSessionCurrent(session) else { return }
         await seedCustomerInfoFromCacheOnLaunch()
+        guard isSessionCurrent(session) else { return }
         await seedExperimentsFromCacheOnLaunch()
 
-        guard !Task.isCancelled, isSessionCurrent(session), paymentLifecycle == .configured else {
+        guard isSessionCurrent(session) else { return }
+        guard !Task.isCancelled else {
             await revertLifecycleIfCancelled(session: session)
-            settleStartup()
+            if sessionGeneration == session { settleStartup() }
             return
         }
 
@@ -98,7 +107,12 @@ extension AppActor {
 
     /// Returns `true` if configuration succeeded, `false` if guards rejected it.
     @discardableResult
-    func configureInternal(_ config: AppActorPaymentConfiguration, testClient: (any AppActorPaymentClientProtocol)? = nil) throws -> Bool {
+    func configureInternal(
+        _ config: AppActorPaymentConfiguration,
+        testClient: (any AppActorPaymentClientProtocol)? = nil,
+        baseStorage: any AppActorPaymentStorage = AppActorUserDefaultsPaymentStorage(),
+        directory: URL? = nil
+    ) throws -> Bool {
         if let validationError = config.validationError {
             throw validationError
         }
@@ -125,7 +139,16 @@ extension AppActor {
             AppActorLogger.level = paymentLevel
         }
 
-        let storage = AppActorAttributeScopedStorage(base: AppActorUserDefaultsPaymentStorage(), apiKey: config.apiKey)
+        let storage = AppActorProjectStorage.open(base: baseStorage, apiKey: config.apiKey)
+        let projectRoot = directory
+        let directory = storage.projectDirectory(root: projectRoot)
+        if let previous = paymentConfig, previous.apiKey != config.apiKey {
+            customerInfo = .empty
+            paymentRemoteConfigs = nil
+            paymentCachedExperiments = [:]
+            paymentOfferings = nil
+            paymentContext.baseOfferings = nil
+        }
         _ = storage.asaInstallDate
         let client: any AppActorPaymentClientProtocol = testClient ?? AppActorPaymentClient(
             baseURL: config.baseURL,
@@ -142,6 +165,7 @@ extension AppActor {
         // stored under verified responses — enables safe cache invalidation when
         // the verification mode is escalated (off→on).
         let etagManager = AppActorETagManager(
+            diskStore: AppActorCacheDiskStore(directory: directory?.appendingPathComponent("http-cache-v2")),
             responseVerificationEnabled: true
         )
         self.paymentETagManager = etagManager
@@ -172,7 +196,7 @@ extension AppActor {
         )
 
         // Initialize payment pipeline
-        let queueStore = AppActorAtomicJSONQueueStore()
+        let queueStore = AppActorAtomicJSONQueueStore(directory: directory)
         let processor = makePaymentProcessor(store: queueStore, client: client)
         let silentSyncFetcher = AppActorStoreKitSilentSyncFetcher()
         self.paymentQueueStore = queueStore
@@ -180,7 +204,8 @@ extension AppActor {
         self.transactionWatcher = AppActorTransactionWatcher(
             processor: processor,
             storage: storage,
-            silentSyncFetcher: silentSyncFetcher
+            silentSyncFetcher: silentSyncFetcher,
+            projectRoot: projectRoot
         )
         self.storeKitSilentSyncFetcher = silentSyncFetcher
         self.subscriptionStatusSyncCoordinator = AppActorSubscriptionStatusSyncCoordinator(storage: storage)
@@ -426,58 +451,36 @@ extension AppActor {
     ///   ``reset()`` runs before the login completes (the result is dropped).
     @discardableResult
     public func logIn(newAppUserId: String) async throws -> AppActorCustomerInfo {
-        guard paymentLifecycle == .configured else {
-            throw AppActorError.notConfigured
+        try await withIdentityTransition { transition, storage in
+            guard let client = paymentClient else { throw AppActorError.notConfigured }
+            try AppActorPaymentValidation.validateAppUserId(newAppUserId)
+            return try await performLogin(newAppUserId, client: client, storage: storage, transition: transition)
         }
-        guard let client = paymentClient, let storage = paymentStorage else {
-            throw AppActorError.notConfigured
-        }
+    }
 
-        try AppActorPaymentValidation.validateAppUserId(newAppUserId)
-
+    private func performLogin(
+        _ newAppUserId: String,
+        client: any AppActorPaymentClientProtocol,
+        storage: any AppActorPaymentStorage,
+        transition: IdentityTransition
+    ) async throws -> AppActorCustomerInfo {
         let currentId = storage.ensureAppUserId()
         let isCurrentIdAnonymous = storage.isCurrentAppUserIdAnonymous
-        let session = sessionGeneration
-        let watcher = transactionWatcher
 
         let request = AppActorLoginRequest(
             currentAppUserId: currentId,
             newAppUserId: newAppUserId
         )
 
-        // Buffer incoming transactions during identity transition to prevent wrong-user attribution.
-        await watcher?.beginIdentityTransition(appUserId: currentId)
-
-        // reset() can run at every await below. Its wipe must win: a result from the session it
-        // ended is dropped, never written back (it would sign that user in again on the next
-        // configure()) and never applied to the session configured after it.
-        func sessionEnded() async -> AppActorError {
-            await endIdentityTransition(of: watcher)
-            return AppActorError.notConfigured
-        }
-
-        // Guarantee endIdentityTransition is called on ALL exit paths (success, error, cancellation).
         let anonymousStickyToken: String? = isCurrentIdAnonymous
             ? await experimentManager?.stickyToken(for: currentId)
             : nil
-        guard isSessionCurrent(session) else { throw await sessionEnded() }
+        try transition.check()
 
-        let loginResult: AppActorLoginResult
-        do {
-            // Wait for in-flight receipt POSTs to complete before identity transition.
-            if let processor = paymentProcessor {
-                await processor.drainAll()
-            }
-            try await flushCustomerAttributesBestEffortBeforeIdentityTransition(appUserId: currentId)
-
-            guard isSessionCurrent(session) else { throw AppActorError.notConfigured }
-            loginResult = try await client.login(request, stickyToken: anonymousStickyToken)
-        } catch {
-            // Flush buffered transactions with their captured (old) appUserId before rethrowing
-            await endIdentityTransition(of: watcher)
-            throw error
-        }
-        guard isSessionCurrent(session) else { throw await sessionEnded() }
+        try await prepareIdentityTransition(currentId, transition: transition)
+        try transition.check()
+        let loginResult = try await client.login(request, stickyToken: anonymousStickyToken)
+        try transition.check()
 
         // The previous user's caches go only now that the login succeeded; a failed one leaves
         // them as they were. They go before the switch, so nothing reads them under the new ID,
@@ -488,15 +491,20 @@ extension AppActor {
         let expManager = experimentManager
         foregroundTask?.cancel()
         await customerManager?.cancelInFlight()
+        try transition.check()
         await paymentProcessor?.clearPostedLedger(forAppUserId: currentId)
+        try transition.check()
         await etagMgr?.clear(.customer(appUserId: currentId))
+        try transition.check()
         for appUserId in Set([currentId, loginResult.appUserId]) {
             await rcManager?.clearCache(appUserId: appUserId)
+            try transition.check()
             // Always clear outgoing user's sticky token on anonymous fold or account switch;
             // keep an identified user's own token on same-user re-login, and keep target's
             // existing token unless replaced by a re-signed anonymous token below.
             let shouldClearSticky = (appUserId == currentId) && (isCurrentIdAnonymous || loginResult.appUserId != currentId)
             await expManager?.clearCache(appUserId: appUserId, clearStickyToken: shouldClearSticky)
+            try transition.check()
         }
         if isCurrentIdAnonymous, let resignedSticky = loginResult.experimentStickyToken {
             await expManager?.adoptStickyToken(
@@ -505,14 +513,14 @@ extension AppActor {
                 clearingPrevious: currentId,
                 verified: loginResult.signatureVerified
             )
+            try transition.check()
         }
-        guard isSessionCurrent(session) else { throw await sessionEnded() }
 
         // Track request_id
         storage.setLastRequestId(loginResult.requestId)
 
         // Overwrite local identity
-        paymentContext.identityGeneration &+= 1
+        transition.advance()
         storage.setAppUserId(loginResult.appUserId)
         // The server folds an anonymous user into the one logged in to and keeps its ID as an
         // alias (see foldedAnonymousAppUser, moveQueuedMutations).
@@ -540,15 +548,11 @@ extension AppActor {
         // Seed customer cache with the snapshot from login
         if let manager = customerManager {
             await manager.seedCache(info: verifiedLoginInfo, eTag: loginResult.customerETag, appUserId: loginResult.appUserId, verified: loginResult.signatureVerified)
+            try transition.check()
         }
-        guard isSessionCurrent(session) else { throw await sessionEnded() }
 
         await setCustomerInfoIfIdentityMatches(verifiedLoginInfo, expectedAppUserId: loginResult.appUserId)
-
-        // End identity transition — flush buffered transactions with their captured appUserId
-        await endIdentityTransition(of: watcher)
-
-        scheduleAutomaticProfileContextSync(appUserId: loginResult.appUserId)
+        try transition.check()
 
         Log.identity.debug("Logged in as \(String(loginResult.appUserId.prefix(8)))…")
         Log.identity.info("👤 Login complete")
@@ -568,41 +572,20 @@ extension AppActor {
     /// new local identity, while `customerInfo` is cleared immediately and will
     /// repopulate on the next explicit customer refresh or receipt-driven update.
     public func logOut() async throws {
-        guard paymentLifecycle == .configured else {
-            throw AppActorError.notConfigured
+        try await withIdentityTransition { transition, storage in
+            try await performLogout(storage: storage, transition: transition)
         }
-        guard let storage = paymentStorage else {
-            throw AppActorError.notConfigured
-        }
+    }
 
+    private func performLogout(storage: any AppActorPaymentStorage, transition: IdentityTransition) async throws {
         // Cannot logout an anonymous user — matches RevenueCat/Adapty behavior.
         // Prevents creating orphan anonymous users on the server.
         guard !isAnonymous else {
             throw AppActorError.validationError("logOut() called on an anonymous user. Use logIn() to switch identity.")
         }
 
-        // Buffer incoming transactions during identity transition
-        let session = sessionGeneration
-        let watcher = transactionWatcher
-        await watcher?.beginIdentityTransition(appUserId: storage.ensureAppUserId())
-
-        func sessionEnded() async -> AppActorError {
-            await endIdentityTransition(of: watcher)
-            return AppActorError.notConfigured
-        }
-
-        do {
-            // Wait for in-flight receipt POSTs to complete before identity transition.
-            // Prevents transaction loss when a receipt is being posted during logout.
-            if let processor = paymentProcessor {
-                await processor.drainAll()
-            }
-            try await flushCustomerAttributesBestEffortBeforeIdentityTransition(appUserId: storage.ensureAppUserId())
-        } catch {
-            await endIdentityTransition(of: watcher)
-            throw error
-        }
-        guard isSessionCurrent(session) else { throw await sessionEnded() }
+        try await prepareIdentityTransition(storage.ensureAppUserId(), transition: transition)
+        try transition.check()
 
         // Clear user-specific caches on identity switch.
         // Offerings are project-level and preserved across identity changes.
@@ -614,11 +597,15 @@ extension AppActor {
         let expManager = experimentManager
         foregroundTask?.cancel()
         await customerManager?.cancelInFlight()
+        try transition.check()
         await paymentProcessor?.clearPostedLedger(forAppUserId: currentId.isEmpty ? nil : currentId)
+        try transition.check()
         await etagMgr?.clear(.customer(appUserId: currentId))
+        try transition.check()
         await rcManager?.clearCache(appUserId: currentId)
+        try transition.check()
         await expManager?.clearCache(appUserId: currentId, clearStickyToken: true)
-        guard isSessionCurrent(session) else { throw await sessionEnded() }
+        try transition.check()
         if !currentId.isEmpty {
             storage.setAutomaticProfileContextFingerprint(nil, appUserId: currentId)
             AppActorSubscriptionStatusSyncCoordinator.clearFingerprints(storage: storage, appUserId: currentId)
@@ -632,7 +619,7 @@ extension AppActor {
         // Rotate appAccountToken for the new local identity.
         storage.clearAppAccountToken()
 
-        paymentContext.identityGeneration &+= 1
+        transition.advance()
         storage.generateAnonymousAppUserId()
 
         storage.ensureAppAccountToken()
@@ -642,13 +629,6 @@ extension AppActor {
 
         Log.identity.debug("Logged out. New anonymous ID: \(String((storage.currentAppUserId ?? "nil").prefix(8)))…")
         Log.identity.info("👤 Logout complete")
-
-        // End identity transition — flush buffered transactions with their captured appUserId
-        await endIdentityTransition(of: watcher)
-
-        if let newAppUserId = storage.currentAppUserId {
-            scheduleAutomaticProfileContextSync(appUserId: newAppUserId)
-        }
     }
 
     // MARK: - Reset
@@ -667,9 +647,21 @@ extension AppActor {
     /// This is a **stronger** reset than ``logOut()``, which only switches to an anonymous
     /// user. Use this to fully wipe SDK state (e.g. for a "Reset" button in a test app).
     public func reset() async {
-        // ── Phase 0: State transition ──
+        if let task = paymentContext.resetTask {
+            await task.value
+            return
+        }
         paymentLifecycle = .resetting
         paymentContext.resetCount &+= 1
+        let task = Task { @MainActor in
+            await self.performReset()
+            self.paymentContext.resetTask = nil
+        }
+        paymentContext.resetTask = task
+        await task.value
+    }
+
+    private func performReset() async {
 
         // ── Phase 1: Synchronous — runs before any suspension point ──
         // Remove lifecycle observers FIRST to close the race window where
@@ -716,6 +708,7 @@ extension AppActor {
         await paymentProcessor?.stop()
         transactionWatcher = nil
         paymentProcessor = nil
+        let queue = paymentQueueStore as? AppActorAtomicJSONQueueStore
         paymentQueueStore = nil
         onReceiptPipelineEvent = nil
 
@@ -774,7 +767,7 @@ extension AppActor {
         paymentContext.isForegroundMaintenanceInFlight = false
         customerAttributesManager.resetToDefaultStorage(clearQueue: true)
 
-        AppActorAtomicJSONQueueStore.deletePersistedFile()
+        queue?.deletePersistedFile()
         for legacyASAFile in ["asa_events.json", "appactor_asa_events.json"] {
             try? FileManager.default.removeItem(
                 at: AppActorAtomicJSONQueueStore.defaultDirectory.appendingPathComponent(legacyASAFile)
@@ -811,12 +804,66 @@ extension AppActor {
 }
 
 private extension AppActor {
-    /// Ends the identity transition begun on `watcher`, unless reset() has replaced it since:
-    /// the next session's watcher may be in another logIn's transition. The replaced watcher's
-    /// buffered transactions are unfinished, so the next configure()'s sweep posts them.
-    func endIdentityTransition(of watcher: AppActorTransactionWatcher?) async {
-        guard let watcher, watcher === transactionWatcher else { return }
-        await watcher.endIdentityTransition()
+    @MainActor
+    final class IdentityTransition {
+        private unowned let sdk: AppActor
+        private let session: UInt64
+        private var identity: UInt64
+
+        init(_ sdk: AppActor) {
+            self.sdk = sdk
+            session = sdk.sessionGeneration
+            identity = sdk.paymentContext.identityGeneration
+        }
+
+        func check() throws {
+            guard sdk.isSessionCurrent(session) else { throw AppActorError.notConfigured }
+            guard sdk.paymentContext.identityGeneration == identity else {
+                throw AppActorError.stateChangedDuringOperation
+            }
+        }
+
+        func advance() {
+            sdk.paymentContext.identityGeneration &+= 1
+            identity = sdk.paymentContext.identityGeneration
+        }
+    }
+
+    func withIdentityTransition<Result>(
+        _ operation: (IdentityTransition, any AppActorPaymentStorage) async throws -> Result
+    ) async throws -> Result {
+        guard paymentLifecycle == .configured else { throw AppActorError.notConfigured }
+        let session = sessionGeneration
+        let gate = paymentContext.identityGate
+        try await gate.acquire()
+        defer { gate.release() }
+        try Task.checkCancellation()
+        guard isSessionCurrent(session), let storage = paymentStorage else { throw AppActorError.notConfigured }
+
+        // Read the identity after acquiring the gate: the previous login may have changed it.
+        let transition = IdentityTransition(self)
+        let watcher = transactionWatcher
+        await watcher?.beginIdentityTransition(appUserId: storage.ensureAppUserId())
+        let result: Result
+        do {
+            try transition.check()
+            result = try await operation(transition, storage)
+            try transition.check()
+        } catch {
+            if watcher === transactionWatcher { await watcher?.endIdentityTransition() }
+            throw error
+        }
+        await watcher?.endIdentityTransition()
+        try transition.check()
+        if let id = storage.currentAppUserId { scheduleAutomaticProfileContextSync(appUserId: id) }
+        return result
+    }
+
+    func prepareIdentityTransition(_ currentId: String, transition: IdentityTransition) async throws {
+        await paymentProcessor?.drainAll()
+        try transition.check()
+        try await flushCustomerAttributesBestEffortBeforeIdentityTransition(appUserId: currentId)
+        try transition.check()
     }
 
     func flushCustomerAttributesBestEffortBeforeIdentityTransition(appUserId: String) async throws {

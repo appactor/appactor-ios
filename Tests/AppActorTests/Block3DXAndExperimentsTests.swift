@@ -607,7 +607,8 @@ final class Block3DXAndExperimentsTests: XCTestCase {
         let normalizedVersion = (trimmedVersion?.isEmpty == false) ? trimmedVersion : nil
         let normalizedCountry = Locale.current.region?.identifier.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
 
-        let diskStore = AppActorCacheDiskStore()
+        let project = AppActorProjectStorage.open(base: AppActorUserDefaultsPaymentStorage(), apiKey: "pk_test_warm_exp")
+        let diskStore = AppActorCacheDiskStore(directory: project.projectDirectory(root: nil)?.appendingPathComponent("http-cache-v2"))
         let warmETagMgr = AppActorETagManager(diskStore: diskStore)
         await warmETagMgr.storeFresh(
             seededBatch,

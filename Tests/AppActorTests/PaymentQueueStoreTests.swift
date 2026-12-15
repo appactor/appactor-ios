@@ -7,6 +7,21 @@ import XCTest
 /// store. The in-memory mock (`InMemoryPaymentQueueStore`) has `purgeExpiredLedgerEntries`
 /// as a no-op, so RCPT-07 ledger pruning tests MUST use this class with a temp directory.
 final class PaymentQueueStoreTests: XCTestCase {
+    func testQueueExcludedFromBackupOnEveryAtomicReplacementAndUpgrade() throws {
+        let url = tempDir.appendingPathComponent("payment_queue.json")
+        for key in ["first", "replacement"] {
+            store.markPosted(key: key)
+            XCTAssertEqual(try url.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup, true)
+        }
+        var legacy = url
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = false
+        try legacy.setResourceValues(values)
+        store = AppActorAtomicJSONQueueStore(directory: tempDir)
+        XCTAssertTrue(store.isPosted(key: "first"))
+        XCTAssertEqual(try url.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup, true)
+    }
+
 
     private var tempDir: URL!
     private var store: AppActorAtomicJSONQueueStore!

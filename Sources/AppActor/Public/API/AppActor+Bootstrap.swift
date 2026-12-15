@@ -142,8 +142,9 @@ extension AppActor {
                fold.anonymousId == receiptContext.appUserId, fold.into == currentAppUserId {
                 do {
                     let refreshed = try await manager.getCustomerInfo(appUserId: currentAppUserId, forceRefresh: true)
+                    guard customerManager === manager else { return }
                     await setCustomerInfoIfIdentityMatches(refreshed, expectedAppUserId: currentAppUserId)
-                    if paymentStorage?.currentAppUserId == currentAppUserId {
+                    if customerManager === manager, paymentStorage?.currentAppUserId == currentAppUserId {
                         resolveDeferredPurchase(receiptContext, info: refreshed)
                     }
                     return
@@ -160,7 +161,9 @@ extension AppActor {
             appUserId: currentAppUserId,
             verified: info.verification == .verified
         )
+        guard customerManager === manager else { return }
         await setCustomerInfoIfIdentityMatches(info, expectedAppUserId: currentAppUserId)
+        guard customerManager === manager, paymentStorage?.currentAppUserId == currentAppUserId else { return }
         resolveDeferredPurchase(receiptContext, info: info)
     }
 
@@ -176,15 +179,18 @@ extension AppActor {
     }
 
     func wireReceiptCustomerInfoUpdateHandler() async {
+        let session = sessionGeneration
         if let processor = self.paymentProcessor {
             await processor.setCustomerInfoUpdateHandler { [weak self] info, receiptContext in
                 Task { @MainActor [weak self] in
-                    await self?.handleReceiptCustomerInfoUpdate(info, receiptContext: receiptContext)
+                    guard let self, self.isSessionCurrent(session) else { return }
+                    await self.handleReceiptCustomerInfoUpdate(info, receiptContext: receiptContext)
                 }
             }
             await processor.setRevokedTransactionHandler { [weak self] in
                 Task { @MainActor [weak self] in
-                    await self?.refreshCustomerInfoAfterRevocation()
+                    guard let self, self.isSessionCurrent(session) else { return }
+                    await self.refreshCustomerInfoAfterRevocation()
                 }
             }
         }
@@ -196,7 +202,8 @@ extension AppActor {
         guard paymentLifecycle == .configured,
               let manager = customerManager,
               let appUserId = paymentStorage?.currentAppUserId,
-              let info = try? await manager.getCustomerInfo(appUserId: appUserId, forceRefresh: true) else { return }
+              let info = try? await manager.getCustomerInfo(appUserId: appUserId, forceRefresh: true),
+              customerManager === manager else { return }
         await setCustomerInfoIfIdentityMatches(info, expectedAppUserId: appUserId)
     }
 
