@@ -221,7 +221,7 @@ public struct AppActorAttribution: Sendable, Equatable, Codable {
         self.creativeName = creativeName
         self.keywordId = keywordId
         self.network = provider
-        self.source = providerName
+        self.source = nil
         self.medium = nil
         self.campaign = campaignName
         self.adGroup = adGroupName
@@ -351,7 +351,7 @@ public struct AppActorAttribution: Sendable, Equatable, Codable {
         self.creativeName = creativeName
         self.keywordId = try decode(.keywordId, .keywordId)
         self.network = try decode(.network, .network)
-        self.source = try decode(.source, .source) ?? providerName
+        self.source = try decode(.source, .source)
         self.medium = try decode(.medium, .medium)
         self.campaign = try decode(.campaign, .campaign) ?? campaignName
         self.adGroup = try decode(.adGroup, .adGroup) ?? adGroupName
@@ -374,16 +374,16 @@ public struct AppActorAttribution: Sendable, Equatable, Codable {
         try container.encodeIfPresent(source, forKey: .source)
         try container.encodeIfPresent(campaignId, forKey: .campaignId)
         try container.encodeIfPresent(campaignName ?? campaign, forKey: .campaignName)
-        try container.encodeIfPresent(campaign, forKey: .campaign)
+        try container.encodeIfPresent(campaign ?? campaignName, forKey: .campaign)
         try container.encodeIfPresent(adGroupId, forKey: .adGroupId)
         try container.encodeIfPresent(adGroupName ?? adGroup, forKey: .adGroupName)
-        try container.encodeIfPresent(adGroup, forKey: .adGroup)
+        try container.encodeIfPresent(adGroup ?? adGroupName, forKey: .adGroup)
         try container.encodeIfPresent(adId, forKey: .adId)
         try container.encodeIfPresent(adName ?? ad, forKey: .adName)
-        try container.encodeIfPresent(ad, forKey: .ad)
+        try container.encodeIfPresent(ad ?? adName, forKey: .ad)
         try container.encodeIfPresent(creativeId, forKey: .creativeId)
         try container.encodeIfPresent(creativeName ?? creative, forKey: .creativeName)
-        try container.encodeIfPresent(creative, forKey: .creative)
+        try container.encodeIfPresent(creative ?? creativeName, forKey: .creative)
         try container.encodeIfPresent(keywordId, forKey: .keywordId)
         try container.encodeIfPresent(keyword, forKey: .keyword)
         try container.encodeIfPresent(attributedAt, forKey: .attributedAt)

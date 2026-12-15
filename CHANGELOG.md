@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.7
+
+- Scope pending attribute/attribution/identifier queues and profile fingerprints by API key hash so cold starts with a different project key never leak prior project queues (`P1-08`).
+- Stop copying `providerName` into `source` and align all attribution field length validations with API limits (`P2-14`).
+- Capture target user ID, session generation, and identity generation before `await Storefront.current` in `collectDeviceIdentifiers()` to eliminate account-switch race conditions (`P2-15`).
+- Seed `asaInstallDate` eagerly during initial `configure()` so delayed Apple Search Ads activation preserves the true install timestamp (`P2-16`).
+- Use `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly` for the physical-device ASA Keychain marker (`first_install_on_device`) with in-place migration while keeping `first_install_on_account` iCloud-syncable (`P2-17`).
+
 ## 0.3.6
 
 - Simplify `PrivacyInfo.xcprivacy` to match actual default SDK behavior (declaring `NSPrivacyCollectedDataTypePurchaseHistory` with `Linked: false`, `Tracking: false`, `Purpose: AppFunctionality`, plus `UserDefaults` `CA92.1`), removing over-declared opt-in categories (`Name`, `EmailAddress`, `PhoneNumber`, `AdvertisingData`, `DeviceID`, `UserID`, `OtherDataTypes`).

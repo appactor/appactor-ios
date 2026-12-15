@@ -10,16 +10,20 @@ final class AppActorCustomerAttributesManager: @unchecked Sendable {
     private var generation: UInt64 = 0
     private var flushes: [String: Task<Void, Error>] = [:]
     let trackingStatus: @Sendable () -> String?
+    // Writes made before configure belong to this launch only. Never import an
+    // ownerless queue from an earlier launch into the first configured project.
+    private var staged: PendingState?
     private var storage: any AppActorPaymentStorage
     private var client: (any AppActorPaymentClientProtocol)?
 
     init(
-        storage: any AppActorPaymentStorage = AppActorUserDefaultsPaymentStorage(),
+        storage: (any AppActorPaymentStorage)? = nil,
         client: (any AppActorPaymentClientProtocol)? = nil,
         trackingStatus: @escaping @Sendable () -> String? = { TrackingAuthorization.status }
     ) {
         self.trackingStatus = trackingStatus
-        self.storage = storage
+        self.storage = storage ?? AppActorUserDefaultsPaymentStorage()
+        staged = storage == nil ? PendingState() : nil
         self.client = client
     }
 
@@ -27,10 +31,26 @@ final class AppActorCustomerAttributesManager: @unchecked Sendable {
         storage: any AppActorPaymentStorage,
         client: (any AppActorPaymentClientProtocol)?
     ) {
-        lock.withLock {
+        let tasks = lock.withLock {
+            let tasks = invalidateFlushesLocked()
             self.storage = storage
             self.client = client
+            // Configuration has now resolved the current identity. Never send preconfigure
+            // writes for a different, previously stored account in this project.
+            let pending = staged
+            staged = nil
+            if let user = storage.currentAppUserId, let writes = pending?.buckets[user] {
+                var state = loadState(from: storage)
+                var bucket = state.buckets[user] ?? PendingBucket()
+                bucket.applyStaged(writes)
+                if writes.attribution != nil { state.deliveredAttributionUserIds.remove(user) }
+                state.update(bucket, for: user)
+                trimQueuedUsers(&state, preserving: user)
+                saveState(state, to: storage)
+            }
+            return tasks
         }
+        tasks.forEach { $0.cancel() }
     }
 
     func cancelInFlight() {
@@ -55,6 +75,7 @@ final class AppActorCustomerAttributesManager: @unchecked Sendable {
                 defaultStorage.remove(forKey: AppActorPaymentStorageKey.customerAttributesQueue)
             }
             storage = defaultStorage
+            staged = PendingState()
             client = nil
             return tasks
         }
@@ -484,6 +505,7 @@ final class AppActorCustomerAttributesManager: @unchecked Sendable {
     }
 
     private func loadState(from storage: any AppActorPaymentStorage) -> PendingState {
+        if let staged { return staged }
         guard let raw = storage.string(forKey: AppActorPaymentStorageKey.customerAttributesQueue),
               let data = raw.data(using: .utf8),
               let state = try? Self.makeDecoder().decode(PendingState.self, from: data) else {
@@ -495,6 +517,10 @@ final class AppActorCustomerAttributesManager: @unchecked Sendable {
     private func saveState(_ state: PendingState, to storage: any AppActorPaymentStorage) {
         var state = state
         state.pruneDeliveredAttributionUserIdsIfNeeded()
+        if staged != nil {
+            staged = state
+            return
+        }
         guard !state.isEmpty else {
             storage.remove(forKey: AppActorPaymentStorageKey.customerAttributesQueue)
             return
@@ -649,6 +675,39 @@ extension AppActorCustomerAttributesManager {
             unsetIntegrationIdentifierKeys = try container.decodeIfPresent([String].self, forKey: .unsetIntegrationIdentifierKeys) ?? []
             attribution = try container.decodeIfPresent(AppActorAttribution.self, forKey: .attribution)
             updatedAt = try container.decodeIfPresent(Date.self, forKey: .updatedAt) ?? Date()
+        }
+
+        // Both queues are independently bounded. When merging, reserve space for
+        // consent and IDFA deletions before ordinary deletes and new values.
+        mutating func applyStaged(_ newer: PendingBucket) {
+            queue(attributes: newer.attributes, unsetKeys: newer.unsetAttributeKeys)
+            queue(integrationIdentifiers: newer.integrationIdentifiers, unsetKeys: newer.unsetIntegrationIdentifierKeys)
+            if let attribution = newer.attribution { self.attribution = attribution }
+            updatedAt = newer.updatedAt
+            Self.limit(&attributes, unsets: &unsetAttributeKeys, newer: newer.attributes,
+                       max: AppActorCustomerAttributesManager.maxQueuedAttributesPerUser)
+            Self.limit(&integrationIdentifiers, unsets: &unsetIntegrationIdentifierKeys, newer: newer.integrationIdentifiers,
+                       max: AppActorCustomerAttributesManager.maxQueuedIntegrationIdentifiersPerUser)
+        }
+
+        private static func limit<Value>(
+            _ values: inout [String: Value], unsets: inout [String], newer: [String: Value], max: Int
+        ) {
+            guard values.count + unsets.count > max else { return }
+            let consent: Set<String> = [
+                AppActorAttributeKey.attConsentStatus, AppActorAttributeKey.tcString,
+                AppActorAttributeKey.adUserData, AppActorAttributeKey.adPersonalization
+            ]
+            let protectedDeletes = unsets.reversed().filter {
+                consent.contains($0) || $0 == AppActorAttributeKey.idfa || TrackingAuthorization.isIDFA($0)
+            }
+            var keep = Set(protectedDeletes.prefix(max))
+            for key in values.keys.sorted() where keep.count < max && consent.contains(key) { keep.insert(key) }
+            for key in unsets.reversed() where keep.count < max { keep.insert(key) }
+            for key in newer.keys.sorted() where keep.count < max { keep.insert(key) }
+            for key in values.keys.sorted() where keep.count < max { keep.insert(key) }
+            unsets.removeAll { !keep.contains($0) }
+            values = values.filter { keep.contains($0.key) }
         }
 
         mutating func queue(attributes: [String: AppActorAttributeValue], unsetKeys: [String]) {

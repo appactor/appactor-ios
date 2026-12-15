@@ -18,6 +18,117 @@ final class PaymentStorageTests: XCTestCase {
         super.tearDown()
     }
 
+    func testColdLaunchUsesOnlyItsProjectQueueAndDeliveryFingerprints() async throws {
+        let client = MockPaymentClient()
+        let orphan = AppActorCustomerAttributesManager(storage: storage)
+        try orphan.enqueueAttributes(appUserId: "ownerless", attributes: ["tier": "legacy"])
+        let first = AppActorAttributeScopedStorage(base: storage, apiKey: "pk_first")
+        XCTAssertNil(storage.string(forKey: AppActorPaymentStorageKey.customerAttributesQueue))
+        let a = AppActorCustomerAttributesManager(storage: first)
+        try a.enqueueAttributes(appUserId: "same", attributes: ["tier": "private"])
+        try a.enqueueIntegrationIdentifier(appUserId: "same", key: "gclid", value: "private-click")
+        try a.enqueueAttribution(appUserId: "same", attribution: AppActorAttribution(provider: "custom"))
+        first.setAutomaticProfileContextFingerprint("profile-a", appUserId: "same")
+        let device = AppActorPaymentStorageKey.deviceIdentifiersFingerprintPrefix + "same"
+        first.set("device-a", forKey: device)
+
+        func reopen(_ key: String) -> AppActorAttributeScopedStorage {
+            AppActorAttributeScopedStorage(base: AppActorUserDefaultsPaymentStorage(defaults: defaults), apiKey: key)
+        }
+        let second = reopen("pk_second")
+        let b = AppActorCustomerAttributesManager(storage: second, client: client)
+        XCTAssertTrue(b.pendingUserIds().isEmpty)
+        XCTAssertNil(second.automaticProfileContextFingerprint(appUserId: "same"))
+        XCTAssertNil(second.string(forKey: device))
+        try await b.flush(appUserId: "same")
+        XCTAssertTrue(client.patchAttributesCalls.isEmpty)
+        XCTAssertTrue(client.patchIntegrationIdentifiersCalls.isEmpty)
+        XCTAssertTrue(client.patchAttributionCalls.isEmpty)
+        b.resetToDefaultStorage(clearQueue: true)
+        let again = reopen("pk_first")
+        let relaunched = AppActorCustomerAttributesManager(storage: again, client: client)
+        XCTAssertEqual(relaunched.pendingUserIds(), ["same"])
+        XCTAssertEqual(again.automaticProfileContextFingerprint(appUserId: "same"), "profile-a")
+        XCTAssertEqual(again.string(forKey: device), "device-a")
+        XCTAssertFalse(defaults.dictionaryRepresentation().keys.contains { $0.contains("pk_first") })
+        try await relaunched.flush(appUserId: "same")
+        XCTAssertEqual(client.patchAttributesCalls.first?.request.attributes["tier"], .string("private"))
+        XCTAssertEqual(client.patchIntegrationIdentifiersCalls.first?.request.integrationIdentifiers["gclid"], "private-click")
+        XCTAssertEqual(client.patchAttributionCalls.first?.request.attribution.provider, "custom")
+    }
+
+    func testPreconfigureWritesAreStagedOnlyForThisLaunch() throws {
+        storage.setAppUserId("same")
+        let manager = AppActorCustomerAttributesManager()
+        try manager.enqueueAttributes(appUserId: "same", attributes: ["new": "staged"])
+        let first = AppActorAttributeScopedStorage(base: storage, apiKey: "pk_first")
+        let queued = AppActorCustomerAttributesManager(storage: first)
+        try queued.enqueueAttributes(appUserId: "same", attributes: ["old": "offline"])
+        manager.updateDependencies(storage: first, client: MockPaymentClient())
+        XCTAssertEqual(manager.pendingBucket(appUserId: "same")?.attributes, ["old": "offline", "new": "staged"])
+        let second = AppActorAttributeScopedStorage(base: storage, apiKey: "pk_second")
+        manager.updateDependencies(storage: second, client: MockPaymentClient())
+        XCTAssertTrue(manager.pendingUserIds().isEmpty)
+    }
+
+    func testStagedWritesCannotFollowAStoredIdentityToAnotherAccount() async throws {
+        let manager = AppActorCustomerAttributesManager()
+        let client = MockPaymentClient()
+        try manager.enqueueIntegrationIdentifier(appUserId: "alice", key: "gclid", value: "private")
+        storage.setAppUserId("bob")
+        let second = AppActorAttributeScopedStorage(base: storage, apiKey: "pk_second")
+        manager.updateDependencies(storage: second, client: client)
+        XCTAssertTrue(manager.pendingUserIds().isEmpty)
+        for id in ["alice", "bob"] { try await manager.flush(appUserId: id) }
+        XCTAssertTrue(client.patchIntegrationIdentifiersCalls.isEmpty)
+    }
+
+    func testStagedAndOfflineQueuesMergeWithinCapsRetainingConsentAndDeletes() throws {
+        storage.setAppUserId("same")
+        let project = AppActorAttributeScopedStorage(base: storage, apiKey: "pk_full")
+        let queued = AppActorCustomerAttributesManager(storage: project)
+        let full = Dictionary(uniqueKeysWithValues: (0..<100).map { ("field_\($0)", AppActorAttributeValue.bool(false)) })
+        try queued.enqueueAttributes(appUserId: "same", attributes: full)
+        for index in 0..<50 {
+            try queued.enqueueIntegrationIdentifier(appUserId: "same", key: "id_\(index)", value: "v")
+        }
+        let manager = AppActorCustomerAttributesManager()
+        try manager.enqueueAttributes(appUserId: "same", attributes: [AppActorAttributeKey.adUserData: .bool(false)])
+        try manager.unsetIntegrationIdentifier(appUserId: "same", key: "idfa")
+        try manager.enqueueIntegrationIdentifier(appUserId: "same", key: "gclid", value: "new")
+        manager.updateDependencies(storage: project, client: MockPaymentClient())
+        let bucket = try XCTUnwrap(manager.pendingBucket(appUserId: "same"))
+        XCTAssertEqual(bucket.attributes.count, 100)
+        XCTAssertEqual(bucket.attributes[AppActorAttributeKey.adUserData], .bool(false))
+        XCTAssertEqual(bucket.integrationIdentifiers.count, 49)
+        XCTAssertEqual(bucket.unsetIntegrationIdentifierKeys, ["idfa"])
+        XCTAssertEqual(bucket.integrationIdentifiers["gclid"], "new")
+        try manager.enqueueIntegrationIdentifier(appUserId: "same", key: "gclid", value: "updated")
+    }
+
+    func testFullDeleteQueuesKeepConsentWithdrawalAndOlderIDFADeletes() throws {
+        storage.setAppUserId("same")
+        let project = AppActorAttributeScopedStorage(base: storage, apiKey: "pk_deletes")
+        let queued = AppActorCustomerAttributesManager(storage: project)
+        let keys = [AppActorAttributeKey.idfa] + (0..<99).map { "field_\($0)" }
+        try queued.enqueueAttributes(appUserId: "same", attributes: [:], unsetKeys: keys)
+        try queued.unsetIntegrationIdentifier(appUserId: "same", key: "ios_ifa")
+        let manager = AppActorCustomerAttributesManager()
+        try manager.enqueueAttributes(
+            appUserId: "same", attributes: [AppActorAttributeKey.adUserData: .bool(false)], unsetKeys: ["new"]
+        )
+        for index in 0..<50 {
+            try manager.unsetIntegrationIdentifier(appUserId: "same", key: "id_\(index)")
+        }
+        manager.updateDependencies(storage: project, client: MockPaymentClient())
+        let bucket = try XCTUnwrap(manager.pendingBucket(appUserId: "same"))
+        XCTAssertEqual(bucket.attributes[AppActorAttributeKey.adUserData], .bool(false))
+        XCTAssertEqual(bucket.unsetAttributeKeys.count, 99)
+        XCTAssertTrue(bucket.unsetAttributeKeys.contains(AppActorAttributeKey.idfa))
+        XCTAssertEqual(bucket.unsetIntegrationIdentifierKeys.count, 50)
+        XCTAssertTrue(bucket.unsetIntegrationIdentifierKeys.contains("ios_ifa"))
+    }
+
     // MARK: - App User ID
 
     func testCurrentAppUserIdIsNilInitially() {

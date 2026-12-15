@@ -1,4 +1,5 @@
 import XCTest
+import Security
 @testable import AppActor
 
 /// Tests for `enableAppleSearchAdsTracking()` guard clauses and lifecycle.
@@ -88,6 +89,73 @@ final class ASAEnableTests: XCTestCase {
 
         XCTAssertNotNil(appactor.asaManager)
         XCTAssertNotNil(appactor.asaTask)
+    }
+
+    func testLateASAActivationUsesFirstConfigurationDateBeforePurchase() async throws {
+        let config = AppActorPaymentConfiguration(apiKey: "pk_asa_delayed")
+        appactor.configureForTesting(config: config, client: mockClient, storage: storage)
+        let key = AppActorPaymentStorageKey.asaInstallDate
+        let initial = try XCTUnwrap(storage.string(forKey: key))
+        let purchase = Date()
+        XCTAssertLessThanOrEqual(try XCTUnwrap(ISO8601DateFormatter().date(from: initial)), purchase)
+        try await Task.sleep(nanoseconds: 1_050_000_000)
+        appactor.configureForTesting(config: config, client: mockClient, storage: storage)
+        try appactor.enableAppleSearchAdsTracking()
+        appactor.asaTask?.cancel()
+        XCTAssertEqual(storage.string(forKey: key), initial)
+        let manager = AppActorASAManager(
+            client: mockClient, storage: storage, tokenProvider: MockASATokenProvider(),
+            options: .init(), sdkVersion: "test",
+            keychain: .init(firstInstallOnDevice: { true }, firstInstallOnAccount: { true }, markAttributionCompleted: {})
+        )
+        _ = await manager.performAttributionIfNeeded()
+        XCTAssertEqual(mockClient.attributionCalls.first?.installDate, initial)
+    }
+
+    func testASAKeychainAddsDeviceOnlyAndSyncableAccountMarkers() {
+        for syncable in [false, true] {
+            var added = false
+            let keychain = AppActorASAKeychainHelper.Keychain(add: { query in
+                added = true
+                let expected = syncable ? kSecAttrAccessibleAfterFirstUnlock : kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+                XCTAssertEqual(query[kSecAttrAccessible as String] as? String, expected as String)
+                XCTAssertEqual(query[kSecAttrSynchronizable as String] as? Bool ?? false, syncable)
+                return errSecSuccess
+            })
+            AppActorASAKeychainHelper.storeBool(false, forKey: "marker", syncable: syncable, keychain: keychain)
+            XCTAssertTrue(added)
+        }
+    }
+
+    func testExistingDeviceMarkerIsReadableAndMigratesInPlace() {
+        let accessible = kSecAttrAccessible as String
+        let data = kSecValueData as String
+        var item: [String: AnyObject] = [
+            accessible: kSecAttrAccessibleAfterFirstUnlock,
+            data: Data("false".utf8) as AnyObject
+        ]
+        let keychain = AppActorASAKeychainHelper.Keychain(
+            add: { _ in errSecDuplicateItem },
+            update: { match, changes in
+                XCTAssertNil(match[accessible])
+                XCTAssertNil(match[data])
+                item.merge(changes) { _, new in new }
+                return errSecSuccess
+            },
+            read: { query in
+                XCTAssertNil(query[accessible])
+                XCTAssertEqual(query[kSecReturnData as String] as? Bool, true)
+                XCTAssertEqual(query[kSecReturnAttributes as String] as? Bool, true)
+                return item
+            }
+        )
+        let key = "first_install_on_device"
+        XCTAssertEqual(AppActorASAKeychainHelper.boolValue(forKey: key, syncable: false, keychain: keychain), false)
+        XCTAssertEqual(item[accessible] as? String, kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly as String)
+        item[accessible] = kSecAttrAccessibleAfterFirstUnlock
+        AppActorASAKeychainHelper.storeBool(true, forKey: key, syncable: false, keychain: keychain)
+        XCTAssertEqual(item[accessible] as? String, kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly as String)
+        XCTAssertEqual(AppActorASAKeychainHelper.boolValue(forKey: key, syncable: false, keychain: keychain), true)
     }
 
     // MARK: - Options Propagation & Compatibility

@@ -18,13 +18,14 @@ extension AppActor {
         silentSyncFetcher: (any AppActorStoreKitSilentSyncFetcherProtocol)? = nil
     ) {
         paymentLifecycle = .configured
+        let storage = AppActorAttributeScopedStorage(base: storage, apiKey: config.apiKey)
+        _ = storage.asaInstallDate
         let etagManager = etagManager ?? AppActorETagManager()
         self.paymentETagManager = etagManager
 
         self.paymentConfig = config
         self.paymentStorage = storage
         self.paymentClient = client
-        self.customerAttributesManager.updateDependencies(storage: storage, client: client)
         self.offeringsManager = offeringsManager ?? AppActorOfferingsManager(client: client, etagManager: etagManager)
         self.paymentOfferings = nil
         self.remoteConfigManager = remoteConfigManager ?? AppActorRemoteConfigManager(client: client, etagManager: etagManager)
@@ -60,6 +61,7 @@ extension AppActor {
 
         // Tests skip bootstrap, so eagerly establish the local identity now.
         _ = storage.resolveAppUserId(explicit: config.appUserId)
+        self.customerAttributesManager.updateDependencies(storage: storage, client: client)
         storage.ensureAppAccountToken()
         storage.clearLegacyIdentityState()
         self.isBootstrapComplete = true

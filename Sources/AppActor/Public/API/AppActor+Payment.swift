@@ -125,7 +125,8 @@ extension AppActor {
             AppActorLogger.level = paymentLevel
         }
 
-        let storage = AppActorUserDefaultsPaymentStorage()
+        let storage = AppActorAttributeScopedStorage(base: AppActorUserDefaultsPaymentStorage(), apiKey: config.apiKey)
+        _ = storage.asaInstallDate
         let client: any AppActorPaymentClientProtocol = testClient ?? AppActorPaymentClient(
             baseURL: config.baseURL,
             apiKey: config.apiKey,
@@ -135,7 +136,6 @@ extension AppActor {
         self.paymentConfig = config
         self.paymentStorage = storage
         self.paymentClient = client
-        self.customerAttributesManager.updateDependencies(storage: storage, client: client)
 
         // Centralized ETag + response cache manager (shared by all managers).
         // Passes the verification mode so cached entries track whether they were
@@ -189,6 +189,7 @@ extension AppActor {
         // returns with appUserId/isAnonymous immediately usable.
         let previousAppUserId = storage.currentAppUserId
         storage.resolveAppUserId(explicit: config.appUserId)
+        self.customerAttributesManager.updateDependencies(storage: storage, client: client)
         // A cancelled startup reverts without clearing what its session published, which a retry
         // for the same user keeps. Another user must not see it, nor have their launch seed
         // skipped or their caches cleared against the previous user's entitlements. The published
@@ -511,6 +512,7 @@ extension AppActor {
         storage.setLastRequestId(loginResult.requestId)
 
         // Overwrite local identity
+        paymentContext.identityGeneration &+= 1
         storage.setAppUserId(loginResult.appUserId)
         // The server folds an anonymous user into the one logged in to and keeps its ID as an
         // alias (see foldedAnonymousAppUser, moveQueuedMutations).
@@ -630,6 +632,7 @@ extension AppActor {
         // Rotate appAccountToken for the new local identity.
         storage.clearAppAccountToken()
 
+        paymentContext.identityGeneration &+= 1
         storage.generateAnonymousAppUserId()
 
         storage.ensureAppAccountToken()

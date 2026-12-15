@@ -78,7 +78,8 @@ extension AppActor {
     /// The host app remains responsible for
     /// its App Store privacy disclosure when it opts in to identifier collection.
     public func collectDeviceIdentifiers() async throws {
-        try await collectSystemProfileContext(includeDeviceIdentifiers: true)
+        let target = try attributesAppUserId()
+        try await collectSystemProfileContext(includeDeviceIdentifiers: true, targetAppUserId: target)
     }
 
     func collectAutomaticProfileContext() async throws {
@@ -88,17 +89,22 @@ extension AppActor {
     func collectAutomaticProfileContextIfCurrent(appUserId: String) async throws {
         try await collectSystemProfileContext(
             includeDeviceIdentifiers: false,
-            targetAppUserId: appUserId,
-            requireCurrentIdentity: true
+            targetAppUserId: appUserId
         )
     }
 
     private func collectSystemProfileContext(
         includeDeviceIdentifiers: Bool,
-        targetAppUserId: String? = nil,
-        requireCurrentIdentity: Bool = false
+        targetAppUserId: String? = nil
     ) async throws {
         let session = sessionGeneration
+        let identity = paymentContext.identityGeneration
+        let effectiveAppUserId = try targetAppUserId ?? attributesAppUserId()
+        func isCurrent() -> Bool {
+            isSessionCurrent(session) && paymentContext.identityGeneration == identity &&
+                paymentStorage?.currentAppUserId == effectiveAppUserId
+        }
+        guard isCurrent() else { return }
         var attributes: [String: AppActorAttributeValue] = [:]
 
         attributes[AppActorAttributeKey.sdkVersion] = .string(AppActorSDK.version)
@@ -137,11 +143,11 @@ extension AppActor {
         if let localeCountry = Self.localeCountryCode {
             attributes[AppActorAttributeKey.localeCountry] = .string(localeCountry)
         }
-        if let storefrontCountry = await Self.currentStorefrontCountryCode() {
+        if let storefrontCountry = await paymentContext.storefrontCountryProvider() {
             attributes[AppActorAttributeKey.storefrontCountry] = .string(storefrontCountry)
         }
         try Task.checkCancellation()
-        guard !requireCurrentIdentity || isSessionCurrent(session) else { return }
+        guard isCurrent() else { return }
         let consent = customerAttributesManager.trackingStatus()
         if let idfa = Self.authorizedIDFA(optedIn: includeDeviceIdentifiers, consent: consent, read: Self.readIDFA) {
             attributes[AppActorAttributeKey.idfa] = .string(idfa)
@@ -162,11 +168,6 @@ extension AppActor {
         }
         try validateAttributes(attributes, allowReserved: true)
 
-        let effectiveAppUserId = try targetAppUserId ?? attributesAppUserId()
-        if requireCurrentIdentity, paymentStorage?.currentAppUserId != effectiveAppUserId {
-            return
-        }
-
         // Keep explicit and automatic payloads separate. Only the former can include device IDs.
         let fingerprint = Self.profileContextFingerprint(attributes)
         let deviceKey = AppActorPaymentStorageKey.deviceIdentifiersFingerprintPrefix + effectiveAppUserId
@@ -180,6 +181,7 @@ extension AppActor {
             return
         }
 
+        guard isCurrent() else { return }
         try customerAttributesManager.enqueueAttributes(
             appUserId: effectiveAppUserId,
             attributes: attributes
@@ -190,7 +192,7 @@ extension AppActor {
         // not merely "flush didn't throw" — `flush` swallows transient errors and leaves the
         // bucket queued, so a transient failure must re-send on the next launch.
         try Task.checkCancellation()
-        guard session == sessionGeneration, customerAttributesManager.trackingStatus() == consent else { return }
+        guard isCurrent(), customerAttributesManager.trackingStatus() == consent else { return }
         if customerAttributesManager.pendingBucket(appUserId: effectiveAppUserId)?.isEmpty ?? true {
             paymentStorage?.setAutomaticProfileContextFingerprint(automaticFingerprint, appUserId: effectiveAppUserId)
             if includeDeviceIdentifiers { paymentStorage?.set(fingerprint, forKey: deviceKey) }
@@ -384,36 +386,44 @@ extension AppActor {
             try AppActorAttributeKey.validateCustom(key)
             try AppActorAttributeKey.validateValue(value, key: key)
         }
-        if let provider = attribution.provider {
-            try AppActorAttributeKey.validateAttributionString(provider, field: "provider", maxBytes: 64)
-        } else {
+        guard let provider = attribution.provider else {
             throw AppActorError.validationError("Attribution provider is required.")
         }
-        let values: [(String, String?)] = [
-            ("status", attribution.status),
-            ("provider_name", attribution.providerName),
-            ("campaign_id", attribution.campaignId),
-            ("campaign_name", attribution.campaignName),
-            ("ad_group_id", attribution.adGroupId),
-            ("ad_group_name", attribution.adGroupName),
-            ("ad_id", attribution.adId),
-            ("ad_name", attribution.adName),
-            ("creative_id", attribution.creativeId),
-            ("creative_name", attribution.creativeName),
-            ("keyword_id", attribution.keywordId),
-            ("network", attribution.network),
-            ("source", attribution.source),
-            ("medium", attribution.medium),
-            ("campaign", attribution.campaign),
-            ("ad_group", attribution.adGroup),
-            ("ad", attribution.ad),
-            ("keyword", attribution.keyword),
-            ("creative", attribution.creative),
-            ("click_id", attribution.clickId),
-            ("attributed_at", attribution.attributedAt),
+        // The parser uses network, then provider, when source is absent. JavaScript
+        // measures all normalized string fields in UTF-16 code units.
+        let values: [(String, String?, Int)] = [
+            ("provider", provider, attribution.source == nil && (attribution.network ?? provider) == provider ? 64 : 120),
+            ("status", attribution.status, 64),
+            ("provider_name", attribution.providerName, 120),
+            ("campaign_id", attribution.campaignId, 120),
+            ("campaign_name", attribution.campaignName, 255),
+            ("ad_group_id", attribution.adGroupId, 120),
+            ("ad_group_name", attribution.adGroupName, 255),
+            ("ad_id", attribution.adId, 120),
+            ("ad_name", attribution.adName, 255),
+            ("creative_id", attribution.creativeId, 120),
+            ("creative_name", attribution.creativeName, 255),
+            ("keyword_id", attribution.keywordId, 120),
+            ("network", attribution.network, attribution.source == nil ? 64 : 120),
+            ("source", attribution.source, 64),
+            ("campaign", attribution.campaign, 255),
+            ("ad_group", attribution.adGroup, 255),
+            ("ad", attribution.ad, 255),
+            ("keyword", attribution.keyword, 255),
+            ("creative", attribution.creative, 255),
+            ("click_id", attribution.clickId, 255),
+            // Retained in the SDK parser's raw payload only.
+            ("medium", attribution.medium, 512),
+            ("attributed_at", attribution.attributedAt, 512),
         ]
-        for (field, value) in values {
-            try AppActorAttributeKey.validateAttributionString(value, field: field)
+        for (field, value, limit) in values {
+            try AppActorAttributeKey.validateAttributionString(value, field: field, limit: limit)
+        }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.withoutEscapingSlashes]
+        let request = AppActorUpdateAttributionRequest(attribution: attribution)
+        guard try encoder.encode(request).count <= 16 * 1024 else {
+            throw AppActorError.validationError("Attribution request must be at most 16384 bytes")
         }
     }
 
@@ -476,7 +486,7 @@ extension AppActor {
         normalizedCountryCode(Locale.current.region?.identifier)
     }
 
-    private static func currentStorefrontCountryCode() async -> String? {
+    static func currentStorefrontCountryCode() async -> String? {
         if let storefront = await Storefront.current {
             return normalizedCountryCode(storefront.countryCode)
         }
@@ -528,15 +538,15 @@ private extension AppActorAttributeKey {
 	static func validateAttributionString(
 		_ value: String?,
 		field: String,
-		maxBytes: Int = 1024
+		limit: Int
 	) throws {
 		guard let value else { return }
 		let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
 		guard trimmed == value, !value.isEmpty else {
 			throw AppActorError.validationError("Attribution field '\(field)' must not be empty or padded with whitespace")
 		}
-		guard value.utf8.count <= maxBytes else {
-			throw AppActorError.validationError("Attribution field '\(field)' must be at most \(maxBytes) bytes")
+		guard value.utf16.count <= limit else {
+			throw AppActorError.validationError("Attribution field '\(field)' must be at most \(limit) UTF-16 code units")
 		}
 	}
 }

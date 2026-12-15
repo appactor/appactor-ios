@@ -961,6 +961,99 @@ final class CustomerAttributesTests: XCTestCase {
         }
     }
 
+    func testProviderNameIsNeverAnImplicitSourceAfterEncodingAndQueueReload() async throws {
+        let name = String(repeating: "x", count: 65)
+        let attribution = AppActorAttribution(provider: "custom", providerName: name)
+        XCTAssertNil(attribution.source)
+        let decoded = try JSONDecoder().decode(AppActorAttribution.self, from: JSONEncoder().encode(attribution))
+        XCTAssertNil(decoded.source)
+        try await appactor.updateAttribution(decoded)
+        let sent = try XCTUnwrap(client.patchAttributionCalls.first?.request)
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(sent)) as? [String: Any])
+        let payload = try XCTUnwrap(json["attribution"] as? [String: Any])
+        XCTAssertEqual(payload["provider_name"] as? String, name)
+        XCTAssertNil(payload["source"])
+        XCTAssertEqual(payload["network"] as? String, "custom")
+    }
+
+    func testAttributionBodyLimitIncludesAliasesAddedOnQueueReload() async throws {
+        var value = AppActorAttribution(provider: "custom")
+        value.campaignName = String(repeating: "x", count: 255)
+        for index in 0..<16 { value.metadata["k\(index)"] = .string(String(repeating: "x", count: 990)) }
+        await XCTAssertThrowsErrorAsync(try await appactor.updateAttribution(value)) { error in
+            XCTAssertTrue(String(describing: error).contains("16384"))
+        }
+        XCTAssertTrue(client.patchAttributionCalls.isEmpty)
+        value.metadata["k15"] = nil
+        try await appactor.updateAttribution(value)
+        XCTAssertEqual(client.patchAttributionCalls.first?.request.attribution.campaign, value.campaignName)
+    }
+
+    func testAttributionFieldLimitsUseServerUTF16Counts() async throws {
+        let fields: [(WritableKeyPath<AppActorAttribution, String?>, Int)] = [
+            (\.source, 64), (\.status, 64), (\.providerName, 120), (\.network, 120),
+            (\.campaignId, 120), (\.adGroupId, 120), (\.adId, 120), (\.creativeId, 120), (\.keywordId, 120),
+            (\.campaignName, 255), (\.adGroupName, 255), (\.adName, 255), (\.creativeName, 255),
+            (\.campaign, 255), (\.adGroup, 255), (\.ad, 255), (\.keyword, 255), (\.creative, 255), (\.clickId, 255),
+            (\.medium, 512)
+        ]
+        for (field, limit) in fields {
+            var value = AppActorAttribution(provider: "custom")
+            value.source = "explicit"
+            value[keyPath: field] = String(repeating: "ü", count: limit - 2) + "🦊"
+            try await appactor.updateAttribution(value)
+            value[keyPath: field]! += "x"
+            await XCTAssertThrowsErrorAsync(try await appactor.updateAttribution(value)) { error in
+                XCTAssertEqual((error as? AppActorError)?.kind, .validation)
+            }
+        }
+        XCTAssertEqual(client.patchAttributionCalls.count, fields.count)
+        var fallback = AppActorAttribution(provider: "short")
+        fallback.network = String(repeating: "x", count: 65)
+        await XCTAssertThrowsErrorAsync(try await appactor.updateAttribution(fallback)) { error in
+            XCTAssertEqual((error as? AppActorError)?.kind, .validation)
+        }
+    }
+
+    func testExplicitCollectionCannotFollowLoginOrRoundTripToOriginalIdentity() async throws {
+        let sdk = try XCTUnwrap(appactor)
+        let original = sdk.paymentContext.storefrontCountryProvider
+        defer { sdk.paymentContext.storefrontCountryProvider = original }
+        for roundTrip in [false, true] {
+            storage.setAppUserId("account-a")
+            let (started, signal) = AsyncStream<Void>.makeStream()
+            let (paused, resume) = AsyncStream<Void>.makeStream()
+            sdk.paymentContext.storefrontCountryProvider = {
+                signal.finish()
+                for await _ in paused {}
+                return "ZZ"
+            }
+            let collection = Task { try await sdk.collectDeviceIdentifiers() }
+            for await _ in started {}
+            sdk.paymentContext.storefrontCountryProvider = { "TR" }
+            do {
+                _ = try await sdk.logIn(newAppUserId: "account-b")
+                if roundTrip { _ = try await sdk.logIn(newAppUserId: "account-a") }
+                await sdk.paymentContext.profileContextSyncTask?.value
+            } catch {
+                resume.finish()
+                throw error
+            }
+            let count = client.patchAttributesCalls.count
+            resume.finish()
+            try await collection.value
+            XCTAssertEqual(storage.currentAppUserId, roundTrip ? "account-a" : "account-b")
+            XCTAssertEqual(client.patchAttributesCalls.count, count)
+            XCTAssertFalse(client.patchAttributesCalls.contains {
+                $0.request.attributes[AppActorAttributeKey.storefrontCountry] == .string("ZZ")
+            })
+            for user in ["account-a", "account-b"] {
+                XCTAssertNil(sdk.paymentStorage?.string(forKey: AppActorPaymentStorageKey.deviceIdentifiersFingerprintPrefix + user))
+                XCTAssertNil(sdk.customerAttributesManager.pendingBucket(appUserId: user))
+            }
+        }
+    }
+
     func testUpdateAttributionStructAndConvenienceOverloads() async throws {
         let structured = AppActorAttribution(
             provider: "custom",
@@ -1030,7 +1123,7 @@ final class CustomerAttributesTests: XCTestCase {
         XCTAssertEqual(queued.campaign, "second")
 
         client.patchAttributionHandler = nil
-        let relaunchedManager = AppActorCustomerAttributesManager(storage: storage, client: client)
+        let relaunchedManager = AppActorCustomerAttributesManager(storage: try XCTUnwrap(appactor.paymentStorage), client: client)
         try await relaunchedManager.flush(appUserId: appUserId)
 
         XCTAssertNil(relaunchedManager.pendingBucket(appUserId: appUserId))

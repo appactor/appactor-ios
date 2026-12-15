@@ -80,6 +80,33 @@ final class AppActorUserDefaultsPaymentStorage: AppActorPaymentStorage, @uncheck
     }
 }
 
+/// Only customer writes and their delivery fingerprints are project-specific here.
+/// Identity, StoreKit and ASA keep their existing keys.
+struct AppActorAttributeScopedStorage: AppActorPaymentStorage {
+    private let base: any AppActorPaymentStorage
+    private let prefix: String
+
+    init(base: any AppActorPaymentStorage, apiKey: String) {
+        self.base = base
+        prefix = "appactor_\(AppActorCacheResource.apiKeyHash(apiKey))_"
+        // There is no reliable owner for pre-scope queues. Never replay them under a new key.
+        base.remove(forKey: AppActorPaymentStorageKey.customerAttributesQueue)
+    }
+
+    private func scoped(_ key: String) -> String {
+        if key == AppActorPaymentStorageKey.customerAttributesQueue ||
+            key.hasPrefix(AppActorPaymentStorageKey.automaticProfileContextFingerprintPrefix) ||
+            key.hasPrefix(AppActorPaymentStorageKey.deviceIdentifiersFingerprintPrefix) {
+            return prefix + key
+        }
+        return key
+    }
+
+    func string(forKey key: String) -> String? { base.string(forKey: scoped(key)) }
+    func set(_ value: String?, forKey key: String) { base.set(value, forKey: scoped(key)) }
+    func remove(forKey key: String) { base.remove(forKey: scoped(key)) }
+}
+
 // MARK: - Convenience Helpers
 
 extension AppActorPaymentStorage {
@@ -320,7 +347,7 @@ extension AppActorPaymentStorage {
 
     /// Returns the stored install date as ISO 8601 with internet date-time format,
     /// generating and persisting one if missing.
-    /// Note: Called from ASAManager actor, so actor isolation prevents races.
+    /// Seeded synchronously at configuration, before ASA or purchases can start.
     /// The formatter uses `.withInternetDateTime` for a stable format contract.
     var asaInstallDate: String {
         if let existing = string(forKey: AppActorPaymentStorageKey.asaInstallDate) {

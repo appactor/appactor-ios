@@ -781,6 +781,11 @@ final class AppActorPaymentContext {
     var lifecycle: AppActorPaymentLifecycle = .idle
     /// Advances each time the lifecycle becomes `.configured` (see `sessionGeneration`).
     var sessionGeneration: UInt64 = 0
+    /// Login and logout can change the user twice in a single configured session.
+    var identityGeneration: UInt64 = 0
+    var storefrontCountryProvider: @MainActor @Sendable () async -> String? = {
+        await AppActor.currentStorefrontCountryCode()
+    }
     var config: AppActorPaymentConfiguration?
     var storage: (any AppActorPaymentStorage)?
     var client: (any AppActorPaymentClientProtocol)?

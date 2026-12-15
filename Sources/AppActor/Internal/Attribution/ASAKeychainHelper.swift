@@ -51,48 +51,60 @@ enum AppActorASAKeychainHelper: Sendable {
 
     // MARK: - Keychain Operations
 
-    private static func storeBool(_ value: Bool, forKey key: String, syncable: Bool) {
-        let data = Data((value ? "true" : "false").utf8)
-        var query = baseQuery(forKey: key, syncable: syncable)
-
-        // Add-first pattern: avoids check-then-act race condition.
-        // If item already exists, SecItemAdd returns errSecDuplicateItem → update.
-        query[kSecValueData as String] = data as AnyObject
-        // Set accessibility only on add (not in base query, which is also used for reads/updates).
-        query[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock as AnyObject
-        let addStatus = SecItemAdd(query as CFDictionary, nil)
-
-        if addStatus == errSecSuccess {
-            return // Added successfully
-        } else if addStatus == errSecDuplicateItem {
-            // Item exists — update it. Remove add-only attributes from query.
-            query.removeValue(forKey: kSecValueData as String)
-            query.removeValue(forKey: kSecAttrAccessible as String)
-            let update: [String: Any] = [kSecValueData as String: data]
-            let updateStatus = SecItemUpdate(query as CFDictionary, update as CFDictionary)
-            if updateStatus != errSecSuccess {
-                Log.attribution.warn("Keychain update failed for \(key): \(updateStatus)")
-            }
-        } else {
-            Log.attribution.warn("Keychain add failed for \(key): \(addStatus)")
+    // SwiftPM's hostless iOS test runner has no keychain access group.
+    struct Keychain {
+        typealias Query = [String: AnyObject]
+        var add: (Query) -> OSStatus = { SecItemAdd($0 as CFDictionary, nil) }
+        var update: (Query, Query) -> OSStatus = { SecItemUpdate($0 as CFDictionary, $1 as CFDictionary) }
+        var read: (Query) -> [String: Any]? = { query in
+            var result: AnyObject?
+            guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess else { return nil }
+            return result as? [String: Any]
         }
     }
 
-    private static func boolValue(forKey key: String, syncable: Bool) -> Bool? {
-        var query = baseQuery(forKey: key, syncable: syncable)
+    private static func accessibility(syncable: Bool) -> CFString {
+        syncable ? kSecAttrAccessibleAfterFirstUnlock : kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+    }
+
+    static func storeBool(_ value: Bool, forKey key: String, syncable: Bool, keychain: Keychain = .init()) {
+        let query = baseQuery(forKey: key, syncable: syncable)
+        let attributes: [String: AnyObject] = [
+            kSecValueData as String: Data((value ? "true" : "false").utf8) as AnyObject,
+            kSecAttrAccessible as String: accessibility(syncable: syncable)
+        ]
+        let item = query.merging(attributes) { _, new in new }
+        let status = keychain.add(item)
+        if status == errSecDuplicateItem {
+            // Match legacy items regardless of accessibility. Update in place so a
+            // failed migration cannot erase an existing first-install flag.
+            let updated = keychain.update(query, attributes)
+            if updated != errSecSuccess {
+                Log.attribution.warn("Keychain update failed for \(key): \(updated)")
+            }
+        } else if status != errSecSuccess {
+            Log.attribution.warn("Keychain add failed for \(key): \(status)")
+        }
+    }
+
+    static func boolValue(forKey key: String, syncable: Bool, keychain: Keychain = .init()) -> Bool? {
+        let match = baseQuery(forKey: key, syncable: syncable)
+        var query = match
+        query[kSecReturnAttributes as String] = kCFBooleanTrue
         query[kSecReturnData as String] = kCFBooleanTrue
         query[kSecMatchLimit as String] = kSecMatchLimitOne
 
-        var result: AnyObject?
-        let status = SecItemCopyMatching(query as CFDictionary, &result)
-
-        guard status == errSecSuccess,
-              let data = result as? Data,
-              let string = String(data: data, encoding: .utf8) else {
-            return nil
+        guard let item = keychain.read(query),
+              let data = item[kSecValueData as String] as? Data else { return nil }
+        if !syncable, item[kSecAttrAccessible as String] as? String == kSecAttrAccessibleAfterFirstUnlock as String {
+            let change = [kSecAttrAccessible as String: accessibility(syncable: false)]
+            let updated = keychain.update(match, change)
+            if updated != errSecSuccess {
+                Log.attribution.warn("Keychain accessibility update failed for \(key): \(updated)")
+            }
         }
 
-        switch string {
+        switch String(decoding: data, as: UTF8.self) {
         case "true": return true
         case "false": return false
         default: return nil

@@ -32,9 +32,6 @@ extension AppActor {
             return
         }
 
-        // Eagerly initialize installDate so it captures the actual first SDK init moment.
-        _ = storage.asaInstallDate
-
         let manager = AppActorASAManager(
             client: client,
             storage: storage,
