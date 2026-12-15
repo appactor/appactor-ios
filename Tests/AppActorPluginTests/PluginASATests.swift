@@ -42,9 +42,6 @@ private struct PluginASATestClient: AppActorPaymentClientProtocol {
     func postRestore(_ request: AppActorRestoreRequest) async throws -> AppActorRestoreResult { fatalError("unused in PluginASATests") }
     func patchAttributes(appUserId: String, request: AppActorSetAttributesRequest) async throws -> AppActorMutationResult { fatalError("unused in PluginASATests") }
     func deleteAttribute(appUserId: String, key: String) async throws -> AppActorMutationResult { fatalError("unused in PluginASATests") }
-    func patchIntegrationIdentifiers(appUserId: String, request: AppActorSetIntegrationIdentifiersRequest) async throws -> AppActorMutationResult { fatalError("unused in PluginASATests") }
-    func deleteIntegrationIdentifier(appUserId: String, key: String) async throws -> AppActorMutationResult { fatalError("unused in PluginASATests") }
-    func patchAttribution(appUserId: String, request: AppActorUpdateAttributionRequest) async throws -> AppActorMutationResult { fatalError("unused in PluginASATests") }
     func evaluateExperiments(appUserId: String, appVersion: String?, country: String?) async throws -> AppActorExperimentsEvaluateFetchResult { fatalError("unused in PluginASATests") }
     func postExperimentExposure(appUserId: String, request: AppActorExperimentExposureRequestDTO) async throws -> Bool { fatalError("unused in PluginASATests") }
     func postASAAttribution(_ request: AppActorASAAttributionRequest) async throws -> AppActorASAAttributionResponseDTO {

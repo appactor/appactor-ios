@@ -12,9 +12,6 @@ protocol AppActorPaymentClientProtocol: Sendable {
     func postRestore(_ request: AppActorRestoreRequest) async throws -> AppActorRestoreResult
     func patchAttributes(appUserId: String, request: AppActorSetAttributesRequest) async throws -> AppActorMutationResult
     func deleteAttribute(appUserId: String, key: String) async throws -> AppActorMutationResult
-    func patchIntegrationIdentifiers(appUserId: String, request: AppActorSetIntegrationIdentifiersRequest) async throws -> AppActorMutationResult
-    func deleteIntegrationIdentifier(appUserId: String, key: String) async throws -> AppActorMutationResult
-    func patchAttribution(appUserId: String, request: AppActorUpdateAttributionRequest) async throws -> AppActorMutationResult
 
     // Experiments
     func evaluateExperiments(appUserId: String, appVersion: String?, country: String?) async throws -> AppActorExperimentsEvaluateFetchResult
@@ -564,43 +561,6 @@ final class AppActorPaymentClient: AppActorPaymentClientProtocol, Sendable {
             method: "DELETE",
             path: "/v1/payment/users/\(encodedId)/attributes/\(encodedKey)",
             body: Optional<AppActorSetAttributesRequest>.none
-        )
-    }
-
-    func patchIntegrationIdentifiers(
-        appUserId: String,
-        request: AppActorSetIntegrationIdentifiersRequest
-    ) async throws -> AppActorMutationResult {
-        let encodedId = encodedPathSegment(appUserId)
-        return try await performMutation(
-            method: "PATCH",
-            path: "/v1/payment/users/\(encodedId)/integration-identifiers",
-            body: request
-        )
-    }
-
-    func deleteIntegrationIdentifier(
-        appUserId: String,
-        key: String
-    ) async throws -> AppActorMutationResult {
-        let encodedId = encodedPathSegment(appUserId)
-        let encodedKey = encodedPathSegment(key)
-        return try await performMutation(
-            method: "DELETE",
-            path: "/v1/payment/users/\(encodedId)/integration-identifiers/\(encodedKey)",
-            body: Optional<AppActorSetIntegrationIdentifiersRequest>.none
-        )
-    }
-
-    func patchAttribution(
-        appUserId: String,
-        request: AppActorUpdateAttributionRequest
-    ) async throws -> AppActorMutationResult {
-        let encodedId = encodedPathSegment(appUserId)
-        return try await performMutation(
-            method: "PATCH",
-            path: "/v1/payment/users/\(encodedId)/attribution",
-            body: request
         )
     }
 

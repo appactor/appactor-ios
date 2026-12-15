@@ -72,18 +72,18 @@ final class ResilienceTests: XCTestCase {
         XCTAssertFalse(fm.fileExists(atPath: old.path))
     }
 
-    func testConcurrentFlushAndMissingIdentifier() async throws {
+    func testConcurrentFlushAndMissingAttributeDelete() async throws {
         let client = MockPaymentClient()
-        client.deleteIntegrationIdentifierHandler = { _, _ in
+        client.deleteAttributeHandler = { _, _ in
             try await Task.sleep(nanoseconds: 20_000_000)
             throw AppActorError.serverError(httpStatus: 404, code: "missing", message: nil, details: nil, requestId: nil)
         }
         let manager = AppActorCustomerAttributesManager(storage: InMemoryPaymentStorage(), client: client)
-        try manager.unsetIntegrationIdentifier(appUserId: "u", key: "provider")
+        try manager.enqueueAttributes(appUserId: "u", attributes: [:], unsetKeys: ["legacy"])
         async let first: Void = manager.flush(appUserId: "u")
         async let second: Void = manager.flush(appUserId: "u")
         _ = try await (first, second)
-        XCTAssertEqual(client.deleteIntegrationIdentifierCalls.count, 1)
+        XCTAssertEqual(client.deleteAttributeCalls.count, 1)
         XCTAssertNil(manager.pendingBucket(appUserId: "u"))
     }
 

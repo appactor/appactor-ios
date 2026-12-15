@@ -29,4 +29,10 @@ final class InMemoryPaymentStorage: AppActorPaymentStorage, @unchecked Sendable 
         defer { lock.unlock() }
         store.removeValue(forKey: key)
     }
+
+    func allKeys() -> [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return Array(store.keys)
+    }
 }

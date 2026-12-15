@@ -8,6 +8,11 @@ protocol AppActorPaymentStorage: Sendable {
     func string(forKey key: String) -> String?
     func set(_ value: String?, forKey key: String)
     func remove(forKey key: String)
+    func allKeys() -> [String]
+}
+
+extension AppActorPaymentStorage {
+    func allKeys() -> [String] { [] }
 }
 
 // MARK: - Keys
@@ -19,8 +24,8 @@ enum AppActorPaymentStorageKey {
     static let pendingPurchaseContexts = "appactor_pending_purchase_contexts_v1"
     static let foldedAnonymousAppUser = "appactor_folded_anonymous_app_user_v1"
     static let reportedExperimentExposures = "appactor_reported_experiment_exposures_v1"
-    /// Keep the explicit collection fingerprint separate from the automatic profile context.
-    static let deviceIdentifiersFingerprintPrefix = "appactor_device_ids_fp_v1_"
+    /// Legacy key prefix retained only for first-launch cleanup of older SDK versions.
+    static let legacyDeviceIdentifiersFingerprintPrefix = "appactor_device_ids_fp_v1_"
     static let automaticProfileContextFingerprintPrefix = "appactor_profile_context_fp_v1_"
 
     /// Set once the one-time purge of unverified salt-route cache entries has run.
@@ -43,6 +48,43 @@ enum AppActorPaymentStorageKey {
     static let legacyServerUserId = "appactor_billing_server_user_id"
     /// Legacy readiness key from pre-RC-style identity. Cleared on configure/reset.
     static let legacyNeedsReidentify = "appactor_needs_reidentify"
+
+    /// Strips `"appactor_<16 lowercase hex chars>_"` when present and returns the remaining UTF-8 bytes.
+    private static func stripProjectScopePrefix(from key: String) -> Substring.UTF8View? {
+        let prefix = "appactor_"
+        let utf8 = key.utf8
+        guard utf8.starts(with: prefix.utf8) else { return nil }
+        let scopeStart = utf8.index(utf8.startIndex, offsetBy: prefix.utf8.count)
+        guard let scopeEnd = utf8.index(scopeStart, offsetBy: 16, limitedBy: utf8.endIndex),
+              scopeEnd < utf8.endIndex,
+              utf8[scopeEnd] == UInt8(ascii: "_") else {
+            return nil
+        }
+        for byte in utf8[scopeStart..<scopeEnd] {
+            let isDigit = byte >= UInt8(ascii: "0") && byte <= UInt8(ascii: "9")
+            let isLowerHex = byte >= UInt8(ascii: "a") && byte <= UInt8(ascii: "f")
+            guard isDigit || isLowerHex else { return nil }
+        }
+        let remainderStart = utf8.index(after: scopeEnd)
+        return utf8[remainderStart...]
+    }
+
+    /// True only for exact SDK-owned legacy device-ID fingerprint keys:
+    /// `"appactor_device_ids_fp_v1_<user>"` or `"appactor_<16 lowercase hex>_appactor_device_ids_fp_v1_<user>"`.
+    static func isOwnedLegacyDeviceFingerprintKey(_ key: String) -> Bool {
+        if key.utf8.starts(with: legacyDeviceIdentifiersFingerprintPrefix.utf8) {
+            return true
+        }
+        guard let remainder = stripProjectScopePrefix(from: key) else { return false }
+        return remainder.starts(with: legacyDeviceIdentifiersFingerprintPrefix.utf8)
+    }
+
+    /// True only for exact SDK-owned project-scoped attribute queue keys:
+    /// `"appactor_<16 lowercase hex>_appactor_customer_attributes_queue_v1"`.
+    static func isOwnedScopedAttributesQueueKey(_ key: String) -> Bool {
+        guard let remainder = stripProjectScopePrefix(from: key) else { return false }
+        return remainder.elementsEqual(customerAttributesQueue.utf8)
+    }
 }
 
 // MARK: - UserDefaults Implementation
@@ -78,6 +120,12 @@ final class AppActorUserDefaultsPaymentStorage: AppActorPaymentStorage, @uncheck
         defer { lock.unlock() }
         defaults.removeObject(forKey: key)
     }
+
+    func allKeys() -> [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return Array(defaults.dictionaryRepresentation().keys)
+    }
 }
 
 /// The first key owns the old paths in place. The owner never changes, even on
@@ -87,13 +135,13 @@ struct AppActorProjectStorage: AppActorPaymentStorage {
     private static let claimLock = NSLock()
     private static let ownerKey = "appactor_legacy_scope_v1"
     private static let lastKey = "appactor_last_configured_scope"
-    private let base: any AppActorPaymentStorage
+    let rawBase: any AppActorPaymentStorage
     private let scope: String
     private let ownsLegacy: Bool
 
     /// Resolving the cache path before an await must not claim a cancelled startup.
     init(base: any AppActorPaymentStorage, apiKey: String) {
-        self.base = base
+        self.rawBase = base
         scope = AppActorCacheResource.apiKeyHash(apiKey)
         let owner = base.string(forKey: Self.ownerKey) ?? base.string(forKey: Self.lastKey)
         ownsLegacy = owner == nil || owner == scope
@@ -107,8 +155,9 @@ struct AppActorProjectStorage: AppActorPaymentStorage {
                 base.set(base.string(forKey: lastKey) ?? project.scope, forKey: ownerKey)
             }
             base.set(project.scope, forKey: lastKey)
-            // This pre-0.3.7 queue could contain unscoped plaintext advertising IDs.
+            // Remove legacy unscoped pre-0.3.7 attribute queue and scrub all scoped legacy queues/device fingerprints.
             base.remove(forKey: AppActorPaymentStorageKey.customerAttributesQueue)
+            AppActorCustomerAttributesManager.scrubLegacyStorage(base: base)
             return project
         }
     }
@@ -125,7 +174,7 @@ struct AppActorProjectStorage: AppActorPaymentStorage {
     }
 
     private init(base: any AppActorPaymentStorage, scope: String) {
-        self.base = base
+        self.rawBase = base
         self.scope = scope
         ownsLegacy = false
     }
@@ -140,15 +189,15 @@ struct AppActorProjectStorage: AppActorPaymentStorage {
     private func scoped(_ key: String) -> String {
         if !ownsLegacy || key == AppActorPaymentStorageKey.customerAttributesQueue ||
             key.hasPrefix(AppActorPaymentStorageKey.automaticProfileContextFingerprintPrefix) ||
-            key.hasPrefix(AppActorPaymentStorageKey.deviceIdentifiersFingerprintPrefix) {
+            key.hasPrefix(AppActorPaymentStorageKey.legacyDeviceIdentifiersFingerprintPrefix) {
             return "appactor_\(scope)_\(key)"
         }
         return key
     }
 
-    func string(forKey key: String) -> String? { base.string(forKey: scoped(key)) }
-    func set(_ value: String?, forKey key: String) { base.set(value, forKey: scoped(key)) }
-    func remove(forKey key: String) { base.remove(forKey: scoped(key)) }
+    func string(forKey key: String) -> String? { rawBase.string(forKey: scoped(key)) }
+    func set(_ value: String?, forKey key: String) { rawBase.set(value, forKey: scoped(key)) }
+    func remove(forKey key: String) { rawBase.remove(forKey: scoped(key)) }
 }
 
 // MARK: - Convenience Helpers
@@ -280,7 +329,7 @@ extension AppActorPaymentStorage {
     /// confirmed delivered for `appUserId`.
     func setAutomaticProfileContextFingerprint(_ fingerprint: String?, appUserId: String) {
         if fingerprint == nil {
-            remove(forKey: AppActorPaymentStorageKey.deviceIdentifiersFingerprintPrefix + appUserId)
+            remove(forKey: AppActorPaymentStorageKey.legacyDeviceIdentifiersFingerprintPrefix + appUserId)
         }
         set(fingerprint, forKey: AppActorPaymentStorageKey.automaticProfileContextFingerprintPrefix + appUserId)
     }

@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.4.0
+
+- Removed (Breaking): removed third-party integration identifiers (`setIntegrationIdentifier`, `unsetIntegrationIdentifier`, `AppActorIntegrationIdentifier`), general attribution and campaign URL parsing (`updateAttribution`, `collectAttributionFromUrl`, `AppActorAttribution`), ad consent and TCF helpers (`setAdConsent`, `collectIabTcfConsent`), opt-in device identifier collection (`collectDeviceIdentifiers`, ATT/IDFA/IDFV collection), and provider push-token forwarding (`setPushToken`), along with their `AppActorPlugin` bridge methods.
+- Added: idempotent first-launch pre-network cleanup of legacy SDK-owned `UserDefaults` queues and device-ID fingerprints across project scopes while preserving normal custom attributes, profile helpers (`setEmail`, `setDisplayName`, `setPhoneNumber`), receipts, and Apple Search Ads (AdServices) attribution.
+
 ## 0.3.10
 
 - Unblock queued attribute, identifier, and attribution writes after a signature-verified permanent rejection (`400`/`409`/`413`/`422`, excluding concurrent identity merge conflicts) on protected `$idfa` deletions while retaining unsigned, auth (`401`/`403`), network, rate-limit, and server errors.

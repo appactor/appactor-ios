@@ -118,18 +118,6 @@ final class SKTestPaymentClient: AppActorPaymentClientProtocol, @unchecked Senda
         AppActorMutationResult(requestId: "req_sk_attr_del")
     }
 
-    func patchIntegrationIdentifiers(appUserId: String, request: AppActorSetIntegrationIdentifiersRequest) async throws -> AppActorMutationResult {
-        AppActorMutationResult(requestId: "req_sk_ids")
-    }
-
-    func deleteIntegrationIdentifier(appUserId: String, key: String) async throws -> AppActorMutationResult {
-        AppActorMutationResult(requestId: "req_sk_id_del")
-    }
-
-    func patchAttribution(appUserId: String, request: AppActorUpdateAttributionRequest) async throws -> AppActorMutationResult {
-        AppActorMutationResult(requestId: "req_sk_attr")
-    }
-
     func evaluateExperiments(appUserId: String, appVersion: String?, country: String?) async throws -> AppActorExperimentsEvaluateFetchResult {
         .success(AppActorExperimentsEvaluateResponseDTO(assignments: [:]), requestId: "req_sk_exp", signatureVerified: false)
     }
