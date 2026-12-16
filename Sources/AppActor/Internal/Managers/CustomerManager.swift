@@ -73,8 +73,9 @@ actor AppActorCustomerManager {
     /// This allows the identify flow to populate the customer cache so that
     /// a subsequent `getCustomerInfo()` can benefit from ETag/304 responses.
     func seedCache(info: AppActorCustomerInfo, eTag: String?, appUserId: String, verified: Bool = false) async {
+        guard info.appUserId == nil || info.appUserId == appUserId else { return }
         currentAppUserId = appUserId
-        await etagManager.storeFresh(info, for: .customer(appUserId: appUserId), eTag: eTag, verified: verified)
+        await etagManager.storeCustomer(info, for: .customer(appUserId: appUserId), eTag: eTag, verified: verified)
     }
 
     /// Resets the cache freshness timestamp so the next fetch goes to the server.
@@ -139,7 +140,7 @@ actor AppActorCustomerManager {
             switch result {
             case .fresh(let info, let eTag, let requestId, let signatureVerified):
                 self.lastRequestId = requestId
-                await etagManager.storeFresh(info, for: resource, eTag: eTag, verified: signatureVerified)
+                await etagManager.storeCustomer(info, for: resource, eTag: eTag, verified: signatureVerified)
                 let verification = AppActorVerificationResult.from(signatureVerified: signatureVerified)
                 return info.withVerification(verification)
 
@@ -162,7 +163,7 @@ actor AppActorCustomerManager {
                         requestId: nil
                     )
                 }
-                await etagManager.storeFresh(info, for: resource, eTag: retryETag, verified: retryVerified)
+                await etagManager.storeCustomer(info, for: resource, eTag: retryETag, verified: retryVerified)
                 let retryVerification = AppActorVerificationResult.from(signatureVerified: retryVerified)
                 return info.withVerification(retryVerification)
             }

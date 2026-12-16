@@ -120,6 +120,8 @@ private struct AppActorPaymentUserDTO: Decodable, Sendable {
 
 /// Success envelope: `{ "data": T, "requestId": "..." }`
 struct AppActorPaymentResponse<T: Decodable>: Decodable {
+    let requestDate: String?
+    let snapshotDate: String?
     let data: T
     let requestId: String?
 }

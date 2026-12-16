@@ -1060,6 +1060,21 @@ final class PaymentProcessorTests: XCTestCase {
         XCTAssertTrue(store.allItems().isEmpty, "Successful retry should remove the queued item")
     }
 
+    func testReceiptSnapshotDateReachesPaymentResult() async throws {
+        client.postReceiptHandler = { _ in
+            try JSONDecoder().decode(AppActorReceiptPostResponse.self, from: Data(
+                #"{"status":"ok","snapshotDate":"2026-04-01T00:00:00Z","customer":{}}"#.utf8
+            ))
+        }
+        let item = makeItem()
+        store.upsert(item)
+        await processor.drainAll()
+        guard case .success(let info)? = await processor.consumeCompletedResult(for: item.key) else {
+            return XCTFail("Expected successful receipt")
+        }
+        XCTAssertEqual(info?.requestDate, AppActorCustomerDateParser.date(from: "2026-04-01T00:00:00Z"))
+    }
+
     func testSuccessfulReceiptPropagatesVerifiedCustomerInfo() async {
         client.postReceiptHandler = { _ in
             AppActorReceiptPostResponse(

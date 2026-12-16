@@ -22,8 +22,8 @@ final class PluginCustomerInfoParityTests: XCTestCase {
         )
         let payload = try encodedEntitlement(from: entitlement)
 
-        XCTAssertEqual(payload["status"] as? String, "grace_period")
-        XCTAssertEqual(payload["subscription_status"] as? String, "grace_period")
+        XCTAssertEqual(payload["status"] as? String, "grace")
+        XCTAssertEqual(payload["subscription_status"] as? String, "grace")
         XCTAssertEqual(payload["purchase_date"] as? String, AppActorPluginCoder.isoDateFormatter.string(from: originalPurchaseDate))
         XCTAssertEqual(payload["latest_purchase_date"] as? String, AppActorPluginCoder.isoDateFormatter.string(from: renewedAt))
         XCTAssertEqual(payload["original_purchase_date"] as? String, AppActorPluginCoder.isoDateFormatter.string(from: originalPurchaseDate))
@@ -49,6 +49,14 @@ final class PluginCustomerInfoParityTests: XCTestCase {
         XCTAssertEqual(payload["latest_purchase_date"] as? String, expectedDate)
     }
 
+    func testGraceAliasAndNonSubscriptionBasePlan() throws {
+        let sub = AppActorSubscriptionInfo(productIdentifier: "monthly", isActive: true, status: "grace_period")
+        XCTAssertEqual(PluginSubscriptionInfo(from: sub).status, "grace")
+        let purchase = AppActorNonSubscription(productIdentifier: "coins", basePlanId: "pack")
+        let payload = try encodedJSONObject(PluginNonSubscription(from: purchase))
+        XCTAssertEqual(payload["base_plan_id"] as? String, "pack")
+    }
+
     func testNonSubscriptionEncodesOriginalTransactionIdentifierForParity() throws {
         let nonSubscription = AppActorNonSubscription(
             productIdentifier: "com.app.coins",
@@ -69,6 +77,7 @@ final class PluginCustomerInfoParityTests: XCTestCase {
         // The additive field must stay byte-identical to the pre-flutter-6 wire when
         // nil: the key is omitted, not emitted as null (every backend non-subscription
         // leaves originalTransactionIdentifier nil today).
+        XCTAssertFalse(payload.keys.contains("base_plan_id"))
         XCTAssertFalse(payload.keys.contains("original_transaction_identifier"))
     }
 
