@@ -244,7 +244,7 @@ final class ExperimentStickyTokenTests: XCTestCase {
                 )!
                 return (res, body)
 
-            case "/v1/payment/offerings":
+            case let route where route.hasSuffix("/offerings"):
                 let body = Data(#"{"data":{"currentOffering":null,"offerings":[],"productEntitlements":{}},"requestId":"req_off"}"#.utf8)
                 let res = HTTPURLResponse(
                     url: request.url!,

@@ -11,7 +11,10 @@ final class ExperimentManagerTests: XCTestCase {
     override func setUp() {
         super.setUp()
         client = MockPaymentClient()
-        etagManager = AppActorETagManager()
+        // Fresh batches now survive manager recreation. Give each test its own disk cache.
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        etagManager = AppActorETagManager(diskStore: AppActorCacheDiskStore(directory: directory))
+        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
         currentDate = Date()
         manager = AppActorExperimentManager(
             client: client,

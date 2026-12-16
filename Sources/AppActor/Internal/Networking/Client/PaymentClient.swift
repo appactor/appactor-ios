@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 // MARK: - Protocol
 
@@ -6,8 +7,11 @@ import Foundation
 protocol AppActorPaymentClientProtocol: Sendable {
     func login(_ request: AppActorLoginRequest) async throws -> AppActorLoginResult
     func getOfferings(eTag: String?) async throws -> AppActorOfferingsFetchResult
+    func fetchOfferings(eTag: String?, cachedBodySha256: String?) async throws -> (AppActorOfferingsFetchResult, ResponseMetadata)
     func getCustomer(appUserId: String, eTag: String?) async throws -> AppActorCustomerFetchResult
+    func fetchCustomer(appUserId: String, eTag: String?) async throws -> (AppActorCustomerFetchResult, ResponseMetadata)
     func getRemoteConfigs(appUserId: String?, appVersion: String?, country: String?, eTag: String?) async throws -> AppActorRemoteConfigFetchResult
+    func fetchRemoteConfigs(appUserId: String?, appVersion: String?, country: String?, eTag: String?, cachedBodySha256: String?) async throws -> (AppActorRemoteConfigFetchResult, ResponseMetadata)
     func postReceipt(_ request: AppActorReceiptPostRequest) async throws -> AppActorReceiptPostResponse
     func postRestore(_ request: AppActorRestoreRequest) async throws -> AppActorRestoreResult
     func patchAttributes(appUserId: String, request: AppActorSetAttributesRequest) async throws -> AppActorMutationResult
@@ -27,6 +31,18 @@ protocol AppActorPaymentClientProtocol: Sendable {
 }
 
 extension AppActorPaymentClientProtocol {
+    func fetchCustomer(appUserId: String, eTag: String?) async throws -> (AppActorCustomerFetchResult, ResponseMetadata) {
+        (try await getCustomer(appUserId: appUserId, eTag: eTag), ResponseMetadata())
+    }
+
+    func fetchRemoteConfigs(appUserId: String?, appVersion: String?, country: String?, eTag: String?, cachedBodySha256: String?) async throws -> (AppActorRemoteConfigFetchResult, ResponseMetadata) {
+        (try await getRemoteConfigs(appUserId: appUserId, appVersion: appVersion, country: country, eTag: eTag), ResponseMetadata())
+    }
+
+    func fetchOfferings(eTag: String?, cachedBodySha256: String?) async throws -> (AppActorOfferingsFetchResult, ResponseMetadata) {
+        (try await getOfferings(eTag: eTag), ResponseMetadata())
+    }
+
     func login(_ request: AppActorLoginRequest, stickyToken: String?) async throws -> AppActorLoginResult {
         try await login(request)
     }
@@ -54,6 +70,23 @@ extension AppActorPaymentClientProtocol {
 
 /// URLSession-based payment API client with retry support.
 final class AppActorPaymentClient: AppActorPaymentClientProtocol, Sendable {
+
+    private let legacyCatalogRoutes = OSAllocatedUnfairLock(initialState: Set<String>())
+
+    private func catalogRequest<T>(
+        _ route: String, legacyPath: String, useCatalog: Bool = true,
+        fetch: (String) async throws -> T
+    ) async throws -> T {
+        if useCatalog && !legacyCatalogRoutes.withLock({ $0.contains(route) }) {
+            let path = PublicCatalog.prefix + PublicCatalog.hash(Data(apiKey.utf8)) + "/" + route
+            do {
+                return try await fetch(path)
+            } catch let error as AppActorError where error.httpStatus == 404 {
+                _ = legacyCatalogRoutes.withLock { $0.insert(route) }
+            }
+        }
+        return try await fetch(legacyPath)
+    }
 
     private let baseURL: URL
     private let apiKey: String
@@ -164,7 +197,16 @@ final class AppActorPaymentClient: AppActorPaymentClientProtocol, Sendable {
     }
 
     func getOfferings(eTag: String?) async throws -> AppActorOfferingsFetchResult {
-        let path = "/v1/payment/offerings"
+        try await fetchOfferings(eTag: eTag, cachedBodySha256: nil).0
+    }
+
+    func fetchOfferings(eTag: String?, cachedBodySha256: String?) async throws -> (AppActorOfferingsFetchResult, ResponseMetadata) {
+        try await catalogRequest("offerings", legacyPath: "/v1/payment/offerings") { path in
+            try await requestOfferings(path: path, eTag: eTag, cachedBodySha256: cachedBodySha256)
+        }
+    }
+
+    private func requestOfferings(path: String, eTag: String?, cachedBodySha256: String?) async throws -> (AppActorOfferingsFetchResult, ResponseMetadata) {
         let url = baseURL.appendingPathComponent(path)
         var urlRequest = URLRequest(url: url)
         urlRequest.httpMethod = "GET"
@@ -172,7 +214,9 @@ final class AppActorPaymentClient: AppActorPaymentClientProtocol, Sendable {
         let nonce = applyAuth(to: &urlRequest, path: path)
         urlRequest.timeoutInterval = 30
 
-        return try await performRetryableRequest(urlRequest, path: path, sentNonce: nonce, eTag: eTag) { data, http, signatureVerified, requestId in
+        // Older cache entries lack the raw body digest required to verify a catalog 304.
+        let validator = path.hasPrefix(PublicCatalog.prefix) && cachedBodySha256 == nil ? nil : eTag
+        return try await performRetryableRequest(urlRequest, path: path, sentNonce: nonce, eTag: validator, cachedBodySha256: cachedBodySha256) { data, http, signatureVerified, requestId in
             switch http.statusCode {
             case 200:
                 let dto: AppActorOfferingsResponseDTO
@@ -184,11 +228,11 @@ final class AppActorPaymentClient: AppActorPaymentClientProtocol, Sendable {
                     throw AppActorError.decodingError(error, requestId: requestId)
                 }
                 let responseETag = self.normalizeETag(http.value(forHTTPHeaderField: "ETag"))
-                return .fresh(dto, eTag: responseETag, requestId: requestId, signatureVerified: signatureVerified)
+                return (.fresh(dto, eTag: responseETag, requestId: requestId, signatureVerified: signatureVerified), .catalog(http, body: data))
 
             case 304:
                 let responseETag = self.normalizeETag(http.value(forHTTPHeaderField: "ETag"))
-                return .notModified(eTag: responseETag, requestId: requestId)
+                return (.notModified(eTag: responseETag, requestId: requestId), .catalog(http, body: data))
 
             default:
                 throw AppActorError.serverError(httpStatus: http.statusCode, code: "UNEXPECTED_STATUS", message: nil, details: nil, requestId: requestId)
@@ -197,6 +241,10 @@ final class AppActorPaymentClient: AppActorPaymentClientProtocol, Sendable {
     }
 
     func getCustomer(appUserId: String, eTag: String?) async throws -> AppActorCustomerFetchResult {
+        try await fetchCustomer(appUserId: appUserId, eTag: eTag).0
+    }
+
+    func fetchCustomer(appUserId: String, eTag: String?) async throws -> (AppActorCustomerFetchResult, ResponseMetadata) {
         let path = "/v1/customers/\(encodedPathSegment(appUserId))"
         var urlRequest = URLRequest(url: try url(encodedPath: path))
         urlRequest.httpMethod = "GET"
@@ -226,11 +274,11 @@ final class AppActorPaymentClient: AppActorPaymentClientProtocol, Sendable {
                     }
                     let info = AppActorCustomerInfo(dto: dto.customer, appUserId: appUserId, requestDate: dto.requestDate, requestId: dto.requestId)
                     let responseETag = self.normalizeETag(http.value(forHTTPHeaderField: "ETag"))
-                    return .fresh(info, eTag: responseETag, requestId: dto.requestId ?? requestId, signatureVerified: signatureVerified)
+                    return (.fresh(info, eTag: responseETag, requestId: dto.requestId ?? requestId, signatureVerified: signatureVerified), .customer(http, body: data))
 
                 case 304:
                     let responseETag = self.normalizeETag(http.value(forHTTPHeaderField: "ETag"))
-                    return .notModified(eTag: responseETag, requestId: requestId)
+                    return (.notModified(eTag: responseETag, requestId: requestId), .customer(http, body: data))
 
                 default:
                     throw AppActorError.serverError(httpStatus: http.statusCode, code: "UNEXPECTED_STATUS", message: nil, details: nil, requestId: requestId)
@@ -240,7 +288,16 @@ final class AppActorPaymentClient: AppActorPaymentClientProtocol, Sendable {
     }
 
     func getRemoteConfigs(appUserId: String?, appVersion: String?, country: String?, eTag: String?) async throws -> AppActorRemoteConfigFetchResult {
-        let path = "/v1/remote-config"
+        try await fetchRemoteConfigs(appUserId: appUserId, appVersion: appVersion, country: country, eTag: eTag, cachedBodySha256: nil).0
+    }
+
+    func fetchRemoteConfigs(appUserId: String?, appVersion: String?, country: String?, eTag: String?, cachedBodySha256: String?) async throws -> (AppActorRemoteConfigFetchResult, ResponseMetadata) {
+        try await catalogRequest("remote-config", legacyPath: "/v1/remote-config", useCatalog: appUserId == nil) { path in
+            try await requestRemoteConfigs(path: path, appUserId: appUserId, appVersion: appVersion, country: country, eTag: eTag, cachedBodySha256: cachedBodySha256)
+        }
+    }
+
+    private func requestRemoteConfigs(path: String, appUserId: String?, appVersion: String?, country: String?, eTag: String?, cachedBodySha256: String?) async throws -> (AppActorRemoteConfigFetchResult, ResponseMetadata) {
         guard var components = URLComponents(url: baseURL.appendingPathComponent(path), resolvingAgainstBaseURL: false) else {
             throw AppActorError.networkError(URLError(.badURL))
         }
@@ -248,7 +305,9 @@ final class AppActorPaymentClient: AppActorPaymentClientProtocol, Sendable {
         if let appUserId { queryItems.append(URLQueryItem(name: "app_user_id", value: appUserId)) }
         if let appVersion { queryItems.append(URLQueryItem(name: "app_version", value: appVersion)) }
         if let country { queryItems.append(URLQueryItem(name: "country", value: country)) }
-        if !queryItems.isEmpty { setQuery(queryItems, on: &components) }
+        if path.hasPrefix(PublicCatalog.prefix) {
+            components.percentEncodedQuery = PublicCatalog.query(appVersion: appVersion, country: country)
+        } else if !queryItems.isEmpty { setQuery(queryItems, on: &components) }
 
         guard let url = components.url else {
             throw AppActorError.networkError(URLError(.badURL))
@@ -259,7 +318,8 @@ final class AppActorPaymentClient: AppActorPaymentClientProtocol, Sendable {
         let nonce = applyAuth(to: &urlRequest, path: path)
         urlRequest.timeoutInterval = 30
 
-        return try await performRetryableRequest(urlRequest, path: path, sentNonce: nonce, eTag: eTag) { data, http, signatureVerified, requestId in
+        let validator = path.hasPrefix(PublicCatalog.prefix) && cachedBodySha256 == nil ? nil : eTag
+        return try await performRetryableRequest(urlRequest, path: path, sentNonce: nonce, eTag: validator, cachedBodySha256: cachedBodySha256) { data, http, signatureVerified, requestId in
             switch http.statusCode {
             case 200:
                 let items: [AppActorRemoteConfigItemDTO]
@@ -271,7 +331,7 @@ final class AppActorPaymentClient: AppActorPaymentClientProtocol, Sendable {
                     throw AppActorError.decodingError(error, requestId: requestId)
                 }
                 let responseETag = self.normalizeETag(http.value(forHTTPHeaderField: "ETag"))
-                return .fresh(
+                return (.fresh(
                     items,
                     eTag: responseETag,
                     requestId: requestId,
@@ -279,17 +339,17 @@ final class AppActorPaymentClient: AppActorPaymentClientProtocol, Sendable {
                     requiresUserContext: self.parseBooleanHeader(
                         http.value(forHTTPHeaderField: Self.remoteConfigRequiresUserContextHeader)
                     )
-                )
+                ), .catalog(http, body: data))
 
             case 304:
                 let responseETag = self.normalizeETag(http.value(forHTTPHeaderField: "ETag"))
-                return .notModified(
+                return (.notModified(
                     eTag: responseETag,
                     requestId: requestId,
                     requiresUserContext: self.parseBooleanHeader(
                         http.value(forHTTPHeaderField: Self.remoteConfigRequiresUserContextHeader)
                     )
-                )
+                ), .catalog(http, body: data))
 
             default:
                 throw AppActorError.serverError(httpStatus: http.statusCode, code: "UNEXPECTED_STATUS", message: nil, details: nil, requestId: requestId)
@@ -349,8 +409,13 @@ final class AppActorPaymentClient: AppActorPaymentClientProtocol, Sendable {
                 let responseSticky = AppActorExperimentStickyToken.sanitize(
                     http.value(forHTTPHeaderField: Self.experimentStickyHeader)
                 ) ?? AppActorExperimentStickyToken.sanitize(envelope.data.stickyToken)
+                var evaluation = envelope.data
+                if let ttl = http.value(forHTTPHeaderField: "X-AppActor-Experiments-Negative-Ttl").flatMap(Double.init), ttl.isFinite {
+                    evaluation.negativeTtlSeconds = ttl
+                }
+                evaluation.revision = http.value(forHTTPHeaderField: "X-AppActor-Experiments-Revision") ?? evaluation.revision
                 return .success(
-                    envelope.data,
+                    evaluation,
                     requestId: envelope.requestId ?? requestId,
                     signatureVerified: signatureVerified,
                     stickyToken: responseSticky
@@ -401,14 +466,12 @@ final class AppActorPaymentClient: AppActorPaymentClientProtocol, Sendable {
                 throw AppActorError.serverError(httpStatus: http.statusCode, code: "UNEXPECTED_STATUS", message: nil, details: nil, requestId: requestId)
             }
             do {
-                let envelope = try self.decoder.decode(
-                    AppActorPaymentResponse<AppActorExperimentExposureResponseDTO>.self, from: data
-                )
+                let envelope = try self.decoder.decode(AppActorExperimentExposureResponseDTO.self, from: data)
                 let responseSticky = AppActorExperimentStickyToken.sanitize(
                     http.value(forHTTPHeaderField: Self.experimentStickyHeader)
                 )
                 return AppActorExperimentExposureFetchResult(
-                    accepted: envelope.data.accepted,
+                    accepted: envelope.accepted,
                     stickyToken: responseSticky,
                     signatureVerified: signatureVerified
                 )
@@ -761,6 +824,11 @@ final class AppActorPaymentClient: AppActorPaymentClientProtocol, Sendable {
     /// Applies authentication header and optionally generates a nonce for response signature verification.
     /// - Returns: The generated nonce string if one was sent, `nil` for nonce-free endpoints.
     private func applyAuth(to request: inout URLRequest, path: String) -> String? {
+        if path.hasPrefix(PublicCatalog.prefix) {
+            request.httpShouldHandleCookies = false
+            request.setValue(apiKey, forHTTPHeaderField: "X-API-Key")
+            return nil
+        }
         switch headerMode {
         case .bearer:
             request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
@@ -821,7 +889,8 @@ final class AppActorPaymentClient: AppActorPaymentClientProtocol, Sendable {
     private func performRawRequest(
         _ urlRequest: URLRequest,
         path: String,
-        sentNonce: String?
+        sentNonce: String?,
+        cachedBodySha256: String? = nil
     ) async throws -> (Data, HTTPURLResponse, Bool) {
         Log.network.debug("→ \(urlRequest.httpMethod ?? "?") \(Self.loggedPath(path))")
 
@@ -853,7 +922,9 @@ final class AppActorPaymentClient: AppActorPaymentClientProtocol, Sendable {
                 apiKey: apiKey,
                 requestPath: Self.signatureRequestTarget(for: urlRequest, fallbackPath: path),
                 method: urlRequest.httpMethod ?? "GET",
-                requestBody: urlRequest.httpBody
+                requestBody: urlRequest.httpBody,
+                sentETag: urlRequest.value(forHTTPHeaderField: "If-None-Match"),
+                cachedBodySha256: cachedBodySha256
             )
 
             switch result {
@@ -937,6 +1008,7 @@ final class AppActorPaymentClient: AppActorPaymentClientProtocol, Sendable {
         path: String,
         sentNonce: String?,
         eTag: String? = nil,
+        cachedBodySha256: String? = nil,
         additionalNonRetryHandler: ((_ statusCode: Int, _ data: Data, _ signatureVerified: Bool, _ requestId: String?) throws -> T?)? = nil,
         onSuccess: (_ data: Data, _ http: HTTPURLResponse, _ signatureVerified: Bool, _ requestId: String?) throws -> T
     ) async throws -> T {
@@ -946,7 +1018,9 @@ final class AppActorPaymentClient: AppActorPaymentClientProtocol, Sendable {
         var retryAfterOverride: TimeInterval?
         var skipDelayForImmediateETagRetry = false
 
-        for attempt in 0..<maxRetries {
+        // Exposures have durable retry semantics. Persist a failed attempt before the app exits.
+        let attempts = path == "/v1/experiments/exposures" ? 1 : maxRetries
+        for attempt in 0..<attempts {
             if attempt > 0 {
                 if skipDelayForImmediateETagRetry {
                     skipDelayForImmediateETagRetry = false
@@ -971,7 +1045,7 @@ final class AppActorPaymentClient: AppActorPaymentClientProtocol, Sendable {
             }
 
             do {
-                let (data, http, signatureVerified) = try await performRawRequest(mutableRequest, path: path, sentNonce: currentNonce)
+                let (data, http, signatureVerified) = try await performRawRequest(mutableRequest, path: path, sentNonce: currentNonce, cachedBodySha256: cachedBodySha256)
                 let requestId = extractRequestId(from: data)
 
                 switch http.statusCode {

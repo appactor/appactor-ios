@@ -457,6 +457,8 @@ final class Block3DXAndExperimentsTests: XCTestCase {
                 signatureVerified: true
             )
         }
+        // A catalog change makes the holdout effective even while the first batch is fresh.
+        await appactor.experimentManager?.observeCatalog(.init(hasActive: true, revision: "holdout"))
         // Notice: do NOT reset paymentOfferings manually — refreshExperimentsForBootstrap() must revert back to unmodified default base!
         try await appactor.refreshExperimentsForBootstrap()
         try await Task.sleep(nanoseconds: 40_000_000)

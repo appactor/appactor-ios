@@ -4,7 +4,7 @@ import Foundation
 
 extension AppActor {
 
-    /// Resolves the user's standing in an experiment (5-minute cached batch, network evaluate on miss,
+    /// Resolves the user's standing in an experiment (context-cached batch, network evaluate on miss,
     /// encrypted disk fallback offline).
     ///
     /// Never `nil`: when the user is not in the experiment the result reports
@@ -30,7 +30,7 @@ extension AppActor {
                 appUserId: appUserId,
                 appVersion: AppActorAutoDeviceInfo.appVersion,
                 country: Self.experimentDeviceCountryCode,
-                forceRefresh: true
+                activeEntitlementKeys: self.customerInfo.activeEntitlementKeys
             )
             return (batch, await manager.lastRequestId)
         } publish: { batch in
@@ -39,7 +39,7 @@ extension AppActor {
         await applyExperimentOverrideToCachedOfferings(using: assignments)
     }
 
-    /// Fetches the raw assignment for the given key from batch evaluation (cached for 5 minutes).
+    /// Fetches the raw assignment for the given key from the current evaluation batch.
     ///
     /// Prefer ``experiment(_:)``, which wraps this in a non-optional ``AppActorExperiment``
     /// with typed accessors.
@@ -51,7 +51,8 @@ extension AppActor {
             let batch = try await manager.evaluateAll(
                 appUserId: appUserId,
                 appVersion: AppActorAutoDeviceInfo.appVersion,
-                country: Self.experimentDeviceCountryCode
+                country: Self.experimentDeviceCountryCode,
+                activeEntitlementKeys: self.customerInfo.activeEntitlementKeys
             )
             return ((batch[experimentKey], batch, appUserId), await manager.lastRequestId)
         } publish: { resolved in
@@ -75,13 +76,14 @@ extension AppActor {
         if let batch = await manager.seedFromDiskCache(
             appUserId: appUserId,
             appVersion: AppActorAutoDeviceInfo.appVersion,
-            country: Self.experimentDeviceCountryCode
+            country: Self.experimentDeviceCountryCode,
+            activeEntitlementKeys: customerInfo.activeEntitlementKeys
         ), experimentManager === manager, paymentStorage?.currentAppUserId == appUserId {
             self.paymentCachedExperiments = batch
         }
     }
 
-    /// Resolves assignments for ``offerings()`` override while honoring the 5-minute experiment TTL
+    /// Resolves assignments for ``offerings()`` override while honoring the experiment cache lifetime
     /// and falling back safely to cached/disk assignments if evaluation fails transiently.
     func resolveAssignmentsForOfferingOverride() async -> [String: AppActorExperimentAssignment] {
         let session = sessionGeneration
@@ -93,7 +95,8 @@ extension AppActor {
         if let evaluated = try? await manager.evaluateAll(
             appUserId: appUserId,
             appVersion: AppActorAutoDeviceInfo.appVersion,
-            country: Self.experimentDeviceCountryCode
+            country: Self.experimentDeviceCountryCode,
+            activeEntitlementKeys: customerInfo.activeEntitlementKeys
         ) {
             guard isSessionCurrent(session), paymentStorage?.currentAppUserId == appUserId else {
                 return [:]
@@ -107,7 +110,8 @@ extension AppActor {
         if let cached = await manager.loadCachedBatch(
             appUserId: appUserId,
             appVersion: AppActorAutoDeviceInfo.appVersion,
-            country: Self.experimentDeviceCountryCode
+            country: Self.experimentDeviceCountryCode,
+            activeEntitlementKeys: customerInfo.activeEntitlementKeys
         ) {
             guard isSessionCurrent(session), paymentStorage?.currentAppUserId == appUserId else {
                 return [:]

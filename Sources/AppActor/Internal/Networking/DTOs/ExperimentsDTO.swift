@@ -26,13 +26,32 @@ enum AppActorExperimentStickyToken {
 struct AppActorExperimentsEvaluateResponseDTO: Codable, Sendable {
     let assignments: [String: AppActorExperimentEvaluationEntryDTO]
     let stickyToken: String?
+    var negativeTtlSeconds: TimeInterval?
+    var hasActiveExperiments: Bool?
+    var revision: String?
 
     init(
         assignments: [String: AppActorExperimentEvaluationEntryDTO],
-        stickyToken: String? = nil
+        stickyToken: String? = nil,
+        negativeTtlSeconds: TimeInterval? = nil,
+        hasActiveExperiments: Bool? = nil,
+        revision: String? = nil
     ) {
         self.assignments = assignments
         self.stickyToken = stickyToken
+        self.negativeTtlSeconds = negativeTtlSeconds
+        self.hasActiveExperiments = hasActiveExperiments
+        self.revision = revision
+    }
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        assignments = try values.decode([String: AppActorExperimentEvaluationEntryDTO].self, forKey: .assignments)
+        stickyToken = try values.decodeIfPresent(String.self, forKey: .stickyToken)
+        negativeTtlSeconds = try? values.decode(TimeInterval.self, forKey: .negativeTtlSeconds)
+        hasActiveExperiments = try? values.decode(Bool.self, forKey: .hasActiveExperiments)
+        revision = (try? values.decode(String.self, forKey: .revision))
+            ?? (try? values.decode(Int64.self, forKey: .revision)).map(String.init)
     }
 }
 
@@ -109,7 +128,7 @@ struct AppActorExperimentEvaluationEntryDTO: Codable, Sendable {
 }
 
 /// Request body for `POST /v1/experiments/exposures?app_user_id=...`.
-struct AppActorExperimentExposureRequestDTO: Encodable, Sendable {
+struct AppActorExperimentExposureRequestDTO: Codable, Sendable {
     let experimentId: String
     let variantId: String
 }
@@ -117,6 +136,18 @@ struct AppActorExperimentExposureRequestDTO: Encodable, Sendable {
 /// Server response data for `POST /v1/experiments/exposures`.
 struct AppActorExperimentExposureResponseDTO: Decodable, Sendable {
     let accepted: Bool
+
+    private struct Payload: Decodable {
+        let accepted: Bool?
+        let data: Nested?
+        struct Nested: Decodable { let accepted: Bool? }
+    }
+
+    init(from decoder: Decoder) throws {
+        let payload = try Payload(from: decoder)
+        let flags = [payload.accepted, payload.data?.accepted].compactMap { $0 }
+        accepted = !flags.isEmpty && !flags.contains(false)
+    }
 }
 
 // MARK: - Fetch Result

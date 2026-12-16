@@ -201,7 +201,9 @@ extension AppActor {
     func refreshCustomerInfoAfterRevocation() async {
         guard paymentLifecycle == .configured,
               let manager = customerManager,
-              let appUserId = paymentStorage?.currentAppUserId,
+              let appUserId = paymentStorage?.currentAppUserId else { return }
+        await invalidateCustomerInfoCache(appUserId: appUserId)
+        guard customerManager === manager, paymentStorage?.currentAppUserId == appUserId,
               let info = try? await manager.getCustomerInfo(appUserId: appUserId, forceRefresh: true),
               customerManager === manager else { return }
         await setCustomerInfoIfIdentityMatches(info, expectedAppUserId: appUserId)
@@ -367,6 +369,7 @@ extension AppActor {
         logStep("offerings/api")
         guard !Task.isCancelled else { return }
 
+        let hadPendingReceipts = (paymentQueueStore?.pendingCount() ?? 0) > 0
         // 2. Sweep unfinished transactions from previous sessions.
         if let watcher = self.transactionWatcher {
             await watcher.sweepUnfinished()
@@ -374,13 +377,22 @@ extension AppActor {
         logStep("sweepUnfinished")
         guard !Task.isCancelled, isSessionCurrent(session) else { return }
 
-        // 3+4. Drain pending receipts and refresh customer info in one step.
-        // drainReceiptQueueAndRefreshCustomer() preserves the previous preload
-        // behavior. The new syncPurchases() is reserved for explicit quiet SK2 sync.
-        // The drain doesn't throw, so a failure is the customer refresh's own, which has already
-        // run its retries: not tried again here.
+        // A receipt sweep and drain always run. Only the automatic customer GET is optional.
         do {
-            let info = try await self.drainReceiptQueueAndRefreshCustomer()
+            let needsRefresh = hadPendingReceipts || (paymentQueueStore?.pendingCount() ?? 0) > 0
+            await paymentProcessor?.drainAll()
+            guard !Task.isCancelled, isSessionCurrent(session) else { return }
+            let info: AppActorCustomerInfo
+            if !needsRefresh, let manager = customerManager, let user = paymentStorage?.currentAppUserId,
+               await manager.isCustomerCacheFresh(appUserId: user),
+               let cached = await manager.cachedInfo(appUserId: user),
+               !cached.isComputedOffline, !customerInfo.isComputedOffline,
+               paymentStorage?.currentAppUserId == user, isSessionCurrent(session) {
+                info = cached
+                if customerInfo.appUserId == nil { await setCustomerInfoIfIdentityMatches(cached, expectedAppUserId: user) }
+            } else {
+                info = try await getCustomerInfo()
+            }
             if verboseBootstrap {
                 let activeKeys = info.activeEntitlementKeys
                 Log.sdk.verbose("Bootstrap sync+refresh OK — active entitlements: \(activeKeys.isEmpty ? "none" : activeKeys.joined(separator: ", "))")
@@ -418,6 +430,9 @@ extension AppActor {
             Log.sdk.debug("Bootstrap experiment evaluation failed: \(error.localizedDescription)")
         }
         logStep("experiments")
+        if isSessionCurrent(session), let user = paymentStorage?.currentAppUserId {
+            await experimentManager?.scheduleExposureDrain(appUserId: user)
+        }
 
         let totalMs = Int((CFAbsoluteTimeGetCurrent() - start) * 1000)
         Log.sdk.info("  ⏱ bootstrap: \(totalMs) ms")

@@ -106,6 +106,8 @@ enum ResponseSignatureVerifier {
 		requestPath: String,
 		method: String = "GET",
 		requestBody: Data? = nil,
+		sentETag: String? = nil,
+		cachedBodySha256: String? = nil,
 		v1Key: Curve25519.Signing.PublicKey? = v1PublicKey,
 		rootKey: Curve25519.Signing.PublicKey? = rootPublicKey,
 		deviceNow: () -> TimeInterval = { Date().timeIntervalSince1970 }
@@ -122,8 +124,22 @@ enum ResponseSignatureVerifier {
 			requestBody: requestBody,
 			v1Key: v1Key,
 			rootKey: rootKey,
+			sentETag: sentETag,
+			cachedBodySha256: cachedBodySha256,
 			now: calibratedNow
 		)
+
+		if isCatalog(response) {
+			guard initialResult == .timestampOutOfRange,
+			      let date = response.value(forHTTPHeaderField: "Date"),
+			      date.count == 29, date.hasSuffix(" GMT"),
+			      let server = AppActorClock.parseHTTPDate(date),
+			      verifyCatalog(response, body: body, apiKey: apiKey, target: requestPath,
+			                    sentETag: sentETag, digest: cachedBodySha256, key: v1Key, now: server) == .success,
+			      AppActorClock.calibrate(serverTimestamp: server, deviceNow: currentDeviceNow)
+			else { return initialResult }
+			return .success
+		}
 
 		guard let sentNonce,
 		      let sigTimestampStr = response.value(forHTTPHeaderField: "X-AppActor-Signature-Timestamp"),
@@ -200,8 +216,17 @@ enum ResponseSignatureVerifier {
 		requestBody: Data? = nil,
 		v1Key: Curve25519.Signing.PublicKey?,
 		rootKey: Curve25519.Signing.PublicKey?,
+		sentETag: String? = nil,
+		cachedBodySha256: String? = nil,
 		now: TimeInterval
 	) -> VerificationResult {
+		if isCatalog(response) {
+			guard sentNonce == nil, method == "GET", requestPath.hasPrefix(PublicCatalog.prefix) else {
+				return .signatureInvalid
+			}
+			return verifyCatalog(response, body: body, apiKey: apiKey, target: requestPath,
+			                     sentETag: sentETag, digest: cachedBodySha256, key: v1Key, now: now)
+		}
 
 		// ── Route 1: Nonce-based verification, bound to the request ──
 		if let sentNonce {
@@ -279,6 +304,41 @@ enum ResponseSignatureVerifier {
 		}
 
 		return verifySignature(signatureData, payloadData: payloadData, v1Key: v1Key, rootKey: rootKey, now: now)
+	}
+
+	private static func isCatalog(_ response: HTTPURLResponse) -> Bool {
+		response.value(forHTTPHeaderField: "X-AppActor-Signature-Mode")?.lowercased() == "catalog-v1"
+	}
+
+	private static func verifyCatalog(
+		_ response: HTTPURLResponse, body: Data, apiKey: String, target: String,
+		sentETag: String?, digest: String?, key: Curve25519.Signing.PublicKey?, now: TimeInterval
+	) -> VerificationResult {
+		let header = response.value(forHTTPHeaderField:)
+		guard let signature = header("X-AppActor-Signature"),
+		      let signed = header("X-AppActor-Signature-Timestamp"),
+		      let expires = header("X-AppActor-Signature-Expires"),
+		      let sha = header("X-AppActor-Body-SHA256"),
+		      let tag = header("ETag") else { return .signatureMissing }
+		guard let bytes = Data(base64Encoded: signature), bytes.count == v1SignatureSize,
+		      let start = TimeInterval(signed), let end = TimeInterval(expires),
+		      start.isFinite, end.isFinite, end > start, end - start <= 86400,
+		      sha.utf8.count == 64, sha.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) })
+		else { return .signatureInvalid }
+
+		guard AppActorETagManager.weakETagsMatch(tag, "\"\(sha)\"") else { return .signatureInvalid }
+		switch response.statusCode {
+		case 200:
+			guard PublicCatalog.hash(body) == sha else { return .signatureInvalid }
+		case 304:
+			guard body.isEmpty, let sentETag, AppActorETagManager.weakETagsMatch(tag, sentETag),
+			      sha == digest else { return .signatureInvalid }
+		default: return .signatureInvalid
+		}
+		guard start <= now + maxTimestampDrift, now <= end else { return .timestampOutOfRange }
+		let payload = ["catalog-v1", PublicCatalog.hash(Data(apiKey.utf8)), target, tag, signed, expires, sha]
+			.joined(separator: "\n")
+		return verifyV1(signature: bytes, payloadData: Data(payload.utf8), v1Key: key)
 	}
 
 	/// The signed bytes: `header`, then the body exactly as received (the server signs the UTF-8

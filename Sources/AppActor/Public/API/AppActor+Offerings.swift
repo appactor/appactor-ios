@@ -6,9 +6,9 @@ extension AppActor {
 
     /// Returns server-driven offerings enriched with StoreKit products.
     ///
-    /// Uses a fresh in-memory cache when available (5m foreground / 24h background TTL),
-    /// otherwise refreshes from the network (falling back to disk cache or bundled fallback
-    /// offerings on network/5xx failures). Multiple concurrent calls coalesce into one fetch.
+    /// A verified, locale-compatible disk cache can supply the first result while stale data
+    /// refreshes in the background. In-memory results stay fresh for five minutes in the
+    /// foreground and 24 hours in the background. Concurrent network requests coalesce.
     ///
     /// - Returns: The resolved `AppActorOfferings` with StoreKit-enriched products.
     /// - Throws: `AppActorError` on network, decode, or StoreKit failures.
