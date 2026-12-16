@@ -6,6 +6,8 @@ public enum AppActorOwnershipType: String, Sendable, Codable, Equatable {
     case purchased
     /// Shared via Family Sharing.
     case familyShared
+    /// Granted through a promotion.
+    case promotional = "promotional"
     /// Unknown or unrecognized ownership type.
     case unknown
 

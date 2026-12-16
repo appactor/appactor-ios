@@ -219,6 +219,12 @@ final class Block2LifecycleSyncTests: XCTestCase {
         XCTAssertTrue(appactor.lifecycleObservers.isEmpty, "reset() must remove all lifecycle observers")
     }
 
+    func testSweepLeavesUnverifiedTransactionsUnfinished() {
+        let tx = MockRevocableTx(id: 5, revocationDate: nil)
+        XCTAssertNil(AppActorTransactionWatcher.verifiedForSweep(.unverified(tx, .invalidSignature)))
+        XCTAssertEqual(AppActorTransactionWatcher.verifiedForSweep(.verified(tx))?.id, tx.id)
+    }
+
     func testTransactionWatcherSweepUnfinishedThrottlesRapidForegroundCalls() async {
         let queueStore = InMemoryPaymentQueueStore()
         let processor = AppActorPaymentProcessor(store: queueStore, client: mockClient)

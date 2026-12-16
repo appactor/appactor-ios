@@ -164,6 +164,7 @@ extension AppActor {
         let activeEntitlementsChanged = previousActiveKeys != info.activeEntitlementKeys
 
         if activeEntitlementsChanged {
+            let identity = paymentContext.identityGeneration
             let session = sessionGeneration
             self.paymentRemoteConfigs = nil
             self.paymentCachedExperiments = [:]
@@ -176,7 +177,8 @@ extension AppActor {
             }
 
             // Checked again: another snapshot, or an identity switch, can land during the clears.
-            guard sessionGeneration == session, isPublishable(info, expectedAppUserId: expectedAppUserId) else { return }
+            guard sessionGeneration == session, paymentContext.identityGeneration == identity,
+                  isPublishable(info, expectedAppUserId: expectedAppUserId) else { return }
         }
 
         self.customerInfo = info
@@ -197,13 +199,13 @@ extension AppActor {
     /// for the same identity. Gated on matching appUserId so identity transitions
     /// (login/logout reset to `.empty`, which carries a nil appUserId and `.distantPast`)
     /// and the very first real snapshot always apply. See `isSnapshot(_:olderThan:)` for
-    /// the ordering basis and its best-effort nature for receipt POSTs.
+    /// the ordering shared with disk writes.
     private func isPublishable(_ info: AppActorCustomerInfo, expectedAppUserId: String) -> Bool {
         guard paymentStorage?.currentAppUserId == expectedAppUserId else {
             Log.customer.debug("Discarding stale customer info — expected \(expectedAppUserId), current \(paymentStorage?.currentAppUserId ?? "nil")")
             return false
         }
-        if customerInfo.appUserId == info.appUserId,
+        if customerInfo.appUserId == expectedAppUserId,
            Self.isSnapshot(info, olderThan: customerInfo) {
             Log.customer.debug("Discarding out-of-order customer info — incoming snapshot older than current published snapshot")
             return false
@@ -211,20 +213,9 @@ extension AppActor {
         return true
     }
 
-    /// Returns `true` when `incoming` represents a strictly older snapshot than `current`.
-    ///
-    /// Picks a clock-consistent ordering basis so the monotonic guard in
-    /// ``setCustomerInfoIfIdentityMatches(_:expectedAppUserId:)`` never compares a
-    /// server-assigned timestamp against a locally-stamped one:
-    /// - When **both** snapshots carry a parseable server `requestDate`, compare those
-    ///   (authoritative across server responses — e.g. the customer endpoint).
-    /// - Otherwise compare `snapshotDate`, which is always present and is stamped on the
-    ///   same local clock when each response object is constructed. Receipt POST responses
-    ///   carry no server `requestDate`, so this orders them by response *construction/arrival*
-    ///   time. That is a best-effort heuristic (not a strict guarantee under network
-    ///   reordering) but it closes the common out-of-order window that causes the entitlement
-    ///   flicker this guard targets.
-    static func isSnapshot(_ incoming: AppActorCustomerInfo, olderThan current: AppActorCustomerInfo) -> Bool {
+    /// Compare server dates when both responses supply one. Otherwise use the local
+    /// construction dates, keeping server and device clocks separate for legacy responses.
+    nonisolated static func isSnapshot(_ incoming: AppActorCustomerInfo, olderThan current: AppActorCustomerInfo) -> Bool {
         if let incomingRequest = incoming.requestDateParsed,
            let currentRequest = current.requestDateParsed {
             return incomingRequest < currentRequest

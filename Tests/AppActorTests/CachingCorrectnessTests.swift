@@ -1,4 +1,5 @@
 import XCTest
+import CryptoKit
 import Foundation
 @testable import AppActor
 
@@ -320,6 +321,13 @@ final class CachingCorrectnessTests: XCTestCase {
 
 // MARK: - CACH-03: Identity Change Cache Preservation Tests
 
+private struct CustomerCacheKeychain: AppActorCacheKeychainStore {
+    private let key = SymmetricKey(size: .bits256)
+    func readKey() -> AppActorCacheKeyReadResult { .found(key) }
+    func writeKey(_ key: SymmetricKey) -> AppActorCacheKeyWriteResult { .duplicateItem }
+    func deleteKey() {}
+}
+
 @MainActor
 final class CacheIdentityChangeTests: XCTestCase {
 
@@ -343,7 +351,7 @@ final class CacheIdentityChangeTests: XCTestCase {
         cacheDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("appactor_identity_test_\(UUID().uuidString)", isDirectory: true)
         try? FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
-        diskStore = AppActorCacheDiskStore(directory: cacheDir)
+        diskStore = AppActorCacheDiskStore(directory: cacheDir, crypto: .init(keychain: CustomerCacheKeychain()))
         etagManager = AppActorETagManager(diskStore: diskStore)
 
         // Create managers with shared etagManager
@@ -681,6 +689,99 @@ final class CacheIdentityChangeTests: XCTestCase {
 
         // VERIFY: Payment lifecycle is idle after reset
         XCTAssertEqual(appactor.paymentLifecycle, .idle, "CACH-03: paymentLifecycle must be .idle after reset()")
+    }
+
+    func testSyncResponseAfterLogoutCannotReseedCustomer() async throws {
+        storage.setAppUserId("logout-user")
+        appactor.storeKitSilentSyncFetcher = MockStoreKitSilentSyncFetcher(appTransactionHandler: {
+            .init(bundleId: "test", environment: "sandbox", jwsRepresentation: "jws")
+        })
+        client.postReceiptHandler = { _ in
+            try await AppActor.shared.logOut()
+            return .init(status: "ok", customer: .init())
+        }
+        do {
+            _ = try await appactor.syncPurchases()
+            XCTFail("Sync should discard the outgoing user's result")
+        } catch let error as AppActorError {
+            XCTAssertEqual(error.code, "STATE_CHANGED")
+        }
+        let cached = await customerManager.cachedInfo(appUserId: "logout-user")
+        XCTAssertNil(cached)
+        XCTAssertNil(appactor.customerInfo.appUserId)
+    }
+
+    func testRestoreCannotSwitchUsersDuringAppStoreSync() async throws {
+        storage.setAppUserId("before-sync")
+        appactor.storeKitSilentSyncFetcher = MockStoreKitSilentSyncFetcher()
+        appactor.paymentContext.appStoreSync = {
+            _ = try await AppActor.shared.logIn(newAppUserId: "after-sync")
+        }
+        defer { appactor.paymentContext.appStoreSync = AppActorPaymentContext.defaultAppStoreSync }
+        do {
+            _ = try await appactor.restorePurchases(syncWithAppStore: true)
+            XCTFail("Restore should stop after an identity change")
+        } catch let error as AppActorError {
+            XCTAssertEqual(error.code, "STATE_CHANGED")
+        }
+        XCTAssertTrue(client.getCustomerCalls.isEmpty)
+        XCTAssertEqual(appactor.customerInfo.appUserId, "after-sync")
+    }
+
+    func testBulkRestoreAfterLoginDoesNotReseedOrRebindOldUser() async throws {
+        storage.setAppUserId("restore-a")
+        appactor.storeKitSilentSyncFetcher = MockStoreKitSilentSyncFetcher(revokedTransactionsHandler: {
+            [.init(transactionId: "tx", originalTransactionId: "tx", productId: "sku", bundleId: "test",
+                   environment: "sandbox", storefront: nil, jwsRepresentation: "jws")]
+        })
+        client.postRestoreHandler = { request in
+            _ = try await AppActor.shared.logIn(newAppUserId: "restore-b")
+            return .init(customerInfo: .init(appUserId: request.appUserId), restoredCount: 0, transferred: false,
+                         recordedTransactionIds: [], requestId: nil, customerETag: nil, signatureVerified: false)
+        }
+        do {
+            _ = try await appactor.restorePurchases()
+            XCTFail("Restore should discard the outgoing user's result")
+        } catch let error as AppActorError {
+            XCTAssertEqual(error.code, "STATE_CHANGED")
+        }
+        let old = await customerManager.cachedInfo(appUserId: "restore-a")
+        let current = await customerManager.cachedInfo()
+        XCTAssertNil(old)
+        XCTAssertEqual(current?.appUserId, "restore-b")
+        XCTAssertEqual(appactor.customerInfo.appUserId, "restore-b")
+        XCTAssertTrue(client.getCustomerCalls.isEmpty)
+    }
+
+    func testLateReceiptAndGetCannotReplaceNewerCustomerOrETag() async throws {
+        let user = "ordered"
+        storage.setAppUserId(user)
+        let newer = AppActorCustomerInfo(appUserId: user, requestId: "new",
+                                         requestDate: AppActorCustomerDateParser.date(from: "2026-05-01T00:00:00Z"))
+        appactor.customerInfo = newer
+        await customerManager.seedCache(info: newer, eTag: "new", appUserId: user, verified: true)
+        appactor.storeKitSilentSyncFetcher = MockStoreKitSilentSyncFetcher(appTransactionHandler: {
+            .init(bundleId: "test", environment: "sandbox", jwsRepresentation: "jws")
+        })
+        client.postReceiptHandler = { _ in
+            try JSONDecoder().decode(AppActorReceiptPostResponse.self, from: Data(
+                #"{"status":"ok","requestDate":"2026-04-01T00:00:00Z","customer":{}}"#.utf8
+            ))
+        }
+        let receipt = try await appactor.syncPurchases()
+        XCTAssertEqual(receipt.requestDate, AppActorCustomerDateParser.date(from: "2026-04-01T00:00:00Z"))
+        XCTAssertEqual(appactor.customerInfo.requestId, "new")
+        let afterSeed = await etagManager.eTag(for: .customer(appUserId: user))
+        XCTAssertEqual(afterSeed, "new")
+
+        client.getCustomerHandler = { _, _ in
+            .fresh(.init(appUserId: user, requestDate: .distantPast), eTag: "old", requestId: nil, signatureVerified: false)
+        }
+        _ = try await customerManager.getCustomerInfo(appUserId: user, forceRefresh: true)
+        let cached = await etagManager.cached(AppActorCustomerInfo.self, for: .customer(appUserId: user))
+        XCTAssertEqual(cached?.value.requestId, "new")
+        XCTAssertEqual(cached?.verification, .verified)
+        XCTAssertEqual(cached?.eTag, "new")
     }
 
     // MARK: - ios-19: Out-of-order customer info guard

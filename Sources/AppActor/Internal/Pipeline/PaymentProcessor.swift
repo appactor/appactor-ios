@@ -657,7 +657,8 @@ actor AppActorPaymentProcessor {
             Log.receipts.info("[key=\(item.key)] Transaction \(item.transactionId) posted ok (request_id: \(response.requestId ?? "none"), finish: \(response.finishTransaction ?? true))")
             emitEvent(.postedOk(transactionId: item.transactionId), item: item)
             let customerInfo = response.customer.map {
-                AppActorCustomerInfo(dto: $0, appUserId: item.appUserId, requestDate: nil).withVerification(verification)
+                AppActorCustomerInfo(dto: $0, appUserId: item.appUserId, requestDate: response.requestDate,
+                                     requestId: response.requestId).withVerification(verification)
             }
             rememberCompletedResult(key: item.key, result: .success(customerInfo))
             if let customerInfo {

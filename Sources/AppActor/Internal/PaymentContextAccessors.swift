@@ -160,7 +160,7 @@ extension AppActor {
 @MainActor
 final class IdentityTransitionGate {
     nonisolated init() {}
-    private var busy = false
+    private(set) var busy = false
     private var waiters: [(id: UUID, continuation: CheckedContinuation<Void, Error>)] = []
 
     func acquire() async throws {

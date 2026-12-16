@@ -53,6 +53,8 @@ struct AppActorRestoreTransactionItem: Encodable, Sendable {
 /// `customer` is the full CustomerInfo view that `GET /v1/customers` returns. The response's
 /// `user` is a different, reduced view; the SDK does not read it.
 struct AppActorRestoreResponseData: Decodable, Sendable {
+    let requestDate: String?
+    let snapshotDate: String?
     let customer: AppActorCustomerDTO
     let restoredCount: Int
     let transferred: Bool

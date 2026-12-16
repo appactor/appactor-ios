@@ -798,7 +798,7 @@ extension AppActor {
     }
 }
 
-private extension AppActor {
+extension AppActor {
     @MainActor
     final class IdentityTransition {
         private unowned let sdk: AppActor
@@ -818,12 +818,23 @@ private extension AppActor {
             }
         }
 
+        /// Store reads must also stop during the cache clears before the ID rotates.
+        func check(appUserId: String) throws {
+            try check()
+            guard !sdk.paymentContext.identityGate.busy, sdk.paymentStorage?.currentAppUserId == appUserId else {
+                throw AppActorError.stateChangedDuringOperation
+            }
+        }
+
         func advance() {
             sdk.paymentContext.identityGeneration &+= 1
             identity = sdk.paymentContext.identityGeneration
         }
     }
 
+}
+
+private extension AppActor {
     func withIdentityTransition<Result: Sendable>(
         _ operation: (IdentityTransition, any AppActorPaymentStorage) async throws -> Result
     ) async throws -> Result {
