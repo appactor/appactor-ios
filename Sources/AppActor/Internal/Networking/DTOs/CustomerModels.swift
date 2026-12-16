@@ -11,13 +11,14 @@ struct AppActorCustomerResponseDTO: Decodable, Sendable {
     let requestId: String?
 
     private enum CodingKeys: String, CodingKey {
-        case requestDate, requestDateMs, customer, requestId, data
+        case requestDate, snapshotDate, requestDateMs, customer, requestId, data
     }
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
 
-        self.requestDate = try? container.decodeIfPresent(String.self, forKey: .requestDate)
+        self.requestDate = (try? container.decodeIfPresent(String.self, forKey: .requestDate))
+            ?? (try? container.decodeIfPresent(String.self, forKey: .snapshotDate))
         self.requestDateMs = try? container.decodeIfPresent(Int64.self, forKey: .requestDateMs)
         self.requestId = try? container.decodeIfPresent(String.self, forKey: .requestId)
 
@@ -54,6 +55,8 @@ struct AppActorCustomerResponseDTO: Decodable, Sendable {
 /// not arrays. Example: `"entitlements": { "premium": { ... } }`.
 /// For a user with no entitlements/subscriptions, backend returns `{}`.
 struct AppActorCustomerDTO: Codable, Sendable {
+    let requestDate: String?
+    let snapshotDate: String?
     let entitlements: [String: AppActorEntitlementDTO]?
     let subscriptions: [String: AppActorSubscriptionDTO]?
     let nonSubscriptions: [String: [AppActorNonSubscriptionDTO]]?
@@ -63,12 +66,15 @@ struct AppActorCustomerDTO: Codable, Sendable {
     let lastSeen: String?
 
     private enum CodingKeys: String, CodingKey {
+        case requestDate, snapshotDate
         case entitlements, subscriptions, nonSubscriptions
         case managementUrl, tokenBalance, firstSeen, lastSeen
     }
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.requestDate = try? container.decodeIfPresent(String.self, forKey: .requestDate)
+        self.snapshotDate = try? container.decodeIfPresent(String.self, forKey: .snapshotDate)
         // Decode the purchase collections strictly (no `try?`): a genuine shape
         // drift in the entitlements/subscriptions/nonSubscriptions payload must
         // propagate as a decodingError so callers can keep the prior cached state,
@@ -85,6 +91,8 @@ struct AppActorCustomerDTO: Codable, Sendable {
     }
 
     init(
+        requestDate: String? = nil,
+        snapshotDate: String? = nil,
         entitlements: [String: AppActorEntitlementDTO]? = nil,
         subscriptions: [String: AppActorSubscriptionDTO]? = nil,
         nonSubscriptions: [String: [AppActorNonSubscriptionDTO]]? = nil,
@@ -93,6 +101,8 @@ struct AppActorCustomerDTO: Codable, Sendable {
         firstSeen: String? = nil,
         lastSeen: String? = nil
     ) {
+        self.requestDate = requestDate
+        self.snapshotDate = snapshotDate
         self.entitlements = entitlements
         self.subscriptions = subscriptions
         self.nonSubscriptions = nonSubscriptions
@@ -110,6 +120,7 @@ struct AppActorTokenBalanceDTO: Codable, Sendable {
 }
 
 struct AppActorEntitlementDTO: Codable, Sendable {
+    let willRenew: Bool?
     let isActive: Bool?
     let productId: String?
     let basePlanId: String?
@@ -131,7 +142,38 @@ struct AppActorEntitlementDTO: Codable, Sendable {
     let activePromotionalOfferType: String?
     let activePromotionalOfferId: String?
 
+    // PaymentClient uses default keys. Accept the legacy snake-case field without
+    // globally transforming product or entitlement identifiers in dictionary keys.
+    private enum LegacyKeys: String, CodingKey { case willRenew = "will_renew" }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        willRenew = try c.decodeIfPresent(Bool.self, forKey: .willRenew)
+            ?? decoder.container(keyedBy: LegacyKeys.self).decodeIfPresent(Bool.self, forKey: .willRenew)
+        isActive = try c.decodeIfPresent(Bool.self, forKey: .isActive)
+        productId = try c.decodeIfPresent(String.self, forKey: .productId)
+        basePlanId = try c.decodeIfPresent(String.self, forKey: .basePlanId)
+        offerId = try c.decodeIfPresent(String.self, forKey: .offerId)
+        expiresAt = try c.decodeIfPresent(String.self, forKey: .expiresAt)
+        purchaseDate = try c.decodeIfPresent(String.self, forKey: .purchaseDate)
+        status = try c.decodeIfPresent(String.self, forKey: .status)
+        store = try c.decodeIfPresent(String.self, forKey: .store)
+        grantedBy = try c.decodeIfPresent(String.self, forKey: .grantedBy)
+        ownershipType = try c.decodeIfPresent(String.self, forKey: .ownershipType)
+        periodType = try c.decodeIfPresent(String.self, forKey: .periodType)
+        isSandbox = try c.decodeIfPresent(Bool.self, forKey: .isSandbox)
+        gracePeriodExpiresAt = try c.decodeIfPresent(String.self, forKey: .gracePeriodExpiresAt)
+        billingIssueDetectedAt = try c.decodeIfPresent(String.self, forKey: .billingIssueDetectedAt)
+        unsubscribeDetectedAt = try c.decodeIfPresent(String.self, forKey: .unsubscribeDetectedAt)
+        cancellationReason = try c.decodeIfPresent(String.self, forKey: .cancellationReason)
+        renewedAt = try c.decodeIfPresent(String.self, forKey: .renewedAt)
+        startsAt = try c.decodeIfPresent(String.self, forKey: .startsAt)
+        activePromotionalOfferType = try c.decodeIfPresent(String.self, forKey: .activePromotionalOfferType)
+        activePromotionalOfferId = try c.decodeIfPresent(String.self, forKey: .activePromotionalOfferId)
+    }
+
     init(
+        willRenew: Bool? = nil,
         isActive: Bool? = nil,
         productId: String? = nil,
         basePlanId: String? = nil,
@@ -153,6 +195,7 @@ struct AppActorEntitlementDTO: Codable, Sendable {
         activePromotionalOfferType: String? = nil,
         activePromotionalOfferId: String? = nil
     ) {
+        self.willRenew = willRenew
         self.isActive = isActive
         self.productId = productId
         self.basePlanId = basePlanId
@@ -317,7 +360,7 @@ extension AppActorCustomerInfo {
             snapshotDate: Date(),
             appUserId: appUserId,
             requestId: requestId,
-            requestDate: requestDate.flatMap { AppActorCustomerDateParser.date(from: $0) },
+            requestDate: (requestDate ?? dto.requestDate ?? dto.snapshotDate).flatMap { AppActorCustomerDateParser.date(from: $0) },
             firstSeen: dto.firstSeen.flatMap { AppActorCustomerDateParser.date(from: $0) },
             lastSeen: dto.lastSeen.flatMap { AppActorCustomerDateParser.date(from: $0) },
             managementUrl: dto.managementUrl
@@ -348,7 +391,7 @@ extension AppActorEntitlementInfo {
             expirationDate: dto.expiresAt.flatMap { AppActorCustomerDateParser.date(from: $0) },
             ownershipType: dto.ownershipType.map(AppActorOwnershipType.init(serverValue:)) ?? .unknown,
             periodType: dto.periodType.flatMap { AppActorPeriodType(rawValue: $0) } ?? .unknown,
-            willRenew: dto.unsubscribeDetectedAt == nil && (dto.isActive ?? false),
+            willRenew: dto.willRenew ?? (dto.unsubscribeDetectedAt == nil && (dto.isActive ?? false)),
             subscriptionStatus: AppActorSubscriptionStatus(serverStatus: dto.status),
             store: dto.store.flatMap { AppActorStore(rawValue: $0) },
             basePlanId: dto.basePlanId,
@@ -406,6 +449,7 @@ extension AppActorNonSubscription {
         _ = fallbackKey
         self.init(
             productIdentifier: productIdentifier,
+            basePlanId: dto.basePlanId,
             offerId: dto.offerId,
             purchaseDate: dto.purchaseDate.flatMap { AppActorCustomerDateParser.date(from: $0) },
             store: dto.store.flatMap { AppActorStore(rawValue: $0) },

@@ -75,6 +75,17 @@ actor AppActorCacheDiskStore {
         }
     }
 
+    /// Compare and replace in one actor turn, including the ETag and verification metadata.
+    func saveCustomer(_ info: AppActorCustomerInfo, entry: AppActorCacheEntry, for resource: AppActorCacheResource) {
+        guard !Task.isCancelled else { return }
+        if let existing = load(resource), existing.resolvedVerification != .failed,
+           let current = try? JSONDecoder().decode(AppActorCustomerInfo.self, from: existing.data),
+           AppActor.isSnapshot(info, olderThan: current) {
+            return
+        }
+        save(entry, for: resource)
+    }
+
     func save(_ entry: AppActorCacheEntry, for resource: AppActorCacheResource) {
         let plaintext: Data
         do {

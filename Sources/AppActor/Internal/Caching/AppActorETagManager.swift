@@ -62,6 +62,12 @@ actor AppActorETagManager {
         await diskStore.save(makeCacheEntry(data: data, eTag: eTag, verified: verified), for: resource)
     }
 
+    func storeCustomer(_ info: AppActorCustomerInfo, for resource: AppActorCacheResource, eTag: String?, verified: Bool) async {
+        guard let data = try? encoder.encode(info) else { return }
+        let entry = makeCacheEntry(data: data, eTag: eTag, verified: verified)
+        await diskStore.saveCustomer(info, entry: entry, for: resource)
+    }
+
     /// Stores raw Data as a fresh 200 response.
     func storeFreshData(_ data: Data, for resource: AppActorCacheResource, eTag: String?, verified: Bool? = nil) async {
         await diskStore.save(makeCacheEntry(data: data, eTag: eTag, verified: verified), for: resource)

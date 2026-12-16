@@ -3,6 +3,52 @@ import XCTest
 
 final class CustomerInfoTests: XCTestCase {
 
+    func testGraceDeadlineControlsBothModels() {
+        let now = Date()
+        let past = now.addingTimeInterval(-3600)
+        let future = now.addingTimeInterval(3600)
+        let cases: [(Date, Date?, Bool, Bool)] = [
+            (past, future, true, true), (past, past, true, false),
+            (future, past, true, true), (past, nil, true, true), (past, nil, false, false)
+        ]
+        for (expiry, grace, granted, active) in cases {
+            let entitlement = AppActorEntitlementInfo(
+                id: "pro", isActive: granted, expirationDate: expiry,
+                subscriptionStatus: .gracePeriod, gracePeriodExpiresAt: grace
+            )
+            let subscription = AppActorSubscriptionInfo(
+                productIdentifier: "monthly", isActive: granted, expiresDate: expiry,
+                status: "grace", gracePeriodExpiresAt: grace
+            )
+            XCTAssertEqual(entitlement.isActive(at: now), active)
+            XCTAssertEqual(subscription.isActive(at: now), active)
+        }
+    }
+
+    func testServerRenewalAndPromotionalOwnershipSurviveCacheRoundTrip() throws {
+        let data = Data("""
+        {"entitlements":{
+          "lifetime":{"isActive":true,"periodType":"lifetime","willRenew":false},
+          "promo":{"isActive":true,"ownershipType":"promotional","willRenew":false},
+          "prepaid":{"isActive":true,"basePlanId":"prepaid","will_renew":false},
+          "renewing":{"isActive":true,"unsubscribeDetectedAt":"2026-01-01T00:00:00Z","willRenew":true},
+          "legacy":{"isActive":true}
+        },"nonSubscriptions":{"coins":[{"basePlanId":"pack"}]}}
+        """.utf8)
+        let dto = try JSONDecoder().decode(AppActorCustomerDTO.self, from: data)
+        let info = AppActorCustomerInfo(dto: dto, appUserId: "test", requestDate: nil)
+        let encoded = try JSONEncoder().encode(info)
+        let cached = try JSONDecoder().decode(AppActorCustomerInfo.self, from: encoded)
+        for key in ["lifetime", "promo", "prepaid"] {
+            XCTAssertEqual(cached.entitlements[key]?.willRenew, false, key)
+        }
+        XCTAssertEqual(cached.entitlements["renewing"]?.willRenew, true)
+        XCTAssertEqual(cached.entitlements["legacy"]?.willRenew, true)
+        XCTAssertEqual(cached.entitlements["promo"]?.ownershipType.rawValue, "promotional")
+        let purchase = try XCTUnwrap(cached.nonSubscriptions["coins"]?.first)
+        XCTAssertEqual(purchase.basePlanId, "pack")
+    }
+
     // MARK: - Empty CustomerInfo
 
     func testEmptyCustomerInfo() {

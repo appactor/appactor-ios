@@ -444,6 +444,7 @@ final class AppActorPaymentClient: AppActorPaymentClientProtocol, Sendable {
                         error: decoded.error,
                         retryAfterSeconds: decoded.retryAfterSeconds,
                         requestId: decoded.requestId,
+                        requestDate: decoded.requestDate,
                         finishTransaction: decoded.finishTransaction,
                         signatureVerified: signatureVerified
                     )
@@ -520,7 +521,8 @@ final class AppActorPaymentClient: AppActorPaymentClientProtocol, Sendable {
             let customerInfo = AppActorCustomerInfo(
                 dto: envelope.data.customer,
                 appUserId: request.appUserId,
-                requestDate: nil,
+                requestDate: envelope.requestDate ?? envelope.data.requestDate
+                    ?? envelope.snapshotDate ?? envelope.data.snapshotDate,
                 requestId: envelope.requestId
             )
             let responseETag = self.normalizeETag(http.value(forHTTPHeaderField: "ETag"))

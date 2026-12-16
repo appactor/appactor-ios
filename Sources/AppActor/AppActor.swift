@@ -174,10 +174,13 @@ public final class AppActor: ObservableObject {
               let storage = paymentStorage else {
             throw AppActorError.notConfigured
         }
+        let appUserId = storage.ensureAppUserId()
+        let identity = IdentityTransition(self)
+        try identity.check(appUserId: appUserId)
         if syncWithAppStore {
             try await paymentContext.appStoreSync()
+            try identity.check(appUserId: appUserId)
         }
-        let appUserId = storage.ensureAppUserId()
 
         // Step 1: Collect verified entitlements + any un-ledgered revoked transactions
         async let silentAppTransaction = silentSyncFetcher.appTransaction()
@@ -243,8 +246,10 @@ public final class AppActor: ObservableObject {
             }
         }
 
+        try identity.check(appUserId: appUserId)
         if !combinedCandidates.isEmpty || restoreAppTransaction != nil {
             await prepareReceipt(appUserId: appUserId)
+            try identity.check(appUserId: appUserId)
         }
 
         // Step 2: If no transactions, just refresh customer info
@@ -265,17 +270,20 @@ public final class AppActor: ObservableObject {
                         sdkVersion: restoreContext.sdkVersion
                     )
                 )
+                try identity.check(appUserId: appUserId)
                 let info = try await resolveRestoreCustomerInfo(
                     from: result,
                     appUserId: appUserId,
                     hasOverflow: false,
                     customerManager: customerManager
                 )
+                try identity.check(appUserId: appUserId)
                 await setCustomerInfoIfIdentityMatches(info, expectedAppUserId: appUserId)
                 Log.sdk.info("✅ Purchases restored via AppTransaction fallback")
                 return info
             }
             let info = try await customerManager.getCustomerInfo(appUserId: appUserId, forceRefresh: true)
+            try identity.check(appUserId: appUserId)
             await setCustomerInfoIfIdentityMatches(info, expectedAppUserId: appUserId)
             Log.sdk.info("✅ Purchases restored (no transactions)")
             return info
@@ -310,6 +318,7 @@ public final class AppActor: ObservableObject {
             // Step 4: POST bulk restore
             let result = try await client.postRestore(request)
 
+            try identity.check(appUserId: appUserId)
             // Step 5: Finish only the transactions the server recorded (see
             // AppActorRestoreItemDTO). The rest are not finished, ledgered or dropped from the
             // queue, so an unfinished one is posted again by the receipt queue or the next
@@ -338,6 +347,7 @@ public final class AppActor: ObservableObject {
             let liveOverflow = overflow.compactMap(\.liveEntry)
             if !liveOverflow.isEmpty {
                 for entry in liveOverflow {
+                    try identity.check(appUserId: appUserId)
                     await watcher.handleVerifiedTransaction(
                         entry.transaction,
                         jws: entry.jws,
@@ -371,7 +381,9 @@ public final class AppActor: ObservableObject {
                         sdkOriginated: restoreContext.sdkOriginated,
                         sdkVersion: restoreContext.sdkVersion
                     )
+                    try identity.check(appUserId: appUserId)
                     let chunkResult = try await client.postRestore(chunkRequest)
+                    try identity.check(appUserId: appUserId)
                     let chunkKeys = chunk
                         .filter { chunkResult.recordedTransactionIds.contains($0.transactionId) }
                         .map {
@@ -386,6 +398,7 @@ public final class AppActor: ObservableObject {
                 }
             }
 
+            try identity.check(appUserId: appUserId)
             // Step 7: Seed customer cache for ETag reuse
             let restoreVerification = AppActorVerificationResult.from(signatureVerified: result.signatureVerified)
             await customerManager.seedCache(
@@ -395,6 +408,7 @@ public final class AppActor: ObservableObject {
                 verified: result.signatureVerified
             )
 
+            try identity.check(appUserId: appUserId)
             // Step 8: If overflow receipts were replayed, force a final authoritative snapshot before returning.
             let finalInfo = try await resolveRestoreCustomerInfo(
                 from: result,
@@ -402,6 +416,7 @@ public final class AppActor: ObservableObject {
                 hasOverflow: !liveOverflow.isEmpty || !revokedOverflow.isEmpty,
                 customerManager: customerManager
             )
+            try identity.check(appUserId: appUserId)
             await setCustomerInfoIfIdentityMatches(finalInfo, expectedAppUserId: appUserId)
             Log.sdk.info("✅ Purchases restored (bulk: \(result.restoredCount) restored, transferred=\(result.transferred))")
             return finalInfo
@@ -410,11 +425,15 @@ public final class AppActor: ObservableObject {
             // fallback's fresh fetch would write back the cache that teardown is deleting.
             throw CancellationError()
         } catch {
+            try identity.check(appUserId: appUserId)
             // Fallback: Bulk failed — fall back to single-receipt pipeline
             Log.sdk.warn("Bulk restore failed (\(error.localizedDescription)), falling back to single-receipt pipeline")
             await watcher.scanCurrentEntitlements()
+            try identity.check(appUserId: appUserId)
             await processor.drainAll()
+            try identity.check(appUserId: appUserId)
             let info = try await customerManager.getCustomerInfo(appUserId: appUserId, forceRefresh: true)
+            try identity.check(appUserId: appUserId)
             await setCustomerInfoIfIdentityMatches(info, expectedAppUserId: appUserId)
             Log.sdk.info("✅ Purchases restored (fallback)")
             return info
@@ -486,6 +505,8 @@ public final class AppActor: ObservableObject {
         }
 
         let appUserId = storage.ensureAppUserId()
+        let identity = IdentityTransition(self)
+        try identity.check(appUserId: appUserId)
         async let firstVerifiedTransaction = silentSyncFetcher.firstVerifiedTransaction()
         async let silentAppTransaction = silentSyncFetcher.appTransaction()
         let unledgeredRevoked = await unledgeredRevokedTransactions(
@@ -495,10 +516,14 @@ public final class AppActor: ObservableObject {
             processor: paymentProcessor
         )
 
+        let first = await firstVerifiedTransaction
+        let appTransaction = await silentAppTransaction
+        try identity.check(appUserId: appUserId)
+
         if !unledgeredRevoked.isEmpty {
             var seenIds = Set<String>()
             var syncItems: [AppActorRestoreTransactionItem] = []
-            if let first = await firstVerifiedTransaction, seenIds.insert(first.transactionId).inserted {
+            if let first, seenIds.insert(first.transactionId).inserted {
                 syncItems.append(
                     AppActorRestoreTransactionItem(
                         transactionId: first.transactionId,
@@ -519,7 +544,7 @@ public final class AppActor: ObservableObject {
                 appUserId: appUserId,
                 sourceIntent: "sync",
                 transactions: Array(syncItems.prefix(Self.restoreBulkTransactionLimit)),
-                signedAppTransactionInfo: await silentAppTransaction?.jwsRepresentation,
+                signedAppTransactionInfo: appTransaction?.jwsRepresentation,
                 clientPurchaseAttemptStartedAt: context.clientPurchaseAttemptStartedAtString,
                 clientObservedAt: context.clientObservedAtString,
                 clientDeliverySource: context.clientDeliverySource.rawValue,
@@ -528,7 +553,9 @@ public final class AppActor: ObservableObject {
                 sdkVersion: context.sdkVersion
             )
             await prepareReceipt(appUserId: appUserId)
+            try identity.check(appUserId: appUserId)
             let result = try await client.postRestore(request)
+            try identity.check(appUserId: appUserId)
             let recordedKeys = unledgeredRevoked
                 .filter { result.recordedTransactionIds.contains($0.transactionId) }
                 .map {
@@ -541,6 +568,7 @@ public final class AppActor: ObservableObject {
             if !recordedKeys.isEmpty {
                 await paymentProcessor?.markPostedAndReconcile(keys: recordedKeys)
             }
+            try identity.check(appUserId: appUserId)
             let verification = AppActorVerificationResult.from(signatureVerified: result.signatureVerified)
             let info = result.customerInfo.withVerification(verification)
             await customerManager.seedCache(
@@ -549,51 +577,45 @@ public final class AppActor: ObservableObject {
                 appUserId: appUserId,
                 verified: result.signatureVerified
             )
+            try identity.check(appUserId: appUserId)
             await setCustomerInfoIfIdentityMatches(info, expectedAppUserId: appUserId)
             return info
         }
 
-        if let transaction = await firstVerifiedTransaction {
-            let request = makeSilentSyncRequest(
-                from: transaction,
-                appUserId: appUserId,
-                appTransaction: await silentAppTransaction
-            )
+        let request: AppActorReceiptPostRequest?
+        if let first {
+            request = makeSilentSyncRequest(from: first, appUserId: appUserId, appTransaction: appTransaction)
+        } else if let appTransaction {
+            request = makeSilentSyncAppTransactionRequest(appTransaction: appTransaction, appUserId: appUserId)
+        } else {
+            request = nil
+        }
+        if let request {
             await prepareReceipt(appUserId: appUserId)
+            try identity.check(appUserId: appUserId)
             let response = try await client.postReceipt(request)
+            try identity.check(appUserId: appUserId)
             let info = try await resolveSilentSyncCustomerInfo(
                 from: response,
                 appUserId: appUserId,
                 customerManager: customerManager
             )
+            try identity.check(appUserId: appUserId)
             await setCustomerInfoIfIdentityMatches(info, expectedAppUserId: appUserId)
             return info
         }
 
-        if let appTransaction = await silentAppTransaction {
-            let request = makeSilentSyncAppTransactionRequest(
-                appTransaction: appTransaction,
-                appUserId: appUserId
-            )
-            await prepareReceipt(appUserId: appUserId)
-            let response = try await client.postReceipt(request)
-            let info = try await resolveSilentSyncCustomerInfo(
-                from: response,
-                appUserId: appUserId,
-                customerManager: customerManager
-            )
-            await setCustomerInfoIfIdentityMatches(info, expectedAppUserId: appUserId)
-            return info
-        }
-
-        if let cachedInfo = await customerManager.cachedInfo(),
+        if let cachedInfo = await customerManager.cachedInfo(appUserId: appUserId),
            shouldReturnCachedCustomerInfoForQuietSync(cachedInfo, expectedAppUserId: appUserId) {
             Log.customer.debug("Quiet sync: returning cached customer info after store sync candidates were exhausted")
+            try identity.check(appUserId: appUserId)
             await setCustomerInfoIfIdentityMatches(cachedInfo, expectedAppUserId: appUserId)
             return cachedInfo
         }
 
+        try identity.check(appUserId: appUserId)
         let info = try await customerManager.getCustomerInfo(appUserId: appUserId)
+        try identity.check(appUserId: appUserId)
         await setCustomerInfoIfIdentityMatches(info, expectedAppUserId: appUserId)
         return info
     }
@@ -687,7 +709,8 @@ public final class AppActor: ObservableObject {
         switch response.status {
         case "ok":
             if let customer = response.customer {
-                let info = AppActorCustomerInfo(dto: customer, appUserId: appUserId, requestDate: nil)
+                let info = AppActorCustomerInfo(dto: customer, appUserId: appUserId, requestDate: response.requestDate,
+                                                requestId: response.requestId)
                     .withVerification(verification)
                 await customerManager.seedCache(info: info, eTag: nil, appUserId: appUserId, verified: response.signatureVerified)
                 return info

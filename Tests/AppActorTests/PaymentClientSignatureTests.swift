@@ -310,7 +310,7 @@ final class PaymentClientSignatureTests: XCTestCase {
           "customer":{"entitlements":{"pro":{"isActive":true,"productId":"pro_monthly","periodType":"trial","isSandbox":true,"unsubscribeDetectedAt":"2026-09-20T00:00:00.000Z"}},"subscriptions":{"pro_monthly":{"productId":"pro_monthly","isActive":true,"expiresAt":"2099-01-01T00:00:00.000Z","periodType":"trial","isSandbox":true,"unsubscribeDetectedAt":"2026-09-20T00:00:00.000Z"}},"nonSubscriptions":{},"firstSeen":"2026-01-01T00:00:00.000Z","lastSeen":"2026-09-26T00:00:00.000Z"},
           "restoredCount":1,"transferred":false,"hasFailures":false,
           "items":[{"transactionId":"1001","status":"restored","replayedCount":0,"didMutate":true,"userId":"u1"}]
-        },"requestId":"req_restore_views"}
+        },"requestDate":"2026-09-26T00:00:00Z","requestId":"req_restore_views"}
         """.utf8)
         PaymentClientURLProtocol.handler = { request in
             (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!, body)
@@ -326,6 +326,7 @@ final class PaymentClientSignatureTests: XCTestCase {
         )
 
         let info = result.customerInfo
+        XCTAssertEqual(info.requestDate, AppActorCustomerDateParser.date(from: "2026-09-26T00:00:00Z"))
         XCTAssertEqual(info.subscriptions["pro_monthly"]?.isActive, true)
         XCTAssertEqual(info.subscriptions["pro_monthly"]?.periodType, .trial)
         XCTAssertEqual(info.subscriptions["pro_monthly"]?.isSandbox, true)

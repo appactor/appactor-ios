@@ -7,6 +7,7 @@ import Foundation
 public struct AppActorNonSubscription: Sendable, Codable, Equatable {
 
     public let productIdentifier: String
+    public let basePlanId: String?
     public let offerId: String?
     public let purchaseDate: Date?
     public let store: AppActorStore?
@@ -25,6 +26,7 @@ public struct AppActorNonSubscription: Sendable, Codable, Equatable {
 
     public init(
         productIdentifier: String,
+        basePlanId: String? = nil,
         offerId: String? = nil,
         purchaseDate: Date? = nil,
         store: AppActorStore? = nil,
@@ -35,6 +37,7 @@ public struct AppActorNonSubscription: Sendable, Codable, Equatable {
         originalTransactionIdentifier: String? = nil
     ) {
         self.productIdentifier = productIdentifier
+        self.basePlanId = basePlanId
         self.offerId = offerId
         self.purchaseDate = purchaseDate
         self.store = store
@@ -48,6 +51,7 @@ public struct AppActorNonSubscription: Sendable, Codable, Equatable {
     private enum CodingKeys: String, CodingKey {
         case productIdentifier
         case productId
+        case basePlanId
         case offerId
         case purchaseDate
         case store
@@ -66,6 +70,7 @@ public struct AppActorNonSubscription: Sendable, Codable, Equatable {
 
         self.init(
             productIdentifier: productIdentifier,
+            basePlanId: try container.decodeIfPresent(String.self, forKey: .basePlanId),
             offerId: try container.decodeIfPresent(String.self, forKey: .offerId),
             purchaseDate: container.customerDate(forKey: .purchaseDate),
             store: try container.decodeIfPresent(AppActorStore.self, forKey: .store),
@@ -80,6 +85,7 @@ public struct AppActorNonSubscription: Sendable, Codable, Equatable {
     public func encode(to encoder: Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
         try container.encode(productIdentifier, forKey: .productIdentifier)
+        try container.encodeIfPresent(basePlanId, forKey: .basePlanId)
         try container.encodeIfPresent(offerId, forKey: .offerId)
         try container.encodeIfPresent(purchaseDate, forKey: .purchaseDate)
         try container.encodeIfPresent(store, forKey: .store)

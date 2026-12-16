@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.1
+
+- Hardened StoreKit 2 unfinished transaction sweeps: leave `.unverified` transactions unfinished instead of blindly calling `finish()`, preventing permanent loss of consumables or transient verification failures.
+- Protected `restorePurchases()` and `syncPurchases()` against concurrent `logOut()` / `logIn()` identity transitions and prevented late responses from resurrecting wiped disk or in-memory customer caches.
+- Added monotonic snapshot freshness checks across disk cache (`etagManager`) and in-memory customer state, propagating server `requestDate`/`snapshotDate` from receipt and restore responses.
+- Honored explicit server `willRenew` values on `AppActorEntitlementInfo` (preventing active lifetime, promotional, and prepaid entitlements from reporting `willRenew = true`) and preserved promotional floors during grace-period evaluation.
+- Added `AppActorOwnershipType.promotional`, retained `basePlanId` on `AppActorNonSubscription` / `PluginNonSubscription`, and aligned `PluginEntitlementInfo.status` and `PluginSubscriptionInfo.status` to emit `"grace"` consistently.
+
 ## 0.4.0
 
 - Removed (Breaking): removed third-party integration identifiers (`setIntegrationIdentifier`, `unsetIntegrationIdentifier`, `AppActorIntegrationIdentifier`), general attribution and campaign URL parsing (`updateAttribution`, `collectAttributionFromUrl`, `AppActorAttribution`), ad consent and TCF helpers (`setAdConsent`, `collectIabTcfConsent`), opt-in device identifier collection (`collectDeviceIdentifiers`, ATT/IDFA/IDFV collection), and provider push-token forwarding (`setPushToken`), along with their `AppActorPlugin` bridge methods.

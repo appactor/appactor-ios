@@ -107,6 +107,7 @@ struct AppActorReceiptPostResponse: Decodable, Sendable {
     let retryAfterSeconds: Double?
     /// Server-assigned request identifier.
     let requestId: String?
+    let requestDate: String?
     /// Server-driven finish decision. `nil` when field is absent (older API or retryable status).
     /// When `nil`, SDK falls back to previous behavior (finish on ok/permanent_error).
     let finishTransaction: Bool?
@@ -119,6 +120,7 @@ struct AppActorReceiptPostResponse: Decodable, Sendable {
         error: AppActorReceiptErrorInfo? = nil,
         retryAfterSeconds: Double? = nil,
         requestId: String? = nil,
+        requestDate: String? = nil,
         finishTransaction: Bool? = nil,
         signatureVerified: Bool = false
     ) {
@@ -127,6 +129,7 @@ struct AppActorReceiptPostResponse: Decodable, Sendable {
         self.error = error
         self.retryAfterSeconds = retryAfterSeconds
         self.requestId = requestId
+        self.requestDate = requestDate
         self.finishTransaction = finishTransaction
         self.signatureVerified = signatureVerified
     }
@@ -137,6 +140,7 @@ struct AppActorReceiptPostResponse: Decodable, Sendable {
         case error
         case retryAfterSeconds
         case requestId
+        case requestDate, snapshotDate
         case finishTransaction
     }
 
@@ -147,6 +151,8 @@ struct AppActorReceiptPostResponse: Decodable, Sendable {
         error = try container.decodeIfPresent(AppActorReceiptErrorInfo.self, forKey: .error)
         retryAfterSeconds = try container.decodeIfPresent(Double.self, forKey: .retryAfterSeconds)
         requestId = try container.decodeIfPresent(String.self, forKey: .requestId)
+        requestDate = try container.decodeIfPresent(String.self, forKey: .requestDate)
+            ?? container.decodeIfPresent(String.self, forKey: .snapshotDate)
         finishTransaction = try container.decodeIfPresent(Bool.self, forKey: .finishTransaction)
         signatureVerified = false
     }

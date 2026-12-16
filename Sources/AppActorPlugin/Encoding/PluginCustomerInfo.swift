@@ -9,7 +9,7 @@ private func subscriptionStatusWireValue(_ value: AppActorSubscriptionStatus?) -
     guard let value else { return nil }
     switch value {
     case .active: return "active"
-    case .gracePeriod: return "grace_period"
+    case .gracePeriod: return "grace"
     case .billingRetry: return "billing_retry"
     case .paused: return "paused"
     case .onHold: return "on_hold"
@@ -169,7 +169,7 @@ struct PluginSubscriptionInfo: Encodable, Sendable {
         self.purchaseDate = dateString(s.purchaseDate)
         self.startsAt = dateString(s.startsAt)
         self.periodType = s.periodType?.rawValue
-        self.status = s.status
+        self.status = s.isInGracePeriod ? "grace" : s.status
         self.autoRenew = s.autoRenew
         self.isSandbox = s.isSandbox
         self.gracePeriodExpiresAt = dateString(s.gracePeriodExpiresAt)
@@ -187,6 +187,7 @@ struct PluginSubscriptionInfo: Encodable, Sendable {
 
 struct PluginNonSubscription: Encodable, Sendable {
     let productIdentifier: String
+    let basePlanId: String?
     let offerId: String?
     let store: String?
     let purchaseDate: String?
@@ -200,6 +201,7 @@ struct PluginNonSubscription: Encodable, Sendable {
 
     init(from n: AppActorNonSubscription) {
         self.productIdentifier = n.productIdentifier
+        self.basePlanId = n.basePlanId
         self.offerId = n.offerId
         self.store = n.store?.rawValue
         self.purchaseDate = dateString(n.purchaseDate)

@@ -252,8 +252,8 @@ actor AppActorTransactionWatcher {
     /// RevenueCat "report everything, then finish"). Nothing is held back: the server
     /// is idempotent per transaction, so an older renewal it already knows costs one
     /// no-op round-trip, whereas a transaction that is never posted is never finished
-    /// and is re-delivered here on every launch. Unverified transactions can never be
-    /// posted, so they are finished right away instead of accumulating.
+    /// and is re-delivered here on every launch. Leave unverified transactions unfinished so
+    /// StoreKit can redeliver them after transient verification errors.
     func sweepUnfinished(now: Date = Date()) async {
         guard !isSweeping else { return }
         isSweeping = true
@@ -263,24 +263,28 @@ actor AppActorTransactionWatcher {
         }
 
         var verifiedCount = 0
-        var finishedUnverifiedCount = 0
+        var unverifiedCount = 0
         for await result in Transaction.unfinished {
-            switch result {
-            case .verified(let transaction):
+            if let transaction = Self.verifiedForSweep(result) {
                 await handleVerifiedTransaction(transaction, jws: result.jwsRepresentation, source: .sweep)
                 verifiedCount += 1
-            case .unverified(let transaction, let error):
-                Log.storeKit.warn(
-                    "Finishing unverified unfinished transaction \(transaction.id) (product: \(transaction.productID)): \(error.localizedDescription)"
-                )
-                await transaction.finish()
-                finishedUnverifiedCount += 1
+            } else {
+                unverifiedCount += 1
             }
         }
 
         Log.storeKit.info(
-            "sweepUnfinished completed: \(verifiedCount) verified transaction(s) handed to the receipt queue, \(finishedUnverifiedCount) unverified finished"
+            "sweepUnfinished completed: \(verifiedCount) verified transaction(s) handed to the receipt queue, \(unverifiedCount) unverified left unfinished"
         )
+    }
+
+    static func verifiedForSweep<T>(_ result: VerificationResult<T>) -> T? {
+        switch result {
+        case .verified(let transaction): return transaction
+        case .unverified(_, let error):
+            Log.storeKit.warn("Leaving unverified transaction unfinished: \(error.localizedDescription)")
+            return nil
+        }
     }
 
     /// Collects all verified transactions from `Transaction.currentEntitlements`
