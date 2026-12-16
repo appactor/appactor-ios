@@ -4,6 +4,10 @@ import Foundation
 
 extension AppActor {
 
+    func invalidateCustomerInfoCache(appUserId: String) async {
+        await customerManager?.resetFreshness(appUserId: appUserId)
+    }
+
     /// Fetches the current customer's entitlement and subscription info from the server.
     ///
     /// Always makes a network request. Uses conditional requests (`If-None-Match` / `ETag`)
@@ -28,7 +32,7 @@ extension AppActor {
             return info
         } catch let appError as AppActorError where appError.isTransient {
             // Clear cache timestamp so staleness timer/foreground handler retries immediately
-            await manager.resetFreshness(appUserId: appUserId)
+            if customerManager === manager { await invalidateCustomerInfoCache(appUserId: appUserId) }
             let offlineKeys = await manager.activeEntitlementKeysOffline(appUserId: appUserId)
             if let offlineInfo = await offlineCustomerInfoIfIdentityMatches(
                 expectedAppUserId: appUserId,

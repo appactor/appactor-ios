@@ -252,11 +252,22 @@ public final class AppActor: ObservableObject {
             try identity.check(appUserId: appUserId)
         }
 
+        func postRestore(_ request: AppActorRestoreRequest) async throws -> AppActorRestoreResult {
+            let result = try await client.postRestore(request)
+            try identity.check(appUserId: appUserId)
+            if result.transferred {
+                // A transfer can change assignment eligibility without changing entitlement keys.
+                await experimentManager?.clearCache(appUserId: appUserId)
+                try identity.check(appUserId: appUserId)
+            }
+            return result
+        }
+
         // Step 2: If no transactions, just refresh customer info
         if combinedCandidates.isEmpty {
             if let restoreAppTransaction {
                 let restoreContext = AppActorClientPurchaseContext.restoreFlow()
-                let result = try await client.postRestore(
+                let result = try await postRestore(
                     AppActorRestoreRequest(
                         appUserId: appUserId,
                         sourceIntent: "restore",
@@ -270,7 +281,6 @@ public final class AppActor: ObservableObject {
                         sdkVersion: restoreContext.sdkVersion
                     )
                 )
-                try identity.check(appUserId: appUserId)
                 let info = try await resolveRestoreCustomerInfo(
                     from: result,
                     appUserId: appUserId,
@@ -316,9 +326,8 @@ public final class AppActor: ObservableObject {
 
         do {
             // Step 4: POST bulk restore
-            let result = try await client.postRestore(request)
+            let result = try await postRestore(request)
 
-            try identity.check(appUserId: appUserId)
             // Step 5: Finish only the transactions the server recorded (see
             // AppActorRestoreItemDTO). The rest are not finished, ledgered or dropped from the
             // queue, so an unfinished one is posted again by the receipt queue or the next
@@ -382,8 +391,7 @@ public final class AppActor: ObservableObject {
                         sdkVersion: restoreContext.sdkVersion
                     )
                     try identity.check(appUserId: appUserId)
-                    let chunkResult = try await client.postRestore(chunkRequest)
-                    try identity.check(appUserId: appUserId)
+                    let chunkResult = try await postRestore(chunkRequest)
                     let chunkKeys = chunk
                         .filter { chunkResult.recordedTransactionIds.contains($0.transactionId) }
                         .map {

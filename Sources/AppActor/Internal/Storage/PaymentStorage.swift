@@ -23,6 +23,8 @@ enum AppActorPaymentStorageKey {
     static let customerAttributesQueue = "appactor_customer_attributes_queue_v1"
     static let pendingPurchaseContexts = "appactor_pending_purchase_contexts_v1"
     static let foldedAnonymousAppUser = "appactor_folded_anonymous_app_user_v1"
+    static let lastExperimentContext = "appactor_last_experiment_context_v1"
+    static let pendingExperimentExposures = "appactor_pending_experiment_exposures_v1"
     static let reportedExperimentExposures = "appactor_reported_experiment_exposures_v1"
     /// Legacy key prefix retained only for first-launch cleanup of older SDK versions.
     static let legacyDeviceIdentifiersFingerprintPrefix = "appactor_device_ids_fp_v1_"

@@ -68,7 +68,9 @@ final class PaymentClientSignatureTests: XCTestCase {
         }
 
         // Signatures off: this test covers the retry mechanics, not the signature check.
-        let result = try await makeClient(requireSignatures: false).getOfferings(eTag: "W/\"old\"")
+        let (result, _) = try await makeClient(requireSignatures: false).fetchOfferings(
+            eTag: "W/\"old\"", cachedBodySha256: PublicCatalog.hash(body)
+        )
 
         guard case .fresh(_, let eTag, let requestId, let signatureVerified) = result else {
             XCTFail("Expected unsigned 304 to retry into a fresh response")
@@ -125,7 +127,7 @@ final class PaymentClientSignatureTests: XCTestCase {
         }
 
         do {
-            _ = try await makeClient().getOfferings(eTag: "W/\"old\"")
+            _ = try await makeClient().fetchOfferings(eTag: "W/\"old\"", cachedBodySha256: PublicCatalog.hash(Data("old".utf8)))
             XCTFail("The fresh retry after an unsigned 304 must be signed too")
         } catch let error as AppActorError {
             XCTAssertEqual(error.kind, .signatureMissing)
@@ -153,7 +155,7 @@ final class PaymentClientSignatureTests: XCTestCase {
         }
 
         do {
-            _ = try await makeClient().getOfferings(eTag: "W/\"old\"")
+            _ = try await makeClient().fetchOfferings(eTag: "W/\"old\"", cachedBodySha256: PublicCatalog.hash(Data("old".utf8)))
             XCTFail("Expected invalid 304 signature to fail")
         } catch let error as AppActorError {
             XCTAssertEqual(error.kind, .signatureVerificationFailed)
@@ -658,5 +660,96 @@ final class PaymentClientSignatureTests: XCTestCase {
         XCTAssertEqual(attempt, 2)
         // First retry ownDelay = 1.0 + jitter (< 2.0), so elapsed >= 1.9 confirms Retry-After: 2 was honored.
         XCTAssertGreaterThanOrEqual(elapsed, 1.9, "503 Retry-After header must override shorter exponential backoff")
+    }
+}
+
+extension PaymentClientSignatureTests {
+    func testCatalogWireAndSessionFallbackWithLegacyETagsButNoDigests() async throws {
+        let key = "pk_test_signature"
+        let hash = SHA256.hash(data: Data(key.utf8)).map { String(format: "%02x", $0) }.joined()
+        PaymentClientURLProtocol.handler = { request in
+            let url = try XCTUnwrap(request.url)
+            let cdn = url.path.hasPrefix("/v1/public/")
+            let body = url.path.hasSuffix("/offerings") ? #"{"data":{"offerings":[]}}"# : #"{"data":[]}"#
+            return (HTTPURLResponse(url: url, statusCode: cdn ? 404 : 200, httpVersion: nil, headerFields: nil)!,
+                    Data(body.utf8))
+        }
+        let client = makeClient(requireSignatures: false)
+        for _ in 0..<2 {
+            _ = try await client.getOfferings(eTag: "\"abc\"")
+            _ = try await client.getRemoteConfigs(appUserId: nil, appVersion: " V2.0 b+~*-_é ", country: "tr", eTag: "\"rc\"")
+        }
+        let requests = PaymentClientURLProtocol.lock.withLock { PaymentClientURLProtocol.requests }
+        XCTAssertEqual(requests.map { $0.url!.path }, [
+            "/v1/public/catalog/\(hash)/offerings", "/v1/payment/offerings",
+            "/v1/public/catalog/\(hash)/remote-config", "/v1/remote-config",
+            "/v1/payment/offerings", "/v1/remote-config"
+        ])
+        guard requests.count == 6 else { return }
+        XCTAssertNil(requests[0].url?.query)
+        XCTAssertEqual(requests.map { $0.value(forHTTPHeaderField: "If-None-Match") },
+                       [nil, "\"abc\"", nil, "\"rc\"", "\"abc\"", "\"rc\""])
+        XCTAssertEqual(requests[2].url?.query, "app_version=V2.0+b%2B%7E*-_%C3%A9&country=TR")
+        for request in [requests[0], requests[2]] {
+            XCTAssertEqual(request.value(forHTTPHeaderField: "X-API-Key"), key)
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Accept"), "application/json")
+            let allowed: Set<String> = ["x-api-key", "accept", "if-none-match"]
+            XCTAssertTrue(Set((request.allHTTPHeaderFields ?? [:]).keys.map { $0.lowercased() }).isSubset(of: allowed))
+        }
+        XCTAssertEqual(requests[1].value(forHTTPHeaderField: "Authorization"), "Bearer \(key)")
+    }
+
+    func testCatalogHeadersAndRawBodyMetadata() async throws {
+        let body = Data(#"{"data":{"offerings":[],"experiments":{"hasActive":false,"revision":42,"negativeTtlSeconds":62}}}"#.utf8)
+        PaymentClientURLProtocol.handler = { request in
+            let conditional = request.value(forHTTPHeaderField: "If-None-Match") != nil
+            let url = request.url!
+            let headers = conditional
+                ? ["ETag": "\"old\"", "X-AppActor-Has-Active-Experiments": "true", "X-AppActor-Experiments-Revision": "43"]
+                : ["ETag": "\"old\""]
+            return (HTTPURLResponse(url: url, statusCode: conditional ? 304 : 200, httpVersion: nil, headerFields: headers)!,
+                    conditional ? Data() : body)
+        }
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [PaymentClientURLProtocol.self]
+        let client = AppActorPaymentClient(baseURL: URL(string: "https://catalog.invalid")!, apiKey: "pk",
+                                          session: URLSession(configuration: config), verifySignatures: false, requireSignatures: false)
+        let (_, meta) = try await client.fetchOfferings(eTag: "\"legacy\"", cachedBodySha256: nil)
+        XCTAssertEqual(meta.bodySha256, PublicCatalog.hash(body))
+        XCTAssertEqual(meta.experiments?.revision, "42")
+        XCTAssertEqual(meta.experiments?.hasActive, false)
+        XCTAssertEqual(meta.experiments?.negativeTtlSeconds, 62)
+        let (_, hints) = try await client.fetchOfferings(eTag: "\"old\"", cachedBodySha256: meta.bodySha256)
+        XCTAssertEqual(hints.experiments?.revision, "43")
+        XCTAssertEqual(hints.experiments?.hasActive, true)
+        let (_, remote) = try await client.fetchRemoteConfigs(appUserId: nil, appVersion: "dev", country: "419",
+                                                              eTag: "\"old\"", cachedBodySha256: meta.bodySha256)
+        XCTAssertEqual(remote.experiments?.revision, "43")
+        XCTAssertNil(PaymentClientURLProtocol.lock.withLock { PaymentClientURLProtocol.requests.last?.url?.query })
+    }
+
+    func testCatalogExposureAcceptanceAndEvaluateTTL() async throws {
+        let client = makeClient(requireSignatures: false)
+        for status in [200, 202] {
+            for json in [#"{"accepted":false}"#, #"{"data":{"accepted":false},"accepted":true}"#,
+                         #"{"data":{"accepted":true}}"#, #"{"accepted":true}"#] {
+                PaymentClientURLProtocol.handler = { request in
+                    XCTAssertNotNil(request.value(forHTTPHeaderField: "X-AppActor-Nonce"))
+                    return (HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: nil)!, Data(json.utf8))
+                }
+                let accepted = try await client.postExperimentExposure(appUserId: "u", request: .init(experimentId: "e", variantId: "v"))
+                XCTAssertEqual(accepted, !json.contains("false"))
+            }
+        }
+        PaymentClientURLProtocol.handler = { request in
+            (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil,
+                             headerFields: ["X-AppActor-Experiments-Negative-Ttl": "71"])!,
+             Data(#"{"data":{"assignments":{},"negativeTtlSeconds":90,"hasActiveExperiments":false}}"#.utf8))
+        }
+        let result = try await client.evaluateExperiments(appUserId: "u", appVersion: nil, country: nil)
+        if case .success(let dto, _, _, _) = result {
+            XCTAssertEqual(dto.negativeTtlSeconds, 71)
+            XCTAssertEqual(dto.hasActiveExperiments, false)
+        }
     }
 }

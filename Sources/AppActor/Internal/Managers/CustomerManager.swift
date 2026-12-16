@@ -64,8 +64,22 @@ actor AppActorCustomerManager {
     }
 
     /// Whether the customer cache is fresh enough to skip a network fetch on foreground.
-    func isCustomerCacheFresh(appUserId: String, ttl: TimeInterval = foregroundTTL) async -> Bool {
-        await etagManager.isFresh(for: .customer(appUserId: appUserId), ttl: ttl)
+    static func fallbackPollTTL(_ info: AppActorCustomerInfo, appUserId: String) -> TimeInterval {
+        guard appUserId.hasPrefix("appactor-anon-"), info.activeEntitlementKeys.isEmpty,
+              !info.subscriptions.values.contains(where: {
+                  ["grace", "grace_period", "billing_retry"].contains($0.status?.lowercased() ?? "")
+              }) else { return foregroundTTL }
+        return 21600
+    }
+
+    func isCustomerCacheFresh(appUserId: String, ttl: TimeInterval? = nil) async -> Bool {
+        let resource = AppActorCacheResource.customer(appUserId: appUserId)
+        guard let entry = await etagManager.cached(AppActorCustomerInfo.self, for: resource),
+              !etagManager.responseVerificationEnabled || entry.verification == .verified,
+              entry.value.appUserId == nil || entry.value.appUserId == appUserId else { return false }
+        let interval = ttl ?? entry.metadata?.pollTTL ?? Self.fallbackPollTTL(entry.value, appUserId: appUserId)
+        let age = AppActorClock.calibratedNow().timeIntervalSince(entry.cachedAt)
+        return age >= -AppActorETagManager.maxClockBackwardDrift && age < interval
     }
 
     /// Seeds the customer cache from an external source (e.g. identify response).
@@ -133,26 +147,26 @@ actor AppActorCustomerManager {
             // forceRefresh always skips the eTag to guarantee a fresh 200.
             let lastETag = await etagManager.eTag(for: resource, forceRefresh: forceRefresh)
 
-            let result = try await client.getCustomer(appUserId: appUserId, eTag: lastETag)
+            let (result, metadata) = try await client.fetchCustomer(appUserId: appUserId, eTag: lastETag)
             // Cancelled while the response was on its way: the teardown is deleting this cache.
             try Task.checkCancellation()
 
             switch result {
             case .fresh(let info, let eTag, let requestId, let signatureVerified):
                 self.lastRequestId = requestId
-                await etagManager.storeCustomer(info, for: resource, eTag: eTag, verified: signatureVerified)
+                await etagManager.storeCustomer(info, for: resource, eTag: eTag, verified: signatureVerified, metadata: metadata)
                 let verification = AppActorVerificationResult.from(signatureVerified: signatureVerified)
                 return info.withVerification(verification)
 
             case .notModified(let eTag, let requestId):
                 self.lastRequestId = requestId
                 if let result = await etagManager.handleNotModified(
-                    AppActorCustomerInfo.self, for: resource, rotatedETag: eTag
+                    AppActorCustomerInfo.self, for: resource, rotatedETag: eTag, metadata: metadata
                 ) {
                     return result.value.withVerification(result.verification)
                 }
                 // 304 but cache is missing/corrupt — force a fresh fetch (no eTag)
-                let retry = try await client.getCustomer(appUserId: appUserId, eTag: nil)
+                let (retry, retryMetadata) = try await client.fetchCustomer(appUserId: appUserId, eTag: nil)
                 try Task.checkCancellation()
                 guard case .fresh(let info, let retryETag, _, let retryVerified) = retry else {
                     throw AppActorError.serverError(
@@ -163,7 +177,7 @@ actor AppActorCustomerManager {
                         requestId: nil
                     )
                 }
-                await etagManager.storeCustomer(info, for: resource, eTag: retryETag, verified: retryVerified)
+                await etagManager.storeCustomer(info, for: resource, eTag: retryETag, verified: retryVerified, metadata: retryMetadata)
                 let retryVerification = AppActorVerificationResult.from(signatureVerified: retryVerified)
                 return info.withVerification(retryVerification)
             }

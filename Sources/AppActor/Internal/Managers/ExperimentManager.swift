@@ -7,7 +7,7 @@ import Foundation
 /// Features:
 /// - **Batch evaluation**: one `POST /v1/experiments/evaluate` resolves every experiment key for the current context.
 /// - **Single-flight per context**: concurrent evaluations for the same targeting context coalesce into one request.
-/// - **5-minute TTL + encrypted disk fallback**: serves offline assignments safely on network/5xx errors.
+/// - **Revision-aware TTL + encrypted disk fallback**: serves offline assignments safely on network/5xx errors.
 /// - **Deduped explicit exposures**: reports each non-holdout explicit assignment at most once per enrollment.
 actor AppActorExperimentManager {
 
@@ -17,19 +17,97 @@ actor AppActorExperimentManager {
     private let etagManager: AppActorETagManager
     private let storage: (any AppActorPaymentStorage)?
     private let apiKeyHash: String
+    private let onInvalidation: (@MainActor @Sendable (AppActorExperimentManager) -> Void)?
     private let dateProvider: @Sendable () -> Date
 
     // MARK: - In-Memory State
 
-    private struct CacheContext: Hashable, Sendable {
+    struct CacheContext: Hashable, Codable, Sendable {
         let appUserId: String
         let appVersion: String?
         let country: String?
+        let entitlements: [String]
+
+        // Prevent an old lock from becoming valid again after A → B → relaunch as A.
+        var fingerprint: String {
+            let fields = [appUserId, appVersion ?? "", country ?? ""] + entitlements
+            return PublicCatalog.hash((try? JSONEncoder().encode(fields)) ?? Data())
+        }
     }
 
     struct CachedBatch: Codable, Sendable {
         let assignments: [String: AppActorExperimentAssignment]
         let cachedAt: Date
+        var context: CacheContext?
+        var revision: String?
+        var negativeTTL: TimeInterval?
+        var hasActiveExperiments: Bool?
+        var catalogGeneration: UUID?
+    }
+
+    private struct CatalogState: Codable, Sendable {
+        var hints: ExperimentHints
+        var receivedAt: Date
+        var generation: UUID
+    }
+
+    private var catalog: CatalogState?
+    private var catalogLoaded = false
+    // A persisted negative is reusable only via the batch for its original context.
+    private var canUseCatalogNegative = false
+    private var invalidationGeneration: UInt64 = 0
+
+    private func loadCatalog() async {
+        guard !catalogLoaded else { return }
+        let entry = await etagManager.cached(CatalogState.self, for: .experimentCatalog)
+        guard !catalogLoaded else { return }
+        catalog = entry?.value
+        catalogLoaded = true
+    }
+
+    func observeCatalog(_ hints: ExperimentHints?) async {
+        guard let hints else { return }
+        await loadCatalog()
+        let previous = catalog?.hints
+        let changed = hints.revision != nil && hints.revision != previous?.revision
+        let activated = hints.hasActive == true && (previous?.hasActive == false ||
+            cachedBatchesByContext.values.contains { $0.hasActiveExperiments == false })
+        var merged = hints
+        merged.revision = hints.revision ?? previous?.revision
+        if !changed {
+            merged.hasActive = hints.hasActive ?? previous?.hasActive
+            merged.negativeTtlSeconds = hints.negativeTtlSeconds ?? previous?.negativeTtlSeconds
+        }
+        let generation = changed || activated ? UUID() : catalog?.generation ?? UUID()
+        let state = CatalogState(hints: merged, receivedAt: dateProvider(), generation: generation)
+        catalog = state
+        canUseCatalogNegative = hints.hasActive == false
+        if changed || activated {
+            for task in inFlightTasks.values { task.cancel() }
+            inFlightGenerations.removeAll()
+            inFlightTasks.removeAll()
+            cachedBatchesByContext.removeAll()
+        }
+        await etagManager.storeFresh(state, for: .experimentCatalog, eTag: nil, verified: true)
+        if changed || activated { await onInvalidation?(self) }
+    }
+
+    private func compatible(_ batch: CachedBatch, with context: CacheContext) -> Bool {
+        guard batch.context == nil || batch.context == context else { return false }
+        if let last = storage?.string(forKey: AppActorPaymentStorageKey.lastExperimentContext),
+           last != context.fingerprint { return false }
+        if let revision = catalog?.hints.revision, batch.revision != revision { return false }
+        if batch.hasActiveExperiments == false, catalog?.hints.hasActive == true,
+           let received = catalog?.receivedAt, received > batch.cachedAt { return false }
+        if let epoch = batch.catalogGeneration, let catalog, epoch != catalog.generation { return false }
+        return true
+    }
+
+    private func fresh(_ batch: CachedBatch) -> Bool {
+        let age = dateProvider().timeIntervalSince(batch.cachedAt)
+        let locked = !batch.assignments.isEmpty && batch.revision != nil && batch.revision == catalog?.hints.revision
+        let ttl = batch.negativeTTL ?? (locked ? 86400 : Self.cacheTTL)
+        return age >= -AppActorETagManager.maxClockBackwardDrift && age < ttl
     }
 
     private var cachedBatchesByContext: [CacheContext: CachedBatch] = [:]
@@ -64,11 +142,13 @@ actor AppActorExperimentManager {
         etagManager: AppActorETagManager,
         storage: (any AppActorPaymentStorage)? = nil,
         apiKey: String = "",
-        dateProvider: @escaping @Sendable () -> Date = { Date() }
+        onInvalidation: (@MainActor @Sendable (AppActorExperimentManager) -> Void)? = nil,
+        dateProvider: @escaping @Sendable () -> Date = { AppActorClock.calibratedNow() }
     ) {
         self.client = client
         self.etagManager = etagManager
         self.storage = storage
+        self.onInvalidation = onInvalidation
         self.apiKeyHash = AppActorCacheResource.apiKeyHash(apiKey)
         self.dateProvider = dateProvider
     }
@@ -77,26 +157,49 @@ actor AppActorExperimentManager {
 
     /// Evaluates all assignable experiments for the given user & targeting context.
     ///
-    /// Returns in-memory cache immediately if fresh (5m TTL) unless `forceRefresh` is `true`.
+    /// Returns the context-matched batch immediately if fresh unless `forceRefresh` is `true`.
     /// Falls back to encrypted disk cache on network/5xx errors.
     @discardableResult
     func evaluateAll(
         appUserId: String,
         appVersion: String?,
         country: String?,
+        activeEntitlementKeys: Set<String> = [],
         forceRefresh: Bool = false
     ) async throws -> [String: AppActorExperimentAssignment] {
-        let context = normalizedContext(appUserId: appUserId, appVersion: appVersion, country: country)
+        let context = normalizedContext(appUserId: appUserId, appVersion: appVersion, country: country,
+                                        activeEntitlementKeys: activeEntitlementKeys)
+        let generation = invalidationGeneration
+        let previous = lastCacheContext
         lastCacheContext = context
-
-        if !forceRefresh,
-           let cached = cachedBatchesByContext[context] {
-            let age = dateProvider().timeIntervalSince(cached.cachedAt)
-            if age >= -AppActorETagManager.maxClockBackwardDrift && age < Self.cacheTTL {
+        await loadCatalog()
+        if !forceRefresh {
+            if cachedBatchesByContext[context] == nil, let batch = await loadBatchFromDisk(context: context),
+               cachedBatchesByContext[context] == nil {
+                cachedBatchesByContext[context] = batch
+            }
+            guard generation == invalidationGeneration else { throw CancellationError() }
+            let cached = cachedBatchesByContext[context]
+            let changedContext = previous != nil && previous != context
+            if changedContext { canUseCatalogNegative = false }
+            if !changedContext, let cached, compatible(cached, with: context), fresh(cached) {
                 return cached.assignments
             }
+            if !changedContext, canUseCatalogNegative, let catalog, catalog.hints.hasActive == false,
+               cached?.assignments.isEmpty != false {
+                let ttl = catalog.hints.negativeTtlSeconds ?? 900
+                let negative = CachedBatch(assignments: [:], cachedAt: catalog.receivedAt, context: context,
+                                           revision: catalog.hints.revision, negativeTTL: ttl,
+                                           hasActiveExperiments: false, catalogGeneration: catalog.generation)
+                if fresh(negative) {
+                    storage?.set(context.fingerprint, forKey: AppActorPaymentStorageKey.lastExperimentContext)
+                    cachedBatchesByContext[context] = negative
+                    await etagManager.storeFresh(negative, for: resource(for: context), eTag: nil, verified: true)
+                    return [:]
+                }
+            }
         }
-
+        guard generation == invalidationGeneration else { throw CancellationError() }
         return try await fetchBatchCoalesced(context: context)
     }
 
@@ -120,14 +223,15 @@ actor AppActorExperimentManager {
     func loadCachedBatch(
         appUserId: String,
         appVersion: String?,
-        country: String?
+        country: String?,
+        activeEntitlementKeys: Set<String> = []
     ) async -> [String: AppActorExperimentAssignment]? {
-        let context = normalizedContext(appUserId: appUserId, appVersion: appVersion, country: country)
-        if let memory = cachedBatchesByContext[context] {
+        let context = normalizedContext(appUserId: appUserId, appVersion: appVersion, country: country, activeEntitlementKeys: activeEntitlementKeys)
+        if let memory = cachedBatchesByContext[context], compatible(memory, with: context) {
             lastCacheContext = context
             return memory.assignments
         }
-        return await seedFromDiskCache(appUserId: appUserId, appVersion: appVersion, country: country)
+        return await seedFromDiskCache(appUserId: appUserId, appVersion: appVersion, country: country, activeEntitlementKeys: activeEntitlementKeys)
     }
 
     /// Synchronously warms memory cache from disk (zero network calls) for `configure()` startup.
@@ -135,10 +239,13 @@ actor AppActorExperimentManager {
     func seedFromDiskCache(
         appUserId: String,
         appVersion: String?,
-        country: String?
+        country: String?,
+        activeEntitlementKeys: Set<String> = []
     ) async -> [String: AppActorExperimentAssignment]? {
-        let context = normalizedContext(appUserId: appUserId, appVersion: appVersion, country: country)
-        guard let batch = await loadBatchFromDisk(context: context) else {
+        let context = normalizedContext(appUserId: appUserId, appVersion: appVersion, country: country, activeEntitlementKeys: activeEntitlementKeys)
+        let generation = invalidationGeneration
+        await loadCatalog()
+        guard let batch = await loadBatchFromDisk(context: context), generation == invalidationGeneration else {
             return nil
         }
         if cachedBatchesByContext[context] == nil {
@@ -183,38 +290,118 @@ actor AppActorExperimentManager {
         appUserId: String
     ) async throws -> Bool {
         guard assignment.needsExplicitExposureReport else { return false }
-        hydrateReportedExposuresIfNeeded()
+        let item = PendingExposure(
+            appUserId: appUserId,
+            key: Self.exposureDedupKey(appUserId: appUserId, assignment: assignment),
+            request: .init(experimentId: assignment.experimentId, variantId: assignment.variantId),
+            createdAt: dateProvider()
+        )
+        return try await sendExposure(item)
+    }
 
-        let dedupKey = Self.exposureDedupKey(appUserId: appUserId, assignment: assignment)
-        guard !reportedExposureKeys.contains(dedupKey),
-              !inFlightExposureKeys.contains(dedupKey) else {
+    private struct PendingExposure: Codable, Sendable {
+        let appUserId: String
+        let key: String
+        let request: AppActorExperimentExposureRequestDTO
+        let createdAt: Date
+
+        var suppressionKey: String {
+            "appactor_exposure_404_" + PublicCatalog.hash(Data(key.utf8))
+        }
+    }
+
+    private var draining: Set<String> = []
+    private var scheduledDrain: Task<Void, Never>?
+    private var exposureGeneration: UInt64 = 0
+
+    private func pendingExposures() -> [PendingExposure] {
+        guard let raw = storage?.string(forKey: AppActorPaymentStorageKey.pendingExperimentExposures),
+              let items = try? JSONDecoder().decode([PendingExposure].self, from: Data(raw.utf8)) else { return [] }
+        let now = dateProvider()
+        return items.filter { now.timeIntervalSince($0.createdAt) < 7 * 86400 }
+    }
+
+    private func saveExposures(_ items: [PendingExposure]) {
+        guard !items.isEmpty else {
+            storage?.remove(forKey: AppActorPaymentStorageKey.pendingExperimentExposures)
+            return
+        }
+        if let data = try? JSONEncoder().encode(items.suffix(50)) {
+            storage?.set(String(decoding: data, as: UTF8.self), forKey: AppActorPaymentStorageKey.pendingExperimentExposures)
+        }
+    }
+
+    private func updateQueue(_ item: PendingExposure, retry: Bool) {
+        var pending = pendingExposures()
+        if retry {
+            if !pending.contains(where: { $0.key == item.key }) { pending.append(item) }
+        } else {
+            pending.removeAll { $0.key == item.key }
+        }
+        saveExposures(pending)
+    }
+
+    func clearPendingExposures() {
+        scheduledDrain?.cancel()
+        scheduledDrain = nil
+        exposureGeneration &+= 1
+        saveExposures([])
+    }
+
+    func scheduleExposureDrain(appUserId: String) {
+        guard storage?.string(forKey: AppActorPaymentStorageKey.pendingExperimentExposures) != nil else { return }
+        scheduledDrain = Task { await drainExposures(appUserId: appUserId) }
+    }
+
+    func drainExposures(appUserId: String) async {
+        guard draining.insert(appUserId).inserted else { return }
+        defer { draining.remove(appUserId) }
+        let generation = exposureGeneration
+        let items = pendingExposures()
+        saveExposures(items)
+        for item in items where item.appUserId == appUserId {
+            guard !Task.isCancelled, generation == exposureGeneration else { return }
+            _ = try? await sendExposure(item)
+        }
+    }
+
+    private func sendExposure(_ item: PendingExposure) async throws -> Bool {
+        hydrateReportedExposuresIfNeeded()
+        let key = item.key
+        guard !reportedExposureKeys.contains(key), storage?.string(forKey: item.suppressionKey) == nil else {
+            updateQueue(item, retry: false)
             return false
         }
+        guard inFlightExposureKeys.insert(key).inserted else { return false }
+        defer { inFlightExposureKeys.remove(key) }
 
-        inFlightExposureKeys.insert(dedupKey)
-        defer { inFlightExposureKeys.remove(dedupKey) }
-
-        let stickySnapshot = captureStickyGeneration(for: appUserId)
-        let stickyToken = await loadStickyToken(for: appUserId)
-
-        let exposureResult = try await client.postExperimentExposure(
-            appUserId: appUserId,
-            request: AppActorExperimentExposureRequestDTO(
-                experimentId: assignment.experimentId,
-                variantId: assignment.variantId
-            ),
-            stickyToken: stickyToken
-        )
-        if let updatedSticky = exposureResult.stickyToken {
-            await persistStickyTokenIfCurrent(
-                updatedSticky,
-                for: appUserId,
-                expectedSnapshot: stickySnapshot,
-                verified: exposureResult.signatureVerified
+        let generation = exposureGeneration
+        let snapshot = captureStickyGeneration(for: item.appUserId)
+        let token = await loadStickyToken(for: item.appUserId)
+        guard generation == exposureGeneration else { return false }
+        do {
+            let result = try await client.postExperimentExposure(
+                appUserId: item.appUserId, request: item.request, stickyToken: token
             )
+            guard generation == exposureGeneration else { return false }
+            if result.accepted { markExposureReported(key) }
+            updateQueue(item, retry: !result.accepted)
+            if let updated = result.stickyToken {
+                await persistStickyTokenIfCurrent(updated, for: item.appUserId, expectedSnapshot: snapshot,
+                                                  verified: result.signatureVerified)
+            }
+            return result.accepted
+        } catch {
+            guard generation == exposureGeneration else { throw error }
+            let failure = error as? AppActorError
+            if failure?.httpStatus == 404 && failure?.isSignatureVerified == true {
+                storage?.set("1", forKey: item.suppressionKey)
+                updateQueue(item, retry: false)
+            } else if failure?.isNetworkOrServerError == true || failure?.httpStatus == 429 || error is URLError {
+                updateQueue(item, retry: true)
+            }
+            throw error
         }
-        markExposureReported(dedupKey)
-        return exposureResult.accepted
     }
 
     // MARK: - Sticky Token Lifecycle
@@ -273,6 +460,8 @@ actor AppActorExperimentManager {
     /// Set `clearStickyToken` to `true` on identity transitions (`logOut`, `logIn`, `reset`);
     /// keep `false` on same-user entitlement updates so enrolled experiments stay sticky.
     func clearCache(appUserId: String?, clearStickyToken: Bool = false) async {
+        invalidationGeneration &+= 1
+        canUseCatalogNegative = false
         lastRequestId = nil
         guard let appUserId = AppActorPaymentValidation.nonBlankAppUserId(appUserId) else {
             for (_, task) in inFlightTasks {
@@ -282,10 +471,12 @@ actor AppActorExperimentManager {
             inFlightGenerations.removeAll()
             cachedBatchesByContext.removeAll()
             lastCacheContext = nil
+            storage?.remove(forKey: AppActorPaymentStorageKey.lastExperimentContext)
             reportedExposureKeys.removeAll()
             inFlightExposureKeys.removeAll()
             didHydrateReportedExposures = false
             if clearStickyToken {
+                clearPendingExposures()
                 await clearAllStickyTokens()
             }
             return
@@ -410,7 +601,13 @@ actor AppActorExperimentManager {
             mapped[lookupKey] = assignment
         }
 
-        let batch = CachedBatch(assignments: mapped, cachedAt: dateProvider())
+        canUseCatalogNegative = false
+        if dto.hasActiveExperiments == false { mapped.removeAll() }
+        let negativeTTL = mapped.isEmpty ? (dto.negativeTtlSeconds ?? catalog?.hints.negativeTtlSeconds ?? 900) : nil
+        let batch = CachedBatch(assignments: mapped, cachedAt: dateProvider(), context: context,
+                                revision: dto.revision ?? catalog?.hints.revision,
+                                negativeTTL: negativeTTL, hasActiveExperiments: dto.hasActiveExperiments,
+                                catalogGeneration: catalog?.generation)
         try await storeBatch(batch, context: context, verified: signatureVerified, generation: generation)
         Log.sdk.info("Evaluated \(dto.assignments.count) experiment(s); enrolled in \(mapped.count)")
         return mapped
@@ -425,6 +622,7 @@ actor AppActorExperimentManager {
         generation: UInt64
     ) async throws {
         try ensureFetchStillCurrent(context: context, generation: generation)
+        storage?.set(context.fingerprint, forKey: AppActorPaymentStorageKey.lastExperimentContext)
         cachedBatchesByContext[context] = batch
         let res = resource(for: context)
         await etagManager.storeFresh(batch, for: res, eTag: nil, verified: verified)
@@ -452,7 +650,7 @@ actor AppActorExperimentManager {
         guard let entry = await etagManager.cached(CachedBatch.self, for: resource(for: context)) else {
             return nil
         }
-        return entry.value
+        return compatible(entry.value, with: context) ? entry.value : nil
     }
 
     // MARK: - Exposure Dedup Storage Helpers
@@ -492,11 +690,12 @@ actor AppActorExperimentManager {
 
     // MARK: - Context Helpers
 
-    private func normalizedContext(appUserId: String, appVersion: String?, country: String?) -> CacheContext {
+    private func normalizedContext(appUserId: String, appVersion: String?, country: String?, activeEntitlementKeys: Set<String>) -> CacheContext {
         CacheContext(
             appUserId: appUserId,
             appVersion: normalizedOptional(appVersion),
-            country: normalizedOptional(country)?.uppercased()
+            country: normalizedOptional(country)?.uppercased(),
+            entitlements: activeEntitlementKeys.sorted()
         )
     }
 

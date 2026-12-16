@@ -112,9 +112,9 @@ actor AppActorCacheDiskStore {
     }
 
     /// Atomically updates timestamp + returns the updated entry in a single actor call.
-    func updateTimestampAndLoad(for resource: AppActorCacheResource, rotatedETag: String? = nil) -> AppActorCacheEntry? {
+    func updateTimestampAndLoad(for resource: AppActorCacheResource, rotatedETag: String? = nil, metadata: ResponseMetadata? = nil) -> AppActorCacheEntry? {
         guard let entry = load(resource) else { return nil }
-        let updated = entry.refreshed(eTag: rotatedETag, verifiedAt: AppActorClock.calibratedNow())
+        let updated = entry.refreshed(eTag: rotatedETag, verifiedAt: AppActorClock.calibratedNow(), metadata: metadata)
         save(updated, for: resource)
         return updated
     }

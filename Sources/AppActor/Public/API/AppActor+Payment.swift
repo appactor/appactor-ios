@@ -170,10 +170,29 @@ extension AppActor {
         )
         self.paymentETagManager = etagManager
 
+        // Initialize experiment manager
+        self.experimentManager = AppActorExperimentManager(
+            client: client,
+            etagManager: etagManager,
+            storage: storage,
+            apiKey: config.apiKey,
+            onInvalidation: { [weak self] manager in
+                guard let self, self.experimentManager === manager else { return }
+                self.paymentCachedExperiments = [:]
+                if let base = self.paymentContext.baseOfferings { self.paymentOfferings = base }
+            }
+        )
+
         // Initialize offerings manager
         self.offeringsManager = AppActorOfferingsManager(
             client: client,
             etagManager: etagManager,
+            experiments: experimentManager,
+            onRevalidation: { [weak self] manager, offerings in
+                guard let self, self.offeringsManager === manager else { return }
+                self.paymentContext.baseOfferings = offerings
+                self.paymentOfferings = self.applyingExperimentOfferingOverride(to: offerings, reportExposure: false)
+            },
             fallbackDTO: paymentContext.fallbackOfferingsDTO
         )
 
@@ -185,14 +204,13 @@ extension AppActor {
         )
 
         // Initialize remote config manager
-        self.remoteConfigManager = AppActorRemoteConfigManager(client: client, etagManager: etagManager)
-
-        // Initialize experiment manager
-        self.experimentManager = AppActorExperimentManager(
-            client: client,
-            etagManager: etagManager,
-            storage: storage,
-            apiKey: config.apiKey
+        self.remoteConfigManager = AppActorRemoteConfigManager(
+            client: client, etagManager: etagManager, experiments: experimentManager,
+            onRevalidation: { [weak self] manager, user, configs in
+                guard let self, self.remoteConfigManager === manager,
+                      self.paymentStorage?.currentAppUserId == user else { return }
+                self.paymentRemoteConfigs = configs
+            }
         )
 
         // Initialize payment pipeline
@@ -338,7 +356,8 @@ extension AppActor {
                       self.isBootstrapComplete else { break }
                 guard let manager = self.customerManager,
                       let userId = self.paymentStorage?.currentAppUserId else { continue }
-                if !(await manager.isCustomerCacheFresh(appUserId: userId)) {
+                let fresh = await manager.isCustomerCacheFresh(appUserId: userId)
+                if !fresh || (self.paymentQueueStore?.pendingCount() ?? 0) > 0 {
                     _ = try? await self.getCustomerInfo()
                     Log.sdk.debug("Staleness timer: customer cache refreshed")
                 }
@@ -361,6 +380,7 @@ extension AppActor {
             startAttributionTask(asaManager)
         }
 
+        var hadPending = (paymentQueueStore?.pendingCount() ?? 0) > 0
         // Throttled unfinished sweep on foreground return so missed/external transactions are surfaced
         if let watcher = self.transactionWatcher {
             await watcher.sweepUnfinishedIfNeeded(
@@ -369,6 +389,7 @@ extension AppActor {
         }
         guard !Task.isCancelled else { return }
 
+        hadPending = hadPending || (paymentQueueStore?.pendingCount() ?? 0) > 0
         // Drain pending receipts on foreground
         if let processor = self.paymentProcessor {
             if let appUserId = paymentStorage?.currentAppUserId {
@@ -387,15 +408,18 @@ extension AppActor {
         try? await flushPendingCustomerAttributeWritesForAllUsers()
         guard !Task.isCancelled else { return }
 
-        // Only refresh customer info if cache is stale (>5 min)
+        // Customer polling never defers pending receipt work.
         if let manager = self.customerManager,
            let userId = self.paymentStorage?.currentAppUserId {
             let fresh = await manager.isCustomerCacheFresh(appUserId: userId)
-            if !fresh {
+            if !fresh || hadPending {
                 _ = try? await self.getCustomerInfo()
                 Log.sdk.debug("Foreground: customer cache stale — refreshed")
             } else {
                 Log.sdk.debug("Foreground: customer cache fresh — skipped refresh")
+            }
+            if !Task.isCancelled, paymentStorage?.currentAppUserId == userId {
+                await experimentManager?.drainExposures(appUserId: userId)
             }
         }
     }
@@ -599,6 +623,7 @@ extension AppActor {
         try transition.check()
         await rcManager?.clearCache(appUserId: currentId)
         try transition.check()
+        await expManager?.clearPendingExposures()
         await expManager?.clearCache(appUserId: currentId, clearStickyToken: true)
         try transition.check()
         if !currentId.isEmpty {
@@ -683,6 +708,7 @@ extension AppActor {
         await asaManager?.invalidate()
         await customerManager?.cancelInFlight()
         await offeringsManager?.cancelInFlight()
+        await remoteConfigManager?.cancelInFlight()
         await asaTask?.value
         await foregroundTask?.value
         await paymentContext.startupTask?.value

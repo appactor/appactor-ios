@@ -14,6 +14,8 @@ actor AppActorRemoteConfigManager {
 
     private let client: AppActorPaymentClientProtocol
     private let etagManager: AppActorETagManager
+    private let experiments: AppActorExperimentManager?
+    private let onRevalidation: (@MainActor @Sendable (AppActorRemoteConfigManager, String?, AppActorRemoteConfigs) -> Void)?
     private let dateProvider: @Sendable () -> Date
 
     // MARK: - In-Memory State
@@ -50,6 +52,7 @@ actor AppActorRemoteConfigManager {
     private var lastCacheContext: CacheContext?
     /// Advances on every `clearCache(appUserId:)`, for a disk read that no fetch in flight guards.
     private var clearCount: UInt64 = 0
+    private var revalidating: [CacheContext: CacheContext] = [:]
 
     // MARK: - TTL
 
@@ -60,10 +63,14 @@ actor AppActorRemoteConfigManager {
     init(
         client: AppActorPaymentClientProtocol,
         etagManager: AppActorETagManager,
-        dateProvider: @escaping @Sendable () -> Date = { Date() }
+        experiments: AppActorExperimentManager? = nil,
+        onRevalidation: (@MainActor @Sendable (AppActorRemoteConfigManager, String?, AppActorRemoteConfigs) -> Void)? = nil,
+        dateProvider: @escaping @Sendable () -> Date = { AppActorClock.calibratedNow() }
     ) {
         self.client = client
         self.etagManager = etagManager
+        self.onRevalidation = onRevalidation
+        self.experiments = experiments
         self.dateProvider = dateProvider
     }
 
@@ -72,25 +79,42 @@ actor AppActorRemoteConfigManager {
     /// Returns remote configs, using cache when fresh or fetching from network.
     ///
     /// - If memory cache is fresh → returns immediately.
-    /// - If no cache or stale → awaits network fetch.
+    /// - A verified cold disk hit returns immediately and revalidates in the background if stale.
+    /// - A cache miss or forced refresh waits for the network.
     /// - On network/5xx error → falls back to disk cache.
     func getRemoteConfigs(
         appUserId: String?,
         appVersion: String?,
-        country: String?
+        country: String?,
+        forceRefresh: Bool = false
     ) async throws -> AppActorRemoteConfigs {
         // Before any await: a clear anywhere in this call voids the disk fallback below.
         let clears = clearCount
         let userContext = normalizedContext(appUserId: appUserId, appVersion: appVersion, country: country)
-        let publicContext = normalizedContext(appUserId: nil, appVersion: appVersion, country: country)
+        let publicContext = normalizedContext(appUserId: nil, appVersion: appVersion, country: country.flatMap(PublicCatalog.validCountry))
         let modeContext = ModeContext(appVersion: publicContext.appVersion, country: publicContext.country)
+        if !forceRefresh, let active = revalidating[userContext], let cached = cachedConfigs[active] {
+            return cached
+        }
+        if !forceRefresh, cachedConfigs[publicContext] == nil, cachedConfigs[userContext] == nil,
+           let disk = try await coldConfigs(user: userContext, publicContext: publicContext,
+                                            mode: modeContext, clears: clears) {
+            return disk
+        }
+        if modeDecisions[modeContext] == nil, userContext.appUserId != nil,
+           let marker = await etagManager.cached(Bool.self, for: modeResource(publicContext)),
+           marker.verification == .verified, marker.value, modeDecisions[modeContext] == nil {
+            guard clears == clearCount else { throw CancellationError() }
+            modeDecisions[modeContext] = ModeDecision(mode: .requiresUser, decidedAt: marker.cachedAt)
+        }
+        guard clears == clearCount else { throw CancellationError() }
         let preferredContext = preferredContext(
             userContext: userContext,
             publicContext: publicContext,
             modeContext: modeContext
         )
 
-        if let cached = freshMemoryCache(for: preferredContext) {
+        if !forceRefresh, let cached = freshMemoryCache(for: preferredContext) {
             if shouldRefetchPublicResultWithUser(publicContext: preferredContext, userContext: userContext) {
                 return try await refetchWithUserContext(
                     userContext: userContext,
@@ -111,7 +135,7 @@ actor AppActorRemoteConfigManager {
             && shouldRefetchPublicResultWithUser(publicContext: preferredContext, userContext: userContext) {
             // The probe reached neither the server nor a public copy on disk. A project that
             // needs the user context keeps none: each user-context fetch discards it, and the
-            // decision that skips the probe expires after cacheTTL and dies with the process.
+            // decision that skips the probe expires after cacheTTL.
             // The user's own copy is the one to fall back to. It is read from disk, not fetched:
             // a user-context request would only repeat the retry cycle that just failed.
             guard let cached = try await loadUserCopyAfterFailedProbe(context: userContext, clearsAtStart: clears) else {
@@ -130,7 +154,8 @@ actor AppActorRemoteConfigManager {
                 userContext: userContext,
                 publicContext: preferredContext,
                 modeContext: modeContext,
-                publicResult: configs
+                publicResult: configs,
+                forceRefresh: forceRefresh
             )
         }
 
@@ -147,10 +172,19 @@ actor AppActorRemoteConfigManager {
     /// The last `request_id` from a remote config response.
     var requestId: String? { lastRequestId }
 
+    func cancelInFlight() {
+        clearCount &+= 1
+        revalidating.removeAll()
+        for task in inFlightTasks.values { task.cancel() }
+        inFlightTasks.removeAll()
+        inFlightGenerations.removeAll()
+    }
+
     /// Clears both in-memory and disk caches.
     /// Cancels any in-flight fetch to prevent actor-reentrancy stale writes.
     func clearCache(appUserId: String?) async {
         clearCount &+= 1
+        revalidating.removeAll()
         let normalized = AppActorPaymentValidation.nonBlankAppUserId(appUserId)
         let appUserIdsToClear = appUserIdsToClear(for: normalized)
         let taskContexts = inFlightTasks.keys.filter { appUserIdsToClear.contains($0.appUserId) }
@@ -228,12 +262,15 @@ actor AppActorRemoteConfigManager {
         let lastETag = await etagManager.eTag(for: cacheResource)
 
         // 2. Fetch remote configs from API (conditional)
-        let result = try await client.getRemoteConfigs(
+        let previous = await etagManager.metadata(for: cacheResource)
+        let (result, metadata) = try await client.fetchRemoteConfigs(
             appUserId: context.appUserId,
             appVersion: context.appVersion,
             country: context.country,
-            eTag: lastETag
+            eTag: lastETag, cachedBodySha256: previous?.bodySha256
         )
+        try ensureFetchStillCurrent(context: context, generation: generation)
+        await experiments?.observeCatalog(metadata.experiments)
         try ensureFetchStillCurrent(context: context, generation: generation)
 
         switch result {
@@ -250,6 +287,7 @@ actor AppActorRemoteConfigManager {
                 for: cacheResource,
                 eTag: eTag,
                 verified: signatureVerified,
+                metadata: metadata,
                 context: context,
                 generation: generation
             )
@@ -264,7 +302,7 @@ actor AppActorRemoteConfigManager {
 
         case .notModified(let eTag, let requestId, let requiresUserContext):
             lastRequestId = requestId
-            recordRequiresUserContext(requiresUserContext, for: context)
+            recordRequiresUserContext(requiresUserContext ?? previous?.requiresUserContext, for: context)
 
             // If we have in-memory cache, just update its timestamp
             if let existing = cachedConfigs[context] {
@@ -272,6 +310,7 @@ actor AppActorRemoteConfigManager {
                     [AppActorRemoteConfigItemDTO].self,
                     for: cacheResource,
                     rotatedETag: eTag,
+                    metadata: metadata,
                     context: context,
                     generation: generation
                 )
@@ -286,6 +325,7 @@ actor AppActorRemoteConfigManager {
                 [AppActorRemoteConfigItemDTO].self,
                 for: cacheResource,
                 rotatedETag: eTag,
+                metadata: metadata,
                 context: context,
                 generation: generation
             ) {
@@ -299,9 +339,11 @@ actor AppActorRemoteConfigManager {
 
             // 304 but no cache available — retry without eTag (force 200)
             Log.sdk.debug("Cache miss on 304, refreshing remote configs")
-            let retry = try await client.getRemoteConfigs(
-                appUserId: context.appUserId, appVersion: context.appVersion, country: context.country, eTag: nil
+            let (retry, retryMetadata) = try await client.fetchRemoteConfigs(
+                appUserId: context.appUserId, appVersion: context.appVersion, country: context.country, eTag: nil, cachedBodySha256: nil
             )
+            try ensureFetchStillCurrent(context: context, generation: generation)
+            await experiments?.observeCatalog(retryMetadata.experiments)
             try ensureFetchStillCurrent(context: context, generation: generation)
             guard case .fresh(let dtos, let retryETag, let retryReqId, let retryVerified, let retryRequiresUserContext) = retry else {
                 throw AppActorError.serverError(
@@ -320,6 +362,7 @@ actor AppActorRemoteConfigManager {
                 for: cacheResource,
                 eTag: retryETag,
                 verified: retryVerified,
+                metadata: retryMetadata,
                 context: context,
                 generation: generation
             )
@@ -346,6 +389,44 @@ actor AppActorRemoteConfigManager {
 
     // MARK: - Cold Start (Disk Cache)
 
+    /// A public probe is usable for a user only when the server explicitly declared it public.
+    private func coldConfigs(
+        user: CacheContext, publicContext: CacheContext, mode: ModeContext, clears: UInt64
+    ) async throws -> AppActorRemoteConfigs? {
+        for context in user.appUserId == nil ? [publicContext] : [publicContext, user] {
+            let key = resource(for: context)
+            guard let entry = await etagManager.cached([AppActorRemoteConfigItemDTO].self, for: key),
+                  entry.verification == .verified else { continue }
+            let requiresUser = entry.metadata?.requiresUserContext
+            guard clearCount == clears else { throw CancellationError() }
+            if context.appUserId == nil && (requiresUser == true || (user.appUserId != nil && requiresUser != false)) {
+                continue
+            }
+            if let current = cachedConfigs[context] { return current }
+            let configs = buildPublicModel(from: entry.value)
+            cachedConfigs[context] = configs
+            cachedAt[context] = entry.cachedAt
+            lastCacheContext = context
+            let scoped = context.appUserId != nil
+            recordRequiresUserContext(requiresUser ?? (scoped ? true : nil), for: context)
+            modeDecisions[mode] = ModeDecision(mode: scoped ? .requiresUser : .publicOnly, decidedAt: entry.cachedAt)
+            if freshMemoryCache(for: context) == nil {
+                revalidating[user] = context
+                Task {
+                    guard clearCount == clears else { return }
+                    let result = try? await getRemoteConfigs(appUserId: user.appUserId, appVersion: user.appVersion,
+                                                             country: user.country, forceRefresh: true)
+                    guard clearCount == clears else { return }
+                    revalidating[user] = nil
+                    if let result { await onRevalidation?(self, user.appUserId, result) }
+                }
+            }
+            return configs
+        }
+        guard clearCount == clears else { throw CancellationError() }
+        return nil
+    }
+
     /// Attempts to load remote configs from disk cache.
     /// Returns `nil` if no cache exists. Does not throw.
     private func loadFromDiskCache(context: CacheContext, generation: UInt64) async throws -> AppActorRemoteConfigs? {
@@ -359,6 +440,7 @@ actor AppActorRemoteConfigManager {
         }
         try ensureFetchStillCurrent(context: context, generation: generation)
 
+        recordRequiresUserContext(entry.metadata?.requiresUserContext, for: context)
         let configs = buildPublicModel(from: entry.value)
         cachedConfigs[context] = configs
         cachedAt[context] = entry.cachedAt
@@ -378,6 +460,7 @@ actor AppActorRemoteConfigManager {
             return nil
         }
         guard clearCount == clearsAtStart else { throw CancellationError() }
+        recordRequiresUserContext(entry.metadata?.requiresUserContext, for: context)
         let configs = buildPublicModel(from: entry.value)
         cachedConfigs[context] = configs
         cachedAt[context] = entry.cachedAt
@@ -403,7 +486,7 @@ actor AppActorRemoteConfigManager {
             return nil
         }
         let age = dateProvider().timeIntervalSince(at)
-        guard age < Self.cacheTTL else {
+        guard age >= -AppActorETagManager.maxClockBackwardDrift, age < Self.cacheTTL else {
             return nil
         }
         return cached
@@ -412,7 +495,7 @@ actor AppActorRemoteConfigManager {
     private func freshModeDecision(for context: ModeContext) -> FetchMode? {
         guard let decision = modeDecisions[context] else { return nil }
         let age = dateProvider().timeIntervalSince(decision.decidedAt)
-        guard age < Self.cacheTTL else {
+        guard age >= -AppActorETagManager.maxClockBackwardDrift, age < Self.cacheTTL else {
             modeDecisions.removeValue(forKey: context)
             return nil
         }
@@ -454,7 +537,8 @@ actor AppActorRemoteConfigManager {
         userContext: CacheContext,
         publicContext: CacheContext,
         modeContext: ModeContext,
-        publicResult: AppActorRemoteConfigs?
+        publicResult: AppActorRemoteConfigs?,
+        forceRefresh: Bool = false
     ) async throws -> AppActorRemoteConfigs {
         let publicBodyIsUnsafe = requiresUserContextByContext[publicContext] == true
         if publicBodyIsUnsafe {
@@ -462,7 +546,7 @@ actor AppActorRemoteConfigManager {
             await discardPublicProbeCache(context: publicContext)
         }
 
-        if let cached = freshMemoryCache(for: userContext) {
+        if !forceRefresh, let cached = freshMemoryCache(for: userContext) {
             updateModeDecision(modeContext: modeContext, requiresUserContext: true)
             if !publicBodyIsUnsafe { await discardPublicProbeCache(context: publicContext) }
             lastCacheContext = userContext
@@ -488,8 +572,11 @@ actor AppActorRemoteConfigManager {
     }
 
     private func recordRequiresUserContext(_ requiresUserContext: Bool?, for context: CacheContext) {
-        guard let requiresUserContext else { return }
         requiresUserContextByContext[context] = requiresUserContext
+    }
+
+    private func modeResource(_ context: CacheContext) -> AppActorCacheResource {
+        .remoteConfigMode(appVersion: context.appVersion, country: context.country)
     }
 
     private func discardPublicProbeCache(context: CacheContext) async {
@@ -498,7 +585,13 @@ actor AppActorRemoteConfigManager {
         if lastCacheContext == context {
             lastCacheContext = nil
         }
-        await etagManager.clear(resource(for: context))
+        // Keep the mode independently, even if the user fetch fails. Never retain the probe body.
+        let resource = resource(for: context)
+        if let probe = await etagManager.cached([AppActorRemoteConfigItemDTO].self, for: resource),
+           probe.verification == .verified, probe.metadata?.requiresUserContext == true {
+            await etagManager.storeFresh(true, for: modeResource(context), eTag: nil, verified: true)
+        }
+        await etagManager.clear(resource)
     }
 
     private func appUserIdsToClear(for normalized: String?) -> Set<String?> {
@@ -531,11 +624,18 @@ actor AppActorRemoteConfigManager {
         for resource: AppActorCacheResource,
         eTag: String?,
         verified: Bool,
+        metadata: ResponseMetadata,
         context: CacheContext,
         generation: UInt64
     ) async throws {
         try ensureFetchStillCurrent(context: context, generation: generation)
-        await etagManager.storeFresh(value, for: resource, eTag: eTag, verified: verified)
+        var metadata = metadata
+        metadata.requiresUserContext = requiresUserContextByContext[context] ?? (context.appUserId == nil ? nil : true)
+        if context.appUserId == nil, metadata.requiresUserContext != true {
+            await etagManager.clear(modeResource(context))
+            try ensureFetchStillCurrent(context: context, generation: generation)
+        }
+        await etagManager.storeFresh(value, for: resource, eTag: eTag, verified: verified, metadata: metadata)
         do {
             try ensureFetchStillCurrent(context: context, generation: generation)
         } catch {
@@ -548,11 +648,14 @@ actor AppActorRemoteConfigManager {
         _ type: T.Type,
         for resource: AppActorCacheResource,
         rotatedETag: String?,
+        metadata: ResponseMetadata,
         context: CacheContext,
         generation: UInt64
     ) async throws -> (value: T, verification: AppActorVerificationResult)? {
         try ensureFetchStillCurrent(context: context, generation: generation)
-        let result = await etagManager.handleNotModified(type, for: resource, rotatedETag: rotatedETag)
+        var metadata = metadata
+        metadata.requiresUserContext = requiresUserContextByContext[context]
+        let result = await etagManager.handleNotModified(type, for: resource, rotatedETag: rotatedETag, metadata: metadata)
         do {
             try ensureFetchStillCurrent(context: context, generation: generation)
         } catch {

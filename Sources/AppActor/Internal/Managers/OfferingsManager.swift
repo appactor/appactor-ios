@@ -80,6 +80,8 @@ actor AppActorOfferingsManager {
     private let client: AppActorPaymentClientProtocol
     private let productFetcher: AppActorStoreKitProductFetcherProtocol
     private let etagManager: AppActorETagManager
+    private let experiments: AppActorExperimentManager?
+    private let onRevalidation: (@MainActor @Sendable (AppActorOfferingsManager, AppActorOfferings) -> Void)?
     private let dateProvider: @Sendable () -> Date
 
     // MARK: - In-Memory State
@@ -95,6 +97,7 @@ actor AppActorOfferingsManager {
     private var inFlightTask: Task<AppActorOfferings, Error>?
     private var networkStageTask: Task<NetworkStagePayload, Error>?
     private var enrichmentTask: Task<AppActorOfferings, Error>?
+    private var revalidating = false
     private var isBackground: Bool = false
     /// Generation counter incremented on `clearCache()` to prevent stale task writes.
     private var cacheGeneration: UInt64 = 0
@@ -112,12 +115,16 @@ actor AppActorOfferingsManager {
         client: AppActorPaymentClientProtocol,
         productFetcher: AppActorStoreKitProductFetcherProtocol = AppActorDefaultStoreKitProductFetcher(),
         etagManager: AppActorETagManager,
-        dateProvider: @escaping @Sendable () -> Date = { Date() },
+        experiments: AppActorExperimentManager? = nil,
+        onRevalidation: (@MainActor @Sendable (AppActorOfferingsManager, AppActorOfferings) -> Void)? = nil,
+        dateProvider: @escaping @Sendable () -> Date = { AppActorClock.calibratedNow() },
         fallbackDTO: AppActorOfferingsResponseDTO? = nil
     ) {
         self.client = client
         self.productFetcher = productFetcher
         self.etagManager = etagManager
+        self.onRevalidation = onRevalidation
+        self.experiments = experiments
         self.dateProvider = dateProvider
         self.fallbackDTO = fallbackDTO
     }
@@ -147,18 +154,29 @@ actor AppActorOfferingsManager {
         guard suitableInMemoryCache() != nil, let at = cachedAt else { return false }
         let ttl = isBackground ? Self.backgroundTTL : Self.foregroundTTL
         let age = dateProvider().timeIntervalSince(at)
-        return age < ttl
+        return age >= -AppActorETagManager.maxClockBackwardDrift && age < ttl
     }
 
     // MARK: - Public API
 
     /// Returns offerings, using a fresh in-memory cache when within TTL or fetching coalesced fresh data.
-    func getOfferings() async throws -> AppActorOfferings {
+    func getOfferings(forceRefresh: Bool = false) async throws -> AppActorOfferings {
+        if forceRefresh {
+            _ = try? await enrichmentTask?.value
+            return try await fetchCoalesced()
+        }
         // Fresh cache → return immediately
-        if let cached = suitableInMemoryCache(), isCacheFresh() {
+        if let cached = suitableInMemoryCache(), isCacheFresh() || revalidating {
             return cached
         }
 
+        if suitableInMemoryCache() == nil, inFlightTask == nil, enrichmentTask == nil,
+           let task = await startDiskEnrichment() {
+            return try await task.value
+        }
+
+        // A concurrent reader may have finished disk enrichment during the disk read.
+        if let cached = suitableInMemoryCache(), isCacheFresh() || revalidating { return cached }
         // Wait for any in-flight StoreKit enrichment (e.g., started during bootstrap)
         if let enrichmentTask {
             return try await enrichmentTask.value
@@ -211,6 +229,7 @@ actor AppActorOfferingsManager {
     /// (reset(), a cancelled startup); every waiter gets a `CancellationError`.
     func cancelInFlight() {
         cacheGeneration &+= 1
+        revalidating = false
         inFlightTask?.cancel()
         networkStageTask?.cancel()
         enrichmentTask?.cancel()
@@ -244,13 +263,36 @@ actor AppActorOfferingsManager {
         return nil
     }
 
-    /// Bootstrap fast path: wait for the offerings API response so product-entitlement
-    /// mapping is cached for offline fallback, then continue StoreKit enrichment in
-    /// the background without blocking configure().
-    func prefetchForBootstrap() async {
-        if let cached = cachedOfferings, isCacheFresh(), !cached.all.isEmpty {
-            return
+    /// Cold reads share StoreKit enrichment. A stale disk entry revalidates independently
+    /// of the caller, after enrichment so a new 200 cannot join the old product lookup.
+    private func startDiskEnrichment() async -> Task<AppActorOfferings, Error>? {
+        let generation = cacheGeneration
+        guard let entry = await loadCachedPayload(), generation == cacheGeneration,
+              entry.verification == .verified, isLocaleCompatible(entry.value.preferredLocales) else { return nil }
+        if let enrichmentTask { return enrichmentTask }
+        if let inFlightTask { return inFlightTask }
+        guard suitableInMemoryCache() == nil else { return nil }
+        startEnrichmentTaskIfNeeded(dto: entry.value.dto, cacheDate: entry.cachedAt, eTag: entry.eTag,
+                                    generation: generation, verification: entry.verification)
+        let task = enrichmentTask
+        let age = dateProvider().timeIntervalSince(entry.cachedAt)
+        if age >= Self.foregroundTTL || age < -AppActorETagManager.maxClockBackwardDrift {
+            revalidating = true
+            Task {
+                _ = try? await task?.value
+                guard generation == cacheGeneration else { return }
+                let result = try? await fetchCoalesced()
+                guard generation == cacheGeneration else { return }
+                revalidating = false
+                if let result { await onRevalidation?(self, result) }
+            }
         }
+        return task
+    }
+
+    func prefetchForBootstrap() async {
+        if isCacheFresh() || revalidating { return }
+        if suitableInMemoryCache() == nil, await startDiskEnrichment() != nil { return }
 
         let gen = cacheGeneration
         do {
@@ -407,8 +449,11 @@ actor AppActorOfferingsManager {
 
     private func executeNetworkStage(generation: UInt64) async throws -> NetworkStagePayload {
         let pipelineStart = CFAbsoluteTimeGetCurrent()
-        let lastETag = await currentLocaleCompatibleETag()
-        let result = try await client.getOfferings(eTag: lastETag)
+        let entry = await loadCachedPayload()
+        let lastETag = entry.flatMap { isLocaleCompatible($0.value.preferredLocales) ? $0.eTag : nil }
+        let digest = entry?.metadata?.bodySha256
+        let (result, metadata) = try await client.fetchOfferings(eTag: lastETag, cachedBodySha256: digest)
+        if generation == cacheGeneration { await experiments?.observeCatalog(metadata.experiments) }
         let apiMs = Int((CFAbsoluteTimeGetCurrent() - pipelineStart) * 1000)
 
         switch result {
@@ -416,7 +461,7 @@ actor AppActorOfferingsManager {
             Log.offerings.info("  ⏱ offerings/api: \(apiMs) ms (200 fresh)")
             let verification = AppActorVerificationResult.from(signatureVerified: signatureVerified)
             if cacheGeneration == generation {
-                await storeFreshPayload(dto, eTag: eTag, verified: signatureVerified)
+                await storeFreshPayload(dto, eTag: eTag, verified: signatureVerified, metadata: metadata)
                 lastRequestId = requestId
             }
             return NetworkStagePayload(dto: dto, cacheDate: dateProvider(), eTag: eTag, verification: verification)
@@ -433,7 +478,7 @@ actor AppActorOfferingsManager {
                     _ = await etagManager.handleNotModified(
                         CachedPayload.self,
                         for: .offerings,
-                        rotatedETag: eTag,
+                        rotatedETag: eTag, metadata: metadata,
                         clearOnDecodeFailure: true
                     )
                     cachedAt = dateProvider()
@@ -447,7 +492,7 @@ actor AppActorOfferingsManager {
                let result = await etagManager.handleNotModified(
                    CachedPayload.self,
                    for: .offerings,
-                   rotatedETag: eTag,
+                   rotatedETag: eTag, metadata: metadata,
                    clearOnDecodeFailure: true
                ),
                isLocaleCompatible(result.value.preferredLocales) {
@@ -458,7 +503,8 @@ actor AppActorOfferingsManager {
             }
 
             Log.offerings.debug("Cache miss on 304, refreshing offerings")
-            let retry = try await client.getOfferings(eTag: nil)
+            let (retry, retryMetadata) = try await client.fetchOfferings(eTag: nil, cachedBodySha256: nil)
+            if generation == cacheGeneration { await experiments?.observeCatalog(retryMetadata.experiments) }
             guard case .fresh(let dto, let retryETag, let retryReqId, let retryVerified) = retry else {
                 throw AppActorError.serverError(
                     httpStatus: 304,
@@ -471,7 +517,7 @@ actor AppActorOfferingsManager {
 
             let retryVerification = AppActorVerificationResult.from(signatureVerified: retryVerified)
             if cacheGeneration == generation {
-                await storeFreshPayload(dto, eTag: retryETag, verified: retryVerified)
+                await storeFreshPayload(dto, eTag: retryETag, verified: retryVerified, metadata: retryMetadata)
                 lastRequestId = retryReqId
             }
             return NetworkStagePayload(dto: dto, cacheDate: dateProvider(), eTag: retryETag, verification: retryVerification)
@@ -479,9 +525,9 @@ actor AppActorOfferingsManager {
     }
 
     /// Persists a fresh 200: the payload, and the offline product catalog derived from it.
-    private func storeFreshPayload(_ dto: AppActorOfferingsResponseDTO, eTag: String?, verified: Bool) async {
+    private func storeFreshPayload(_ dto: AppActorOfferingsResponseDTO, eTag: String?, verified: Bool, metadata: ResponseMetadata) async {
         let payload = CachedPayload(dto: dto, preferredLocales: currentPreferredLocales())
-        await etagManager.storeFresh(payload, for: .offerings, eTag: eTag, verified: verified)
+        await etagManager.storeFresh(payload, for: .offerings, eTag: eTag, verified: verified, metadata: metadata)
         await storeOfflineCatalog(of: dto, verified: verified)
     }
 
@@ -774,16 +820,8 @@ actor AppActorOfferingsManager {
 
     // MARK: - Cold Start (Disk Cache)
 
-    private func loadCachedPayload() async -> (value: CachedPayload, eTag: String?, cachedAt: Date, verification: AppActorVerificationResult)? {
+    private func loadCachedPayload() async -> (value: CachedPayload, eTag: String?, cachedAt: Date, verification: AppActorVerificationResult, metadata: ResponseMetadata?)? {
         await etagManager.cached(CachedPayload.self, for: .offerings, clearOnDecodeFailure: true)
-    }
-
-    private func currentLocaleCompatibleETag() async -> String? {
-        guard let entry = await loadCachedPayload(),
-              isLocaleCompatible(entry.value.preferredLocales) else {
-            return nil
-        }
-        return entry.eTag
     }
 
     /// Attempts to load offerings from disk cache and enrich with StoreKit products.

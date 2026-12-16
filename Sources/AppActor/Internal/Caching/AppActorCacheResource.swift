@@ -4,8 +4,10 @@ import CryptoKit
 /// Identifies a cacheable resource in the centralized ETag cache.
 enum AppActorCacheResource: Hashable, Sendable {
     case offerings
+    case experimentCatalog
     case offlineProductCatalog
     case customer(appUserId: String)
+    case remoteConfigMode(appVersion: String?, country: String?)
     case remoteConfigs(appUserId: String?)
     case remoteConfigsContext(appUserId: String?, appVersion: String?, country: String?)
     case experiments(appUserId: String)
@@ -15,6 +17,7 @@ enum AppActorCacheResource: Hashable, Sendable {
     /// Filename-safe key used for disk persistence.
     var cacheKey: String {
         switch self {
+        case .experimentCatalog: return "experiment_catalog"
         case .offerings:
             return "offerings"
         case .offlineProductCatalog:
@@ -24,6 +27,8 @@ enum AppActorCacheResource: Hashable, Sendable {
             let digest = SHA256.hash(data: Data(appUserId.utf8))
             let hex = digest.prefix(8).map { String(format: "%02x", $0) }.joined()
             return "customer_\(hex)"
+        case .remoteConfigMode(let version, let country):
+            return "\(Self.remoteConfigsPrefix(appUserId: nil))_mode_\(Self.contextHash(appVersion: version, country: country))"
         case .remoteConfigs(let appUserId):
             return Self.remoteConfigsPrefix(appUserId: appUserId)
         case .remoteConfigsContext(let appUserId, let appVersion, let country):
@@ -83,6 +88,7 @@ struct AppActorCacheEntry: Codable, Sendable {
     let verificationResult: AppActorVerificationResult?
     /// Cache envelope format version.
     let formatVersion: Int?
+    var metadata: ResponseMetadata?
 
     init(
         data: Data,
@@ -118,9 +124,10 @@ struct AppActorCacheEntry: Codable, Sendable {
     func refreshed(
         cachedAt: Date = AppActorClock.calibratedNow(),
         eTag: String? = nil,
-        verifiedAt: Date? = nil
+        verifiedAt: Date? = nil,
+        metadata update: ResponseMetadata? = nil
     ) -> AppActorCacheEntry {
-        AppActorCacheEntry(
+        var copy = AppActorCacheEntry(
             data: data,
             eTag: eTag ?? self.eTag,
             cachedAt: cachedAt,
@@ -129,5 +136,14 @@ struct AppActorCacheEntry: Codable, Sendable {
             verificationResult: verificationResult,
             formatVersion: Self.currentFormatVersion
         )
+        copy.metadata = metadata
+        if let update {
+            var merged = metadata ?? ResponseMetadata()
+            merged.pollTTL = update.pollTTL ?? merged.pollTTL
+            merged.requiresUserContext = update.requiresUserContext ?? merged.requiresUserContext
+            merged.experiments = update.experiments ?? merged.experiments
+            copy.metadata = merged
+        }
+        return copy
     }
 }

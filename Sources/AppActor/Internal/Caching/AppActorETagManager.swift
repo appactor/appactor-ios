@@ -13,7 +13,7 @@ actor AppActorETagManager {
     private let encoder: JSONEncoder
     private let decoder: JSONDecoder
     /// Whether the current SDK configuration requires response signature verification.
-    private let responseVerificationEnabled: Bool
+    nonisolated let responseVerificationEnabled: Bool
 
     init(
         diskStore: AppActorCacheDiskStore = AppActorCacheDiskStore(),
@@ -50,6 +50,10 @@ actor AppActorETagManager {
         return entry.eTag
     }
 
+    func metadata(for resource: AppActorCacheResource) async -> ResponseMetadata? {
+        await diskStore.load(resource)?.metadata
+    }
+
     // MARK: - Store Fresh Response
 
     /// Stores a fresh 200 response. The value must be Encodable.
@@ -57,20 +61,25 @@ actor AppActorETagManager {
     /// - Parameter verified: Whether this specific response was cryptographically verified.
     ///   Defaults to `responseVerificationEnabled` — pass `false` explicitly when the
     ///   response signature was not checked.
-    func storeFresh<T: Encodable>(_ value: T, for resource: AppActorCacheResource, eTag: String?, verified: Bool? = nil) async {
+    func storeFresh<T: Encodable>(_ value: T, for resource: AppActorCacheResource, eTag: String?, verified: Bool? = nil, metadata: ResponseMetadata? = nil) async {
         guard let data = try? encoder.encode(value) else { return }
-        await diskStore.save(makeCacheEntry(data: data, eTag: eTag, verified: verified), for: resource)
+        var entry = makeCacheEntry(data: data, eTag: eTag, verified: verified)
+        entry.metadata = metadata
+        await diskStore.save(entry, for: resource)
     }
 
-    func storeCustomer(_ info: AppActorCustomerInfo, for resource: AppActorCacheResource, eTag: String?, verified: Bool) async {
+    func storeCustomer(_ info: AppActorCustomerInfo, for resource: AppActorCacheResource, eTag: String?, verified: Bool, metadata: ResponseMetadata? = nil) async {
         guard let data = try? encoder.encode(info) else { return }
-        let entry = makeCacheEntry(data: data, eTag: eTag, verified: verified)
+        var entry = makeCacheEntry(data: data, eTag: eTag, verified: verified)
+        entry.metadata = metadata
         await diskStore.saveCustomer(info, entry: entry, for: resource)
     }
 
     /// Stores raw Data as a fresh 200 response.
-    func storeFreshData(_ data: Data, for resource: AppActorCacheResource, eTag: String?, verified: Bool? = nil) async {
-        await diskStore.save(makeCacheEntry(data: data, eTag: eTag, verified: verified), for: resource)
+    func storeFreshData(_ data: Data, for resource: AppActorCacheResource, eTag: String?, verified: Bool? = nil, metadata: ResponseMetadata? = nil) async {
+        var entry = makeCacheEntry(data: data, eTag: eTag, verified: verified)
+        entry.metadata = metadata
+        await diskStore.save(entry, for: resource)
     }
 
     /// Creates a cache entry with correctly mapped verification status.
@@ -98,9 +107,10 @@ actor AppActorETagManager {
         _ type: T.Type,
         for resource: AppActorCacheResource,
         rotatedETag: String? = nil,
+        metadata: ResponseMetadata? = nil,
         clearOnDecodeFailure: Bool = false
     ) async -> (value: T, verification: AppActorVerificationResult)? {
-        guard let entry = await diskStore.updateTimestampAndLoad(for: resource, rotatedETag: rotatedETag) else {
+        guard let entry = await diskStore.updateTimestampAndLoad(for: resource, rotatedETag: rotatedETag, metadata: metadata) else {
             return nil
         }
         if responseVerificationEnabled && entry.resolvedVerification == .failed { return nil }
@@ -122,7 +132,7 @@ actor AppActorETagManager {
         _ type: T.Type,
         for resource: AppActorCacheResource,
         clearOnDecodeFailure: Bool = false
-    ) async -> (value: T, eTag: String?, cachedAt: Date, verification: AppActorVerificationResult)? {
+    ) async -> (value: T, eTag: String?, cachedAt: Date, verification: AppActorVerificationResult, metadata: ResponseMetadata?)? {
         guard let entry = await diskStore.load(resource) else { return nil }
         if responseVerificationEnabled && entry.resolvedVerification == .failed { return nil }
         guard let value = try? decoder.decode(T.self, from: entry.data) else {
@@ -131,7 +141,7 @@ actor AppActorETagManager {
             }
             return nil
         }
-        return (value: value, eTag: entry.eTag, cachedAt: entry.cachedAt, verification: entry.resolvedVerification)
+        return (value: value, eTag: entry.eTag, cachedAt: entry.cachedAt, verification: entry.resolvedVerification, metadata: entry.metadata)
     }
 
     /// Maximum backward clock drift (5 minutes) tolerated before freshness/grace checks reject entries

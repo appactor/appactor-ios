@@ -26,16 +26,17 @@ extension AppActor {
         self.paymentConfig = config
         self.paymentStorage = storage
         self.paymentClient = client
-        self.offeringsManager = offeringsManager ?? AppActorOfferingsManager(client: client, etagManager: etagManager)
-        self.paymentOfferings = nil
-        self.remoteConfigManager = remoteConfigManager ?? AppActorRemoteConfigManager(client: client, etagManager: etagManager)
-        self.paymentRemoteConfigs = nil
         self.experimentManager = experimentManager ?? AppActorExperimentManager(
             client: client,
             etagManager: etagManager,
             storage: storage,
             apiKey: config.apiKey
         )
+
+        self.offeringsManager = offeringsManager ?? AppActorOfferingsManager(client: client, etagManager: etagManager, experiments: self.experimentManager)
+        self.paymentOfferings = nil
+        self.remoteConfigManager = remoteConfigManager ?? AppActorRemoteConfigManager(client: client, etagManager: etagManager, experiments: self.experimentManager)
+        self.paymentRemoteConfigs = nil
         self.paymentCachedExperiments = [:]
         self.customerManager = customerManager ?? AppActorCustomerManager(
             client: client,
