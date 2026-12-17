@@ -89,7 +89,22 @@ final class PluginBlock3ParityTests: XCTestCase {
         XCTAssertEqual(promos.first?["id"] as? String, "promo_1")
     }
 
-    func testPluginRoutesGetExperimentAssignmentAndOnlyRegistersSingleMethod() async throws {
+    func testPluginTracksCachedExposureOnce() async throws {
+        let client = MockPluginExperimentClient()
+        AppActor.shared.configureForTesting(config: .init(apiKey: "pk_test_track"), client: client, storage: MockPluginStorage())
+        try await AppActor.shared.refreshExperimentsForBootstrap()
+        for expected in [true, false] {
+            let json = await AppActorPlugin.shared.execute(
+                method: "track_experiment_exposure", withJson: #"{"experiment_key":"paywall_v2"}"#
+            )
+            let result = try JSONDecoder().decode([String: [String: Bool]].self, from: Data(json.utf8))
+            XCTAssertEqual(result["success"]?["reported"], expected)
+        }
+        XCTAssertEqual(client.evaluateCallsCount, 1)
+        XCTAssertEqual(client.exposureCalls.count, 1)
+    }
+
+    func testPluginRoutesGetExperimentAssignment() async throws {
         let client = MockPluginExperimentClient()
         let storage = MockPluginStorage()
         AppActor.shared.configureForTesting(
@@ -98,9 +113,8 @@ final class PluginBlock3ParityTests: XCTestCase {
             storage: storage
         )
 
-        // Only get_experiment_assignment is registered among experiment bridge methods
         let experimentMethods = AppActorPlugin.shared.registeredMethods.filter { $0.contains("experiment") }
-        XCTAssertEqual(experimentMethods, ["get_experiment_assignment"])
+        XCTAssertEqual(experimentMethods, ["get_experiment_assignment", "track_experiment_exposure"])
 
         // First call evaluates batch, returns enriched assignment (target & exposure flags), and emits explicit exposure once
         let firstJSON = await AppActorPlugin.shared.execute(
@@ -110,6 +124,7 @@ final class PluginBlock3ParityTests: XCTestCase {
         let firstDict = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(firstJSON.utf8)) as? [String: Any])
         let payload = try XCTUnwrap(firstDict["success"] as? [String: Any])
         XCTAssertEqual(payload["variant_key"] as? String, "annual_hero")
+        XCTAssertEqual(payload["exposure_token"] as? String, "proof")
         XCTAssertEqual(payload["is_holdout"] as? Bool, false)
         XCTAssertEqual(payload["exposure_mode"] as? String, "explicit")
         XCTAssertEqual(payload["should_report_exposure"] as? Bool, true)
@@ -235,7 +250,7 @@ private final class MockPluginExperimentClient: AppActorPaymentClientProtocol, @
                         target: .init(type: "offering", offeringId: "off_variant_id"),
                         isHoldout: false
                     ),
-                    assignedAt: "2026-12-01T00:00:00.000Z"
+                    assignedAt: "2026-12-01T00:00:00.000Z", exposureToken: "proof"
                 ),
                 "holdout_exp": AppActorExperimentEvaluationEntryDTO(
                     inExperiment: true,

@@ -18,7 +18,8 @@ final class Block3DXAndExperimentsTests: XCTestCase {
         cacheDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("Block3DXTests-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
-        etagManager = AppActorETagManager(diskStore: AppActorCacheDiskStore(directory: cacheDir))
+        let crypto = AppActorCacheCryptoEngine(keychain: ExperimentTestKeychain())
+        etagManager = AppActorETagManager(diskStore: AppActorCacheDiskStore(directory: cacheDir, crypto: crypto))
 
         let config = AppActorPaymentConfiguration(
             apiKey: "pk_test_block3",
@@ -293,6 +294,42 @@ final class Block3DXAndExperimentsTests: XCTestCase {
         XCTAssertEqual(mockClient.evaluateExperimentsCalls.count, 1, "Non-enrolled reads within 5m TTL reuse batch cache")
     }
 
+    func testTrackExposureUsesCachedAssignmentsAndSharesDeduplication() async throws {
+        do {
+            try await appactor.trackExposure(experimentKey: "  ")
+            XCTFail("Expected blank key validation")
+        } catch let error as AppActorError {
+            XCTAssertEqual(error.kind, .validation)
+        }
+        let missing = try await appactor.trackExposure(experimentKey: "key")
+        XCTAssertFalse(missing)
+        XCTAssertTrue(mockClient.evaluateExperimentsCalls.isEmpty)
+
+        mockClient.evaluateExperimentsHandler = { _, _, _ in
+            .success(.init(assignments: [
+                "key": .init(inExperiment: true, reason: nil,
+                             experiment: .init(id: "e", key: "key", exposureMode: "explicit", shouldReportExposure: true),
+                             variant: .init(id: "v", key: "v", valueType: "string", payload: .string("v")),
+                             assignedAt: "today", exposureToken: "proof")
+            ]), requestId: nil, signatureVerified: true)
+        }
+        try await appactor.refreshExperimentsForBootstrap()
+        let cached = try XCTUnwrap(appactor.paymentCachedExperiments["key"])
+        appactor.experimentManager = AppActorExperimentManager(client: mockClient, etagManager: etagManager)
+        let reported = try await appactor.trackExposure(experimentKey: "key")
+        XCTAssertTrue(reported)
+        XCTAssertEqual(mockClient.postExperimentExposureCalls.first?.request.exposureToken, "proof")
+        let duplicate = try await appactor.trackExposure(assignment: cached)
+        XCTAssertFalse(duplicate)
+        let direct = try await appactor.trackExposure(assignment: .init(
+            experimentId: "second", experimentKey: "second", variantId: "v", variantKey: "v",
+            payload: .bool(true), valueType: .boolean, assignedAt: "today",
+            exposureMode: "explicit", shouldReportExposure: true))
+        XCTAssertTrue(direct)
+        XCTAssertEqual(mockClient.evaluateExperimentsCalls.count, 1)
+        XCTAssertEqual(mockClient.postExperimentExposureCalls.count, 2)
+    }
+
     func testExperimentFiveMinuteTTLCacheHitVsMissAndOfflineDiskFallback() async throws {
         final class ClockBox: @unchecked Sendable {
             var now = Date(timeIntervalSince1970: 1_750_000_000)
@@ -370,9 +407,22 @@ final class Block3DXAndExperimentsTests: XCTestCase {
         XCTAssertEqual(mockClient.evaluateExperimentsCalls.count, 3)
         try await Task.sleep(nanoseconds: 30_000_000)
         XCTAssertEqual(mockClient.postExperimentExposureCalls.count, 2, "Offline disk fallback keeps exposure deduplicated")
+
+        clockBox.now = clockBox.now.addingTimeInterval(7 * 86400 - 6 * 60)
+        let boundary = try await appactor.experiment("exp_ttl")
+        XCTAssertEqual(boundary.variantKey, "variant_b")
+        clockBox.now = clockBox.now.addingTimeInterval(1)
+        do {
+            _ = try await appactor.experiment("exp_ttl")
+            XCTFail("Expired disk cache must not mask the network failure")
+        } catch let error as AppActorError {
+            XCTAssertEqual(error.kind, .network)
+        }
+        let expired = await appactor.resolveAssignmentsForOfferingOverride()
+        XCTAssertTrue(expired.isEmpty)
     }
 
-    func testOfferingsAppliesExperimentOfferingOverrideAndPreservesDefaultForHoldout() async throws {
+    func testOfferingsAppliesExperimentOfferingOverride() async throws {
         let pkgMonthly = AppActorPackageDTO(
             id: "pkg_m", packageType: "monthly", displayName: "Monthly", position: 0, isActive: true,
             metadata: nil, products: [AppActorProductRefDTO(id: nil, storeProductId: "com.app.monthly", productType: "auto_renewable", displayName: nil)]
@@ -433,40 +483,37 @@ final class Block3DXAndExperimentsTests: XCTestCase {
         await fulfillment(of: [reported], timeout: 3)
         XCTAssertEqual(presented.current?.id, "uuid_off_exp")
         XCTAssertEqual(mockClient.postExperimentExposureCalls.count, 1, "offerings() must report exposure once for explicit offering override")
+    }
 
-        // 2. Test holdout preserves normal default current offering and emits NO exposure
+    func testHoldoutSuppressesEarlierOfferingOverrideAndPreservesOfflineEntitlements() async throws {
+        let base = AppActorOffering(id: "off", displayName: "Default", isCurrent: true,
+                                    lookupKey: "default", metadata: nil, packages: [])
+        let offerings = AppActorOfferings(current: base, all: ["default": base],
+                                          productEntitlements: ["product": ["pro"]], verification: .verified)
+        await appactor.offeringsManager?.seedCachedOfferingsForTesting(offerings)
         mockClient.evaluateExperimentsHandler = { _, _, _ in
-            .success(
-                AppActorExperimentsEvaluateResponseDTO(assignments: [
-                    "paywall_holdout": AppActorExperimentEvaluationEntryDTO(
-                        inExperiment: true,
-                        reason: nil,
-                        experiment: .init(id: "exp_holdout", key: "paywall_holdout", exposureMode: "explicit", shouldReportExposure: false),
-                        variant: .init(
-                            id: "var_holdout",
-                            key: "holdout",
-                            valueType: "string",
-                            payload: .string("default"),
-                            target: .init(type: "offering", offeringId: "uuid_off_exp"),
-                            isHoldout: true
-                        ),
-                        assignedAt: "2026-12-01T00:00:00.000Z"
-                    )
-                ]),
-                requestId: "req_eval_holdout",
-                signatureVerified: true
-            )
+            .success(.init(assignments: [
+                "a": .init(inExperiment: true, reason: nil,
+                           experiment: .init(id: "a", key: "a", exposureMode: "explicit", shouldReportExposure: true),
+                           variant: .init(id: "v", key: "v", valueType: "string", payload: .string("v"),
+                                          target: .init(type: "offering", offeringId: "off")),
+                           assignedAt: "today"),
+                "z": .init(inExperiment: true, reason: nil,
+                           experiment: .init(id: "z", key: "z", exposureMode: "explicit", shouldReportExposure: true),
+                           variant: .init(id: "h", key: "h", valueType: "string", payload: .string("h"), isHoldout: true),
+                           assignedAt: "today")
+            ]), requestId: nil, signatureVerified: true)
         }
-        // A catalog change makes the holdout effective even while the first batch is fresh.
-        await appactor.experimentManager?.observeCatalog(.init(hasActive: true, revision: "holdout"))
-        // Notice: do NOT reset paymentOfferings manually — refreshExperimentsForBootstrap() must revert back to unmodified default base!
         try await appactor.refreshExperimentsForBootstrap()
-        try await Task.sleep(nanoseconds: 40_000_000)
-
-        XCTAssertEqual(appactor.cachedOfferings?.current?.id, "uuid_off_default", "Holdout must revert back to unmodified default current offering")
-        XCTAssertEqual(appactor.cachedOfferings?.all["default"]?.isCurrent, true)
-        XCTAssertEqual(appactor.cachedOfferings?.all["variant_paywall"]?.isCurrent, false)
-        XCTAssertEqual(mockClient.postExperimentExposureCalls.count, 1, "Holdout offering fallback must not emit extra exposures")
+        XCTAssertEqual(appactor.cachedOfferings?.all.count, 0)
+        let presented = try await appactor.offerings()
+        XCTAssertNil(presented.current)
+        XCTAssertTrue(presented.all.isEmpty)
+        XCTAssertEqual(presented.productEntitlements, offerings.productEntitlements)
+        XCTAssertEqual(presented.verification, .verified)
+        let reported = try await appactor.trackExposure(experimentKey: "z")
+        XCTAssertFalse(reported)
+        XCTAssertTrue(mockClient.postExperimentExposureCalls.isEmpty)
     }
 
     func testOfferingsIdentitySwitchMidExperimentResolutionDropsStaleOverrideAndExposure() async throws {

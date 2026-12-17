@@ -25,6 +25,7 @@ enum AppActorPluginRequestRouter {
             GetOfferingsRequest.self,
             GetRemoteConfigsRequest.self,
             GetExperimentAssignmentRequest.self,
+            TrackExperimentExposureRequest.self,
             EnableAppleSearchAdsTrackingRequest.self,
             GetASADiagnosticsRequest.self,
             GetPendingASAPurchaseEventCountRequest.self,

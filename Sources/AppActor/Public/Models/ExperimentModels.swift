@@ -103,6 +103,8 @@ public struct AppActorExperimentAssignment: Sendable, Codable, Equatable {
     public let exposureMode: String?
     /// Whether the SDK should report an explicit exposure when this assignment is served.
     public let shouldReportExposure: Bool
+    /// Opaque proof for reporting this assignment when it does not fit in the sticky header.
+    public let exposureToken: String?
 
     public init(
         experimentId: String,
@@ -115,7 +117,8 @@ public struct AppActorExperimentAssignment: Sendable, Codable, Equatable {
         target: AppActorExperimentTarget? = nil,
         isHoldout: Bool = false,
         exposureMode: String? = nil,
-        shouldReportExposure: Bool = false
+        shouldReportExposure: Bool = false,
+        exposureToken: String? = nil
     ) {
         self.experimentId = experimentId
         self.experimentKey = experimentKey
@@ -128,6 +131,7 @@ public struct AppActorExperimentAssignment: Sendable, Codable, Equatable {
         self.isHoldout = isHoldout
         self.exposureMode = exposureMode
         self.shouldReportExposure = shouldReportExposure
+        self.exposureToken = exposureToken
     }
 
     /// Whether reading or applying this assignment qualifies for explicit exposure reporting.

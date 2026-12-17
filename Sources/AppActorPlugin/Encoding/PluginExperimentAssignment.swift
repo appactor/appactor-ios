@@ -42,6 +42,7 @@ struct PluginExperimentAssignment: Encodable, Sendable {
     let isHoldout: Bool
     let exposureMode: String?
     let shouldReportExposure: Bool
+    let exposureToken: String?
 
     init(from assignment: AppActorExperimentAssignment) {
         self.experimentId = assignment.experimentId
@@ -55,5 +56,6 @@ struct PluginExperimentAssignment: Encodable, Sendable {
         self.isHoldout = assignment.isHoldout
         self.exposureMode = assignment.exposureMode
         self.shouldReportExposure = assignment.shouldReportExposure
+        self.exposureToken = assignment.exposureToken
     }
 }

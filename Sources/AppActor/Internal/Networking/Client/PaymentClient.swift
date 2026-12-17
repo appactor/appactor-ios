@@ -106,6 +106,11 @@ final class AppActorPaymentClient: AppActorPaymentClientProtocol, Sendable {
     private static let remoteConfigRequiresUserContextHeader = "X-AppActor-Remote-Config-Requires-User-Context"
     private static let experimentStickyHeader = AppActorExperimentStickyToken.headerName
 
+    private static func stickyAction(from response: HTTPURLResponse) -> AppActorExperimentStickyAction? {
+        response.value(forHTTPHeaderField: "X-AppActor-Experiment-Sticky-Action")
+            .flatMap { AppActorExperimentStickyAction(rawValue: $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) }
+    }
+
     init(
         baseURL: URL,
         apiKey: String,
@@ -191,7 +196,8 @@ final class AppActorPaymentClient: AppActorPaymentClientProtocol, Sendable {
                 customerETag: responseETag,
                 requestId: dto.requestId ?? requestId,
                 signatureVerified: signatureVerified,
-                experimentStickyToken: responseSticky
+                experimentStickyToken: responseSticky,
+                stickyAction: Self.stickyAction(from: http)
             )
         }
     }
@@ -410,6 +416,9 @@ final class AppActorPaymentClient: AppActorPaymentClientProtocol, Sendable {
                     http.value(forHTTPHeaderField: Self.experimentStickyHeader)
                 ) ?? AppActorExperimentStickyToken.sanitize(envelope.data.stickyToken)
                 var evaluation = envelope.data
+                evaluation.hasActiveExperiments = http.value(forHTTPHeaderField: "X-AppActor-Has-Active-Experiments")
+                    .flatMap { Bool($0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) }
+                    ?? evaluation.hasActiveExperiments
                 if let ttl = http.value(forHTTPHeaderField: "X-AppActor-Experiments-Negative-Ttl").flatMap(Double.init), ttl.isFinite {
                     evaluation.negativeTtlSeconds = ttl
                 }
@@ -418,7 +427,8 @@ final class AppActorPaymentClient: AppActorPaymentClientProtocol, Sendable {
                     evaluation,
                     requestId: envelope.requestId ?? requestId,
                     signatureVerified: signatureVerified,
-                    stickyToken: responseSticky
+                    stickyToken: responseSticky,
+                    stickyAction: Self.stickyAction(from: http)
                 )
             } catch {
                 Log.network.error("Decode failed for \(Self.loggedPath(path)): \(error)")
@@ -473,7 +483,8 @@ final class AppActorPaymentClient: AppActorPaymentClientProtocol, Sendable {
                 return AppActorExperimentExposureFetchResult(
                     accepted: envelope.accepted,
                     stickyToken: responseSticky,
-                    signatureVerified: signatureVerified
+                    signatureVerified: signatureVerified,
+                    stickyAction: Self.stickyAction(from: http)
                 )
             } catch {
                 Log.network.error("Decode failed for \(Self.loggedPath(path)): \(error)")

@@ -64,6 +64,35 @@ extension AppActor {
         return result.assignment
     }
 
+    /// Reports a cached explicit assignment without evaluating or enrolling the user.
+    /// Returns false on a cache miss, a holdout, or an exposure already in flight or reported.
+    @discardableResult
+    public func trackExposure(experimentKey: String) async throws -> Bool {
+        guard !experimentKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw AppActorError.validationError("experimentKey must not be blank")
+        }
+        guard paymentLifecycle == .configured, let manager = experimentManager,
+              let appUserId = paymentStorage?.currentAppUserId else { throw AppActorError.notConfigured }
+        let session = sessionGeneration
+        let batch = await manager.loadCachedBatch(
+            appUserId: appUserId,
+            appVersion: AppActorAutoDeviceInfo.appVersion,
+            country: Self.experimentDeviceCountryCode,
+            activeEntitlementKeys: customerInfo.activeEntitlementKeys
+        )
+        guard isSessionCurrent(session), paymentStorage?.currentAppUserId == appUserId,
+              let assignment = batch?[experimentKey] else { return false }
+        return try await manager.reportExposureIfNeeded(assignment: assignment, appUserId: appUserId)
+    }
+
+    /// Reports an explicit assignment for the current user, once per enrollment.
+    @discardableResult
+    public func trackExposure(assignment: AppActorExperimentAssignment) async throws -> Bool {
+        guard paymentLifecycle == .configured, let manager = experimentManager,
+              let appUserId = paymentStorage?.currentAppUserId else { throw AppActorError.notConfigured }
+        return try await manager.reportExposureIfNeeded(assignment: assignment, appUserId: appUserId)
+    }
+
     // MARK: - Internal Integration Helpers
 
     /// Warm-loads cached experiment assignments from disk synchronously at configure time (zero network).
@@ -122,7 +151,9 @@ extension AppActor {
         guard isSessionCurrent(session), paymentStorage?.currentAppUserId == appUserId else {
             return [:]
         }
-        return paymentCachedExperiments
+        // The manager rejected the cached batch (expired or incompatible).
+        paymentCachedExperiments = [:]
+        return [:]
     }
 
     /// Applies any active offering target override from `assignments` onto `offerings`.
@@ -135,17 +166,22 @@ extension AppActor {
         expectedAppUserId: String? = nil
     ) -> AppActorOfferings {
         let resolvedAssignments = assignments ?? paymentCachedExperiments
-        guard let match = AppActorExperimentManager.resolvedOfferingOverride(in: resolvedAssignments),
-              offerings.offering(id: match.offeringId) != nil else {
+        switch AppActorExperimentManager.resolvedOfferingOverride(in: resolvedAssignments) {
+        case .suppress:
+            return AppActorOfferings(current: nil, all: [:], productEntitlements: offerings.productEntitlements,
+                                     verification: offerings.verification)
+        case .override(let offeringId, let assignment):
+            guard offerings.offering(id: offeringId) != nil else { return offerings }
+            if reportExposure {
+                scheduleAutoExposureReportIfNeeded(
+                    assignment,
+                    expectedAppUserId: expectedAppUserId ?? paymentStorage?.currentAppUserId
+                )
+            }
+            return offerings.applyingExperimentOfferingOverride(targetOfferingId: offeringId)
+        case .none:
             return offerings
         }
-        if reportExposure {
-            scheduleAutoExposureReportIfNeeded(
-                match.assignment,
-                expectedAppUserId: expectedAppUserId ?? paymentStorage?.currentAppUserId
-            )
-        }
-        return offerings.applyingExperimentOfferingOverride(targetOfferingId: match.offeringId)
     }
 
     func applyExperimentOverrideToCachedOfferings(using assignments: [String: AppActorExperimentAssignment]) async {

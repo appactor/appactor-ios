@@ -743,13 +743,14 @@ extension PaymentClientSignatureTests {
         }
         PaymentClientURLProtocol.handler = { request in
             (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil,
-                             headerFields: ["X-AppActor-Experiments-Negative-Ttl": "71"])!,
+                             headerFields: ["X-AppActor-Experiments-Negative-Ttl": "71",
+                                            "X-AppActor-Has-Active-Experiments": "TRUE"])!,
              Data(#"{"data":{"assignments":{},"negativeTtlSeconds":90,"hasActiveExperiments":false}}"#.utf8))
         }
         let result = try await client.evaluateExperiments(appUserId: "u", appVersion: nil, country: nil)
-        if case .success(let dto, _, _, _) = result {
+        if case .success(let dto, _, _, _, _) = result {
             XCTAssertEqual(dto.negativeTtlSeconds, 71)
-            XCTAssertEqual(dto.hasActiveExperiments, false)
+            XCTAssertEqual(dto.hasActiveExperiments, true)
         }
     }
 }
