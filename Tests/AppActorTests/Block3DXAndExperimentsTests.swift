@@ -294,6 +294,93 @@ final class Block3DXAndExperimentsTests: XCTestCase {
         XCTAssertEqual(mockClient.evaluateExperimentsCalls.count, 1, "Non-enrolled reads within 5m TTL reuse batch cache")
     }
 
+    private func stubExplicitAssignment(revision: String? = nil) {
+        mockClient.evaluateExperimentsHandler = { _, _, _ in
+            .success(.init(assignments: [
+                "key": .init(inExperiment: true, reason: nil,
+                             experiment: .init(id: "e", key: "key", exposureMode: "explicit", shouldReportExposure: true),
+                             variant: .init(id: "v", key: "v", valueType: "string", payload: .string("v")),
+                             assignedAt: "today", exposureToken: "proof")
+            ], hasActiveExperiments: true, revision: revision), requestId: nil, signatureVerified: true)
+        }
+    }
+
+    func testEvaluationAdvancesPersistedCatalogUntilNextObservation() async throws {
+        let user = try XCTUnwrap(appactor.paymentStorage?.currentAppUserId)
+        let version = AppActorAutoDeviceInfo.appVersion
+        let country = Locale.current.region?.identifier
+        let initial = try XCTUnwrap(appactor.experimentManager)
+        await initial.observeCatalog(.init(hasActive: true, revision: "rev-a"))
+        stubExplicitAssignment(revision: "rev-a")
+        try await initial.evaluateAll(appUserId: "other", appVersion: version, country: country)
+
+        // Omit the last-context storage guard so only the catalog can reject the older batch.
+        let manager = AppActorExperimentManager(client: mockClient, etagManager: etagManager)
+        appactor.experimentManager = manager
+        stubExplicitAssignment(revision: "rev-b")
+        try await appactor.refreshExperimentsForBootstrap()
+        let memory = await manager.loadCachedBatch(appUserId: user, appVersion: version, country: country)
+        XCTAssertEqual(memory?["key"]?.exposureToken, "proof")
+        let cached = await manager.cached(experimentKey: "key")
+        XCTAssertNotNil(cached)
+        let old = await manager.loadCachedBatch(appUserId: "other", appVersion: version, country: country)
+        XCTAssertNil(old)
+
+        let cold = AppActorExperimentManager(client: mockClient, etagManager: etagManager)
+        appactor.experimentManager = cold
+        let seeded = await cold.seedFromDiskCache(appUserId: user, appVersion: version, country: country)
+        XCTAssertNotNil(seeded?["key"])
+        let reported = try await appactor.trackExposure(experimentKey: "key")
+        XCTAssertTrue(reported)
+        await cold.observeCatalog(.init(hasActive: true, revision: "rev-b"))
+        try await appactor.refreshExperimentsForBootstrap()
+        XCTAssertEqual(mockClient.evaluateExperimentsCalls.count, 2)
+        await cold.observeCatalog(.init(hasActive: true, revision: "rev-c"))
+        let invalidated = await cold.loadCachedBatch(appUserId: user, appVersion: version, country: country)
+        XCTAssertNil(invalidated)
+    }
+
+    func testExposureDeliveryFailureCleanupAndCancellation() async throws {
+        stubExplicitAssignment()
+        try await appactor.refreshExperimentsForBootstrap()
+        let assignment = try XCTUnwrap(appactor.paymentCachedExperiments["key"])
+        let manager = try XCTUnwrap(appactor.experimentManager)
+        let user = try XCTUnwrap(appactor.paymentStorage?.currentAppUserId)
+        let pending = AppActorPaymentStorageKey.pendingExperimentExposures
+        mockClient.postExperimentExposureHandler = { _, _ in throw URLError(.notConnectedToInternet) }
+        let offline = try await appactor.trackExposure(experimentKey: "key")
+        XCTAssertFalse(offline)
+        XCTAssertNotNil(appactor.paymentStorage?.string(forKey: pending))
+        mockClient.postExperimentExposureHandler = { _, _ in
+            throw AppActorError.serverError(httpStatus: 400, code: nil, message: nil, details: nil, requestId: nil)
+        }
+        let rejected = try await appactor.trackExposure(assignment: assignment)
+        XCTAssertFalse(rejected)
+        await manager.drainExposures(appUserId: user)
+        XCTAssertEqual(mockClient.postExperimentExposureCalls.count, 2)
+        XCTAssertNil(appactor.paymentStorage?.string(forKey: pending))
+
+        mockClient.postExperimentExposureHandler = { _, _ in throw CancellationError() }
+        do {
+            try await appactor.trackExposure(experimentKey: "key")
+            XCTFail("Expected cancellation")
+        } catch is CancellationError {}
+        mockClient.postExperimentExposureHandler = { [weak manager] _, _ in
+            await manager?.clearPendingExposures()
+            throw URLError(.timedOut)
+        }
+        let cleared = try await appactor.trackExposure(assignment: assignment)
+        XCTAssertFalse(cleared)
+        XCTAssertNil(appactor.paymentStorage?.string(forKey: pending))
+        await appactor.reset()
+        do {
+            try await appactor.trackExposure(experimentKey: "key")
+            XCTFail("Expected unconfigured SDK")
+        } catch let error as AppActorError {
+            XCTAssertEqual(error.kind, .notConfigured)
+        }
+    }
+
     func testTrackExposureUsesCachedAssignmentsAndSharesDeduplication() async throws {
         do {
             try await appactor.trackExposure(experimentKey: "  ")
@@ -305,14 +392,7 @@ final class Block3DXAndExperimentsTests: XCTestCase {
         XCTAssertFalse(missing)
         XCTAssertTrue(mockClient.evaluateExperimentsCalls.isEmpty)
 
-        mockClient.evaluateExperimentsHandler = { _, _, _ in
-            .success(.init(assignments: [
-                "key": .init(inExperiment: true, reason: nil,
-                             experiment: .init(id: "e", key: "key", exposureMode: "explicit", shouldReportExposure: true),
-                             variant: .init(id: "v", key: "v", valueType: "string", payload: .string("v")),
-                             assignedAt: "today", exposureToken: "proof")
-            ]), requestId: nil, signatureVerified: true)
-        }
+        stubExplicitAssignment()
         try await appactor.refreshExperimentsForBootstrap()
         let cached = try XCTUnwrap(appactor.paymentCachedExperiments["key"])
         appactor.experimentManager = AppActorExperimentManager(client: mockClient, etagManager: etagManager)
@@ -353,7 +433,7 @@ final class Block3DXAndExperimentsTests: XCTestCase {
                         variant: .init(id: "var_a", key: "variant_a", valueType: "string", payload: .string("a")),
                         assignedAt: "2026-12-01T00:00:00.000Z"
                     )
-                ]),
+                ], revision: "evaluate-only"),
                 requestId: "req_ttl_1",
                 signatureVerified: true
             )

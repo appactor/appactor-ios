@@ -132,6 +132,24 @@ final class CatalogStartupTests: XCTestCase {
         XCTAssertEqual(client.evaluateExperimentsCalls.count, 5)
     }
 
+    func testCatalogObservationFencesLateEvaluation() async throws {
+        let manager = experiments()
+        await manager.observeCatalog(.init(hasActive: true, revision: "rev-a"))
+        client.evaluateExperimentsHandler = { [weak manager] _, _, _ in
+            await manager?.observeCatalog(.init(hasActive: false, revision: "rev-c"))
+            return .success(.init(assignments: [:], hasActiveExperiments: true, revision: "rev-b"),
+                            requestId: nil, signatureVerified: true)
+        }
+        do {
+            try await manager.evaluateAll(appUserId: "u", appVersion: nil, country: nil)
+            XCTFail("Expected the newer observation to cancel evaluation")
+        } catch is CancellationError {}
+        try await manager.evaluateAll(appUserId: "u", appVersion: nil, country: nil)
+        XCTAssertEqual(client.evaluateExperimentsCalls.count, 1)
+        let cold = await experiments().seedFromDiskCache(appUserId: "u", appVersion: nil, country: nil)
+        XCTAssertEqual(cold?.isEmpty, true)
+    }
+
     func testEmptyEvaluationTTLAndInvalidation() async throws {
         let manager = experiments()
         client.evaluateExperimentsHandler = { _, _, _ in
@@ -280,7 +298,8 @@ extension CatalogStartupTests {
                                             message: nil, details: nil, requestId: nil)
         }
         for id in ["no", "no", "offline", "429", "503", "404"] {
-            _ = try? await manager.reportExposureIfNeeded(assignment: assignment(id), appUserId: "u")
+            let reported = try await manager.reportExposureIfNeeded(assignment: assignment(id), appUserId: "u")
+            XCTAssertFalse(reported, id)
         }
         XCTAssertNil(storage.string(forKey: AppActorPaymentStorageKey.reportedExperimentExposures))
         let restarted = experiments()
@@ -412,7 +431,8 @@ extension CatalogStartupTests {
             throw AppActorError.serverError(httpStatus: 404, code: nil, message: nil, details: nil,
                                             requestId: nil, isSignatureVerified: false)
         }
-        _ = try? await manager.reportExposureIfNeeded(assignment: assignment("id"), appUserId: "u")
+        let reported = try await manager.reportExposureIfNeeded(assignment: assignment("id"), appUserId: "u")
+        XCTAssertFalse(reported)
         client.postExperimentExposureHandler = { _, _ in true }
         await experiments().drainExposures(appUserId: "u")
         XCTAssertEqual(client.postExperimentExposureCalls.count, 2)

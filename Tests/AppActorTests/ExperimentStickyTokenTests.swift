@@ -486,12 +486,8 @@ final class ExperimentStickyTokenTests: XCTestCase {
         let batch = try await manager.evaluateAll(appUserId: "u", appVersion: nil, country: nil)
         let assignment = try XCTUnwrap(batch["test"])
         XCTAssertEqual(assignment.exposureToken, "overflow-proof")
-        do {
-            try await manager.reportExposureIfNeeded(assignment: assignment, appUserId: "u")
-            XCTFail("Expected offline failure")
-        } catch let error as AppActorError {
-            XCTAssertEqual(error.kind, .network)
-        }
+        let reported = try await manager.reportExposureIfNeeded(assignment: assignment, appUserId: "u")
+        XCTAssertFalse(reported)
         let restarted = AppActorExperimentManager(client: client, etagManager: cache, storage: storage)
         await restarted.drainExposures(appUserId: "u")
         XCTAssertEqual(StickyTokenURLProtocol.lock.withLock { StickyTokenURLProtocol.requests.count }, 3)

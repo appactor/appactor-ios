@@ -104,6 +104,30 @@ final class PluginBlock3ParityTests: XCTestCase {
         XCTAssertEqual(client.exposureCalls.count, 1)
     }
 
+    func testPluginExposureResolvesDeliveryFailuresAndRejectsInvalidCalls() async throws {
+        let method = "track_experiment_exposure"
+        let input = #"{"experiment_key":"paywall_v2"}"#
+        for (body, code) in [(input, AppActorPluginError.sdkNotConfigured),
+                             (#"{"experiment_key":" "}"#, AppActorPluginError.sdkValidation)] {
+            let json = await AppActorPlugin.shared.execute(method: method, withJson: body)
+            let envelope = try JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: [String: Any]]
+            XCTAssertEqual(envelope?["error"]?["code"] as? Int, code)
+        }
+
+        let failures: [Error] = [URLError(.notConnectedToInternet)] + [503, 429, 400, 404].map {
+            AppActorError.serverError(httpStatus: $0, code: nil, message: nil, details: nil, requestId: nil)
+        }
+        let client = MockPluginExperimentClient(exposureFailures: failures)
+        AppActor.shared.configureForTesting(config: .init(apiKey: "pk_test_track"), client: client, storage: MockPluginStorage())
+        try await AppActor.shared.refreshExperimentsForBootstrap()
+        for _ in failures {
+            let json = await AppActorPlugin.shared.execute(method: method, withJson: input)
+            let result = try JSONDecoder().decode([String: [String: Bool]].self, from: Data(json.utf8))
+            XCTAssertEqual(result, ["success": ["reported": false]])
+        }
+        XCTAssertEqual(client.exposureCalls.count, failures.count)
+    }
+
     func testPluginRoutesGetExperimentAssignment() async throws {
         let client = MockPluginExperimentClient()
         let storage = MockPluginStorage()
@@ -221,6 +245,12 @@ private final class MockPluginExperimentClient: AppActorPaymentClientProtocol, @
     private let lock = NSLock()
     private var _evaluateCallsCount = 0
     private var _exposureCalls: [(String, AppActorExperimentExposureRequestDTO)] = []
+    private let exposureFailures: [Error]
+
+    init(exposureFailures: [Error] = []) {
+        self.exposureFailures = exposureFailures
+    }
+
     var evaluateCallsCount: Int { lock.withLock { _evaluateCallsCount } }
     var exposureCalls: [(String, AppActorExperimentExposureRequestDTO)] { lock.withLock { _exposureCalls } }
 
@@ -273,7 +303,10 @@ private final class MockPluginExperimentClient: AppActorPaymentClientProtocol, @
     }
 
     func postExperimentExposure(appUserId: String, request: AppActorExperimentExposureRequestDTO) async throws -> Bool {
-        lock.withLock { _exposureCalls.append((appUserId, request)) }
+        try lock.withLock {
+            _exposureCalls.append((appUserId, request))
+            if _exposureCalls.count <= exposureFailures.count { throw exposureFailures[_exposureCalls.count - 1] }
+        }
         return true
     }
 }

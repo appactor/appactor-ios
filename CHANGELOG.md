@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.4.4
+
+- Synced persisted experiment catalog state when `/v1/experiments/evaluate` returns a newer revision, fixing self-rejecting experiment cache misses across `loadCachedBatch`, cold-start disk seeding, and `trackExposure(experimentKey:)` while preserving catalog-driven invalidation and 5-minute evaluation-only TTL semantics.
+- Aligned `trackExposure()` and `AppActorPlugin` `track_experiment_exposure` error handling with Android: network and HTTP delivery failures now enqueue retryable failures, suppress verified `404`s, clean up non-retryable entries, and return `false` instead of throwing (preserving `.notConfigured`, validation errors, and `CancellationError`).
+
 ## 0.4.3
 
 - Suppressed offerings (`current = nil`, `all = [:]`, preserving `productEntitlements` and `verification`) when a user is enrolled in a no-paywall holdout experiment, without emitting exposure reports.

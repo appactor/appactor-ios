@@ -49,10 +49,13 @@ actor AppActorExperimentManager {
         var hints: ExperimentHints
         var receivedAt: Date
         var generation: UUID
+        // Older persisted catalogs always came from offerings or remote config.
+        var evaluationOnly: Bool?
     }
 
     private var catalog: CatalogState?
     private var catalogLoaded = false
+    private var catalogWrite: Task<Void, Never>?
     // A persisted negative is reusable only via the batch for its original context.
     private var canUseCatalogNegative = false
     private var invalidationGeneration: UInt64 = 0
@@ -68,6 +71,10 @@ actor AppActorExperimentManager {
     func observeCatalog(_ hints: ExperimentHints?) async {
         guard let hints else { return }
         await loadCatalog()
+        await updateCatalog(hints, verified: true)
+    }
+
+    private func updateCatalog(_ hints: ExperimentHints, verified: Bool, evaluating context: CacheContext? = nil) async {
         let previous = catalog?.hints
         let changed = hints.revision != nil && hints.revision != previous?.revision
         let activated = hints.hasActive == true && (previous?.hasActive == false ||
@@ -79,17 +86,29 @@ actor AppActorExperimentManager {
             merged.negativeTtlSeconds = hints.negativeTtlSeconds ?? previous?.negativeTtlSeconds
         }
         let generation = changed || activated ? UUID() : catalog?.generation ?? UUID()
-        let state = CatalogState(hints: merged, receivedAt: dateProvider(), generation: generation)
+        // A revision from evaluate alone must not extend the five-minute assignment TTL.
+        var evaluationOnly = catalog?.evaluationOnly ?? (previous?.revision == nil)
+        if context == nil, hints.revision != nil { evaluationOnly = false }
+        let state = CatalogState(hints: merged, receivedAt: dateProvider(), generation: generation,
+                                 evaluationOnly: evaluationOnly)
         catalog = state
-        canUseCatalogNegative = hints.hasActive == false
+        canUseCatalogNegative = context == nil && hints.hasActive == false
         if changed || activated {
-            for task in inFlightTasks.values { task.cancel() }
-            inFlightGenerations.removeAll()
-            inFlightTasks.removeAll()
+            for (key, task) in inFlightTasks where key != context {
+                task.cancel()
+                inFlightGenerations.removeValue(forKey: key)
+                inFlightTasks.removeValue(forKey: key)
+            }
             cachedBatchesByContext.removeAll()
         }
-        await etagManager.storeFresh(state, for: .experimentCatalog, eTag: nil, verified: true)
-        if changed || activated { await onInvalidation?(self) }
+        // Actor reentrancy must not let an older disk write finish after a newer observation.
+        let write = Task { [catalogWrite, etagManager] in
+            await catalogWrite?.value
+            await etagManager.storeFresh(state, for: .experimentCatalog, eTag: nil, verified: verified)
+        }
+        catalogWrite = write
+        await write.value
+        if context == nil && (changed || activated) { await onInvalidation?(self) }
     }
 
     private func compatible(_ batch: CachedBatch, with context: CacheContext) -> Bool {
@@ -106,7 +125,8 @@ actor AppActorExperimentManager {
 
     private func fresh(_ batch: CachedBatch) -> Bool {
         let age = dateProvider().timeIntervalSince(batch.cachedAt)
-        let locked = !batch.assignments.isEmpty && batch.revision != nil && batch.revision == catalog?.hints.revision
+        let locked = !batch.assignments.isEmpty && batch.revision != nil &&
+            batch.revision == catalog?.hints.revision && catalog?.evaluationOnly != true
         let ttl = batch.negativeTTL ?? (locked ? 86400 : Self.cacheTTL)
         return age >= -AppActorETagManager.maxClockBackwardDrift && age < ttl
     }
@@ -397,15 +417,18 @@ actor AppActorExperimentManager {
                                       expectedSnapshot: snapshot, verified: result.signatureVerified)
             return result.accepted
         } catch {
-            guard generation == exposureGeneration else { throw error }
+            if error is CancellationError { throw error }
+            guard generation == exposureGeneration else { return false }
             let failure = error as? AppActorError
             if failure?.httpStatus == 404 && failure?.isSignatureVerified == true {
                 storage?.set("1", forKey: item.suppressionKey)
                 updateQueue(item, retry: false)
             } else if failure?.isNetworkOrServerError == true || failure?.httpStatus == 429 || error is URLError {
                 updateQueue(item, retry: true)
+            } else {
+                updateQueue(item, retry: false)
             }
-            throw error
+            return false
         }
     }
 
@@ -545,6 +568,7 @@ actor AppActorExperimentManager {
         context: CacheContext,
         generation: UInt64
     ) async throws -> [String: AppActorExperimentAssignment] {
+        try ensureFetchStillCurrent(context: context, generation: generation)
         let stickySnapshot = stickyGeneration
         let incomingStickyToken = await loadStickyToken(for: context.appUserId)
         try ensureFetchStillCurrent(context: context, generation: generation)
@@ -594,14 +618,23 @@ actor AppActorExperimentManager {
             mapped[lookupKey] = assignment
         }
 
-        canUseCatalogNegative = false
+        // evaluateAll loads the persisted catalog even on a forced refresh.
+        if dto.revision != nil || dto.hasActiveExperiments != nil || dto.negativeTtlSeconds != nil {
+            let hints = ExperimentHints(hasActive: dto.hasActiveExperiments, revision: dto.revision,
+                                        negativeTtlSeconds: dto.negativeTtlSeconds)
+            await updateCatalog(hints, verified: signatureVerified, evaluating: context)
+            try ensureFetchStillCurrent(context: context, generation: generation)
+        } else {
+            canUseCatalogNegative = false
+        }
         if dto.hasActiveExperiments == false { mapped.removeAll() }
         let negativeTTL = mapped.isEmpty ? (dto.negativeTtlSeconds ?? catalog?.hints.negativeTtlSeconds ?? 900) : nil
         let batch = CachedBatch(assignments: mapped, cachedAt: dateProvider(), context: context,
-                                revision: dto.revision ?? catalog?.hints.revision,
+                                revision: catalog?.hints.revision,
                                 negativeTTL: negativeTTL, hasActiveExperiments: dto.hasActiveExperiments,
                                 catalogGeneration: catalog?.generation)
         try await storeBatch(batch, context: context, verified: signatureVerified, generation: generation)
+        try ensureFetchStillCurrent(context: context, generation: generation)
         Log.sdk.info("Evaluated \(dto.assignments.count) experiment(s); enrolled in \(mapped.count)")
         return mapped
     }
@@ -622,6 +655,8 @@ actor AppActorExperimentManager {
         do {
             try ensureFetchStillCurrent(context: context, generation: generation)
         } catch {
+            // A catalog invalidation already fenced this batch. A replacement may own the resource.
+            guard batch.catalogGeneration == catalog?.generation else { throw error }
             cachedBatchesByContext.removeValue(forKey: context)
             await etagManager.clear(res)
             throw error

@@ -65,7 +65,8 @@ extension AppActor {
     }
 
     /// Reports a cached explicit assignment without evaluating or enrolling the user.
-    /// Returns false on a cache miss, a holdout, or an exposure already in flight or reported.
+    /// Returns false on a cache miss, a holdout, a duplicate, or a failed delivery.
+    /// Transient delivery failures are queued for retry.
     @discardableResult
     public func trackExposure(experimentKey: String) async throws -> Bool {
         guard !experimentKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
@@ -86,6 +87,7 @@ extension AppActor {
     }
 
     /// Reports an explicit assignment for the current user, once per enrollment.
+    /// Returns false if skipped or delivery fails. Transient failures are queued for retry.
     @discardableResult
     public func trackExposure(assignment: AppActorExperimentAssignment) async throws -> Bool {
         guard paymentLifecycle == .configured, let manager = experimentManager,
