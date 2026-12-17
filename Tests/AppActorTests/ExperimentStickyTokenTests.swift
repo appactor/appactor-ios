@@ -3,7 +3,7 @@ import Foundation
 import XCTest
 @testable import AppActor
 
-private final class StickyInMemoryCacheKeychain: AppActorCacheKeychainStore, @unchecked Sendable {
+final class ExperimentTestKeychain: AppActorCacheKeychainStore, @unchecked Sendable {
     private let lock = NSLock()
     private var key: SymmetricKey? = SymmetricKey(size: .bits256)
 
@@ -101,7 +101,7 @@ final class ExperimentStickyTokenTests: XCTestCase {
         StickyTokenURLProtocol.reset()
         tempCacheDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("appactor-sticky-tests-\(UUID().uuidString)", isDirectory: true)
-        crypto = AppActorCacheCryptoEngine(keychain: StickyInMemoryCacheKeychain())
+        crypto = AppActorCacheCryptoEngine(keychain: ExperimentTestKeychain())
     }
 
     override func tearDown() {
@@ -203,7 +203,8 @@ final class ExperimentStickyTokenTests: XCTestCase {
                     // Deliberately lowercase to verify case-insensitive header parsing.
                     headerFields: [
                         "Content-Type": "application/json",
-                        "x-appactor-experiment-sticky": evaluateSticky
+                        "x-appactor-experiment-sticky": evaluateSticky,
+                        "X-AppActor-Experiment-Sticky-Action": " ClEaR "
                     ]
                 )!
                 return (res, body)
@@ -216,7 +217,8 @@ final class ExperimentStickyTokenTests: XCTestCase {
                     httpVersion: "HTTP/1.1",
                     headerFields: [
                         "Content-Type": "application/json",
-                        "X-APPACTOR-EXPERIMENT-STICKY": exposureSticky
+                        "X-APPACTOR-EXPERIMENT-STICKY": exposureSticky,
+                        "X-AppActor-Experiment-Sticky-Action": "keep"
                     ]
                 )!
                 return (res, body)
@@ -239,7 +241,8 @@ final class ExperimentStickyTokenTests: XCTestCase {
                     httpVersion: "HTTP/1.1",
                     headerFields: [
                         "Content-Type": "application/json",
-                        "x-appactor-experiment-sticky": loginSticky
+                        "x-appactor-experiment-sticky": loginSticky,
+                        "X-AppActor-Experiment-Sticky-Action": "clear"
                     ]
                 )!
                 return (res, body)
@@ -277,10 +280,11 @@ final class ExperimentStickyTokenTests: XCTestCase {
             country: "TR",
             stickyToken: "v1.initial.sig"
         )
-        guard case .success(_, _, _, let receivedEvalSticky) = evalResult else {
+        guard case .success(_, _, _, let receivedEvalSticky, let action) = evalResult else {
             return XCTFail("Expected evaluate success")
         }
         XCTAssertEqual(receivedEvalSticky, evaluateSticky)
+        XCTAssertEqual(action, .clear)
 
         let expResult = try await client.postExperimentExposure(
             appUserId: "appactor-anon-1",
@@ -292,12 +296,14 @@ final class ExperimentStickyTokenTests: XCTestCase {
         )
         XCTAssertTrue(expResult.accepted)
         XCTAssertEqual(expResult.stickyToken, exposureSticky)
+        XCTAssertEqual(expResult.stickyAction, .keep)
 
         let loginResult = try await client.login(
             AppActorLoginRequest(currentAppUserId: "appactor-anon-1", newAppUserId: "user_identified"),
             stickyToken: exposureSticky
         )
         XCTAssertEqual(loginResult.experimentStickyToken, loginSticky)
+        XCTAssertEqual(loginResult.stickyAction, .clear)
 
         _ = try await client.getOfferings(eTag: nil)
         _ = try await client.getRemoteConfigs(appUserId: "user_identified", appVersion: "1.0.0", country: "TR", eTag: nil)
@@ -343,7 +349,7 @@ final class ExperimentStickyTokenTests: XCTestCase {
             country: nil,
             stickyToken: "v1.nonascii.caf\u{00E9}"
         )
-        guard case .success(_, _, _, let fbSticky) = fbResult else {
+        guard case .success(_, _, _, let fbSticky, _) = fbResult else {
             return XCTFail("Expected success")
         }
         XCTAssertEqual(fbSticky, jsonSticky)
@@ -354,7 +360,7 @@ final class ExperimentStickyTokenTests: XCTestCase {
             country: nil,
             stickyToken: oversized
         )
-        guard case .success(_, _, _, let badSticky) = badResult else {
+        guard case .success(_, _, _, let badSticky, _) = badResult else {
             return XCTFail("Expected success")
         }
         XCTAssertNil(badSticky)
@@ -446,6 +452,99 @@ final class ExperimentStickyTokenTests: XCTestCase {
         XCTAssertNil(loadedNonAscii)
         let rawAfterNonAscii = await etagManager.cached(String.self, for: resource)
         XCTAssertNil(rawAfterNonAscii)
+    }
+
+    func testExposureTokenSurvivesEvaluateAndOfflineRetryInPostBody() async throws {
+        let client = makeLiveClient()
+        let storage = StickyInMemoryStorage()
+        let cache = makeIsolatedETagManager()
+        let manager = AppActorExperimentManager(client: client, etagManager: cache, storage: storage)
+        StickyTokenURLProtocol.handler = { request in
+            let url = try XCTUnwrap(request.url)
+            let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            if url.path == "/v1/experiments/evaluate" {
+                return (response, Data("""
+                {"data":{"assignments":{"test":{
+                    "inExperiment":true,"assignedAt":"today","exposureToken":"overflow-proof",
+                    "experiment":{"id":"e","key":"test","exposureMode":"explicit","shouldReportExposure":true},
+                    "variant":{"id":"v","key":"control","payload":true,"valueType":"boolean"}
+                }}}}
+                """.utf8))
+            }
+            XCTAssertEqual(url.path, "/v1/experiments/exposures")
+            XCTAssertEqual(request.httpMethod, "POST")
+            let stream = try XCTUnwrap(request.httpBodyStream ?? request.httpBody.map(InputStream.init(data:)))
+            stream.open()
+            defer { stream.close() }
+            let body = try JSONSerialization.jsonObject(with: stream) as? [String: String]
+            XCTAssertEqual(body, ["experimentId": "e", "variantId": "v", "exposureToken": "overflow-proof"])
+            if StickyTokenURLProtocol.lock.withLock({ StickyTokenURLProtocol.requests.count }) == 2 {
+                throw URLError(.notConnectedToInternet)
+            }
+            return (response, Data(#"{"accepted":true}"#.utf8))
+        }
+        let batch = try await manager.evaluateAll(appUserId: "u", appVersion: nil, country: nil)
+        let assignment = try XCTUnwrap(batch["test"])
+        XCTAssertEqual(assignment.exposureToken, "overflow-proof")
+        do {
+            try await manager.reportExposureIfNeeded(assignment: assignment, appUserId: "u")
+            XCTFail("Expected offline failure")
+        } catch let error as AppActorError {
+            XCTAssertEqual(error.kind, .network)
+        }
+        let restarted = AppActorExperimentManager(client: client, etagManager: cache, storage: storage)
+        await restarted.drainExposures(appUserId: "u")
+        XCTAssertEqual(StickyTokenURLProtocol.lock.withLock { StickyTokenURLProtocol.requests.count }, 3)
+        XCTAssertNil(storage.string(forKey: AppActorPaymentStorageKey.pendingExperimentExposures))
+        let legacy = AppActorExperimentExposureRequestDTO(experimentId: "e", variantId: "v")
+        let json = try JSONSerialization.jsonObject(with: JSONEncoder().encode(legacy)) as? [String: Any]
+        XCTAssertNil(json?["exposureToken"])
+    }
+
+    func testVerifiedEvaluateClearRemovesPersistedTokenButStaleAndUnverifiedClearsDoNot() async throws {
+        let client = MockPaymentClient()
+        let cache = makeIsolatedETagManager()
+        let manager = AppActorExperimentManager(client: client, etagManager: cache)
+        await manager.adoptStickyToken("original", for: "u")
+        client.evaluateExperimentsHandler = { _, _, _ in
+            await manager.adoptStickyToken("newer", for: "u")
+            return .success(.init(assignments: [:]), requestId: nil, signatureVerified: true, stickyAction: .clear)
+        }
+        try await manager.evaluateAll(appUserId: "u", appVersion: nil, country: nil)
+        for verified in [false, true] {
+            client.evaluateExperimentsHandler = { _, _, _ in
+                .success(.init(assignments: [:]), requestId: nil, signatureVerified: verified, stickyAction: .clear)
+            }
+            let before = await manager.stickyToken(for: "u")
+            XCTAssertEqual(before, "newer")
+            try await manager.evaluateAll(appUserId: "u", appVersion: nil, country: nil, forceRefresh: true)
+        }
+        let memory = await manager.stickyToken(for: "u")
+        let disk = await AppActorExperimentManager(client: client, etagManager: cache).stickyToken(for: "u")
+        XCTAssertNil(memory)
+        XCTAssertNil(disk)
+    }
+
+    @MainActor
+    func testLoginClearWithoutResignedTokenClearsTargetOnDisk() async throws {
+        let sdk = AppActor.shared
+        await sdk.reset()
+        let client = MockPaymentClient()
+        let cache = makeIsolatedETagManager()
+        let config = AppActorPaymentConfiguration(apiKey: "pk_test_clear")
+        sdk.configureForTesting(config: config, client: client, storage: StickyInMemoryStorage(), etagManager: cache)
+        await sdk.experimentManager?.adoptStickyToken("existing", for: "target")
+        client.loginWithStickyHandler = { request, _ in
+            .init(appUserId: request.newAppUserId, customerInfo: .init(appUserId: request.newAppUserId),
+                  customerETag: nil, requestId: nil, signatureVerified: true, stickyAction: .clear)
+        }
+        try await sdk.logIn(newAppUserId: "target")
+        let memory = await sdk.experimentManager?.stickyToken(for: "target")
+        let restarted = AppActorExperimentManager(client: client, etagManager: cache, apiKey: config.apiKey)
+        let disk = await restarted.stickyToken(for: "target")
+        XCTAssertNil(memory)
+        XCTAssertNil(disk)
+        await sdk.reset()
     }
 
     func testGenerationGuardPreventsStaleInFlightStickyOverwriteAfterClear() async throws {

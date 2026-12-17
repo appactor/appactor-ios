@@ -498,6 +498,8 @@ extension AppActor {
 
         try await prepareIdentityTransition(currentId, transition: transition)
         try transition.check()
+        let stickySnapshot = await experimentManager?.captureStickyGeneration()
+        try transition.check()
         let loginResult = try await client.login(request, stickyToken: anonymousStickyToken)
         try transition.check()
 
@@ -520,16 +522,19 @@ extension AppActor {
             try transition.check()
             // Always clear outgoing user's sticky token on anonymous fold or account switch;
             // keep an identified user's own token on same-user re-login, and keep target's
-            // existing token unless replaced by a re-signed anonymous token below.
+            // existing token until applying the login response below.
             let shouldClearSticky = (appUserId == currentId) && (isCurrentIdAnonymous || loginResult.appUserId != currentId)
             await expManager?.clearCache(appUserId: appUserId, clearStickyToken: shouldClearSticky)
             try transition.check()
         }
-        if isCurrentIdAnonymous, let resignedSticky = loginResult.experimentStickyToken {
-            await expManager?.adoptStickyToken(
-                resignedSticky,
+        if let stickySnapshot {
+            // Legacy token-only handoff is limited to anonymous folds.
+            let acceptToken = isCurrentIdAnonymous || loginResult.stickyAction == .replace
+            await expManager?.applyStickyResponse(
+                loginResult.stickyAction,
+                token: acceptToken ? loginResult.experimentStickyToken : nil,
                 for: loginResult.appUserId,
-                clearingPrevious: currentId,
+                expectedSnapshot: stickySnapshot,
                 verified: loginResult.signatureVerified
             )
             try transition.check()

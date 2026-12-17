@@ -2,6 +2,10 @@ import Foundation
 
 // MARK: - Experiment Evaluate & Exposure API DTOs
 
+enum AppActorExperimentStickyAction: String, Sendable {
+    case keep, replace, clear
+}
+
 /// Shared validation and header-name constants for `X-AppActor-Experiment-Sticky`.
 enum AppActorExperimentStickyToken {
     static let headerName = "X-AppActor-Experiment-Sticky"
@@ -62,6 +66,7 @@ struct AppActorExperimentEvaluationEntryDTO: Codable, Sendable {
     let experiment: ExperimentRef?
     let variant: VariantRef?
     let assignedAt: String?       // ISO 8601
+    var exposureToken: String? = nil
 
     struct ExperimentRef: Codable, Sendable {
         let id: String
@@ -131,6 +136,7 @@ struct AppActorExperimentEvaluationEntryDTO: Codable, Sendable {
 struct AppActorExperimentExposureRequestDTO: Codable, Sendable {
     let experimentId: String
     let variantId: String
+    var exposureToken: String? = nil
 }
 
 /// Server response data for `POST /v1/experiments/exposures`.
@@ -158,7 +164,8 @@ enum AppActorExperimentsEvaluateFetchResult: Sendable {
         AppActorExperimentsEvaluateResponseDTO,
         requestId: String?,
         signatureVerified: Bool,
-        stickyToken: String? = nil
+        stickyToken: String? = nil,
+        stickyAction: AppActorExperimentStickyAction? = nil
     )
 }
 
@@ -167,10 +174,17 @@ struct AppActorExperimentExposureFetchResult: Sendable {
     let accepted: Bool
     let stickyToken: String?
     let signatureVerified: Bool
+    let stickyAction: AppActorExperimentStickyAction?
 
-    init(accepted: Bool, stickyToken: String? = nil, signatureVerified: Bool = false) {
+    init(
+        accepted: Bool,
+        stickyToken: String? = nil,
+        signatureVerified: Bool = false,
+        stickyAction: AppActorExperimentStickyAction? = nil
+    ) {
         self.accepted = accepted
         self.stickyToken = stickyToken
         self.signatureVerified = signatureVerified
+        self.stickyAction = stickyAction
     }
 }

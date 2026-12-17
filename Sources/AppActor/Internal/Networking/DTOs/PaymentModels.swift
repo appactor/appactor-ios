@@ -21,6 +21,7 @@ struct AppActorLoginResult: Sendable {
     let requestId: String?
     let signatureVerified: Bool
     let experimentStickyToken: String?
+    let stickyAction: AppActorExperimentStickyAction?
 
     init(
         appUserId: String,
@@ -28,7 +29,8 @@ struct AppActorLoginResult: Sendable {
         customerETag: String?,
         requestId: String?,
         signatureVerified: Bool,
-        experimentStickyToken: String? = nil
+        experimentStickyToken: String? = nil,
+        stickyAction: AppActorExperimentStickyAction? = nil
     ) {
         self.appUserId = appUserId
         self.customerInfo = customerInfo
@@ -36,6 +38,7 @@ struct AppActorLoginResult: Sendable {
         self.requestId = requestId
         self.signatureVerified = signatureVerified
         self.experimentStickyToken = experimentStickyToken
+        self.stickyAction = stickyAction
     }
 }
 
